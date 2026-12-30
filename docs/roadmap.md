@@ -8,7 +8,7 @@ Implementation proceeds in small, reviewable PRs against `main`, each passing `j
 
 Shared wire data structures, validated domain newtypes, multiplexed framing codec, and pure deterministic snapshot reducers, with zero filesystem, database, subprocess, network socket, asynchronous runtime, or GPUI (Graphics Processing Unit-accelerated User Interface) dependencies.
 
-- [ ] **PR 1.1 — Dependencies, error hierarchy, and validated domain newtypes**:
+- [x] **PR 1.1 — Dependencies, error hierarchy, and validated domain newtypes**:
   - Configure minimal dependencies (`serde`, `thiserror`, and `uuid` with `default-features = false`) in `crates/protocol/Cargo.toml`, isolating the initial `Cargo.lock` additions to this PR.
   - Implement `ProtocolError` and every validated zero-cost domain newtype (`MachineName`, UUID (Universally Unique Identifier)-backed `WorkspaceId` and `TabId`, `RequestId`, `SeqNo`, UTC (Coordinated Universal Time) timestamp `UtcTimestamp`, SHA-256 (Secure Hash Algorithm `256`-bit) digest `Sha256Digest`, `$HOME`-relative workspace subpath `HomeSubPath`, and workspace-relative file path `RelFilePath`) with private inner fields, fallible `try_new` constructors, and invariant-enforcing `serde::Deserialize` implementations.
   - Add spec-driven unit tests covering lexical path traversal rejection (`..` and leading `/`), zero-valued byte rejection, digest validation, timestamp validation, and deserialization parity with `try_new`.
