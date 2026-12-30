@@ -949,16 +949,11 @@ impl InitializedHolder {
         }
 
         if let Some(coord) = &self.coordinator {
-            let mut flags = PollFlags::empty();
-            if self.pty_input_buf.len() < MAX_PTY_INPUT_QUEUE_BYTES {
-                flags |= PollFlags::POLLIN;
-            }
+            let mut flags = PollFlags::POLLIN;
             if coord.has_pending_writes() {
                 flags |= PollFlags::POLLOUT;
             }
-            if !flags.is_empty() {
-                poll_fds.push(PollFd::new(coord.stream.as_fd(), flags));
-            }
+            poll_fds.push(PollFd::new(coord.stream.as_fd(), flags));
         }
 
         match poll(&mut poll_fds, PollTimeout::from(EVENT_LOOP_POLL_TIMEOUT_MS)) {
@@ -1111,10 +1106,7 @@ impl InitializedHolder {
             &mut shutdown_requested,
         );
 
-        while !drop_peer
-            && !shutdown_requested
-            && self.pty_input_buf.len() < MAX_PTY_INPUT_QUEUE_BYTES
-        {
+        while !drop_peer && !shutdown_requested {
             match coord.stream.read(sock_read_buf) {
                 Ok(0) => {
                     drop_peer = true;
@@ -1152,15 +1144,16 @@ impl InitializedHolder {
         drop_peer: &mut bool,
         shutdown_requested: &mut bool,
     ) {
-        while !*drop_peer
-            && !*shutdown_requested
-            && self.pty_input_buf.len() < MAX_PTY_INPUT_QUEUE_BYTES
-        {
+        while !*drop_peer && !*shutdown_requested {
             match coord.decoder.next_raw_frame() {
                 Ok(Some((tag, payload))) => match decode_holder_command(tag, &payload) {
                     Ok(HolderCommand::Input(data)) => {
                         if self.pty_master.is_some() {
-                            self.pty_input_buf.extend(&data);
+                            self.flush_pty_input();
+                            let avail =
+                                MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(self.pty_input_buf.len());
+                            let keep = data.len().min(avail);
+                            self.pty_input_buf.extend(&data[..keep]);
                             self.flush_pty_input();
                         }
                     },
@@ -1838,6 +1831,75 @@ mod tests {
             kill(Pid::from_raw(holder_pid.as_raw()), None),
             Err(Errno::ESRCH)
         );
+        assert!(!holder_sock.exists());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn large_paste_with_unread_stdin_does_not_block_resize_or_shutdown()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-ph3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x03; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+        let scrollback_dir = paths.tab_scrollback_dir(tab_id);
+
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir,
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "stty -echo; printf 'READY_%s\\n' UNREAD_STDIN; sleep 60".to_owned(),
+                ],
+            },
+            max_segment_payload_len: 4096,
+            shutdown_grace_ms: 100,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client, _) = PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+
+        let mut out = String::new();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline && !out.contains("READY_UNREAD_STDIN") {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                out.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(out.contains("READY_UNREAD_STDIN"));
+
+        // Flood `1.5` MiB (`> MAX_PTY_INPUT_QUEUE_BYTES`) while `sleep 60` is not reading stdin.
+        let chunk = vec![b'x'; 65_536];
+        for _ in 0..24 {
+            client.send_input(&chunk)?;
+        }
+
+        // Control commands (`Resize` and `Shutdown`) must remain readable and execute immediately.
+        client.send_resize(TerminalWindowSize {
+            cols: 120,
+            rows: 40,
+            pixel_w: 1200,
+            pixel_h: 800,
+        })?;
+        client.send_shutdown()?;
+        while client.read_next_event()?.is_some() {}
+        drop(client);
+
+        let exit_status = holder_child.wait()?;
+        assert!(exit_status.success());
         assert!(!holder_sock.exists());
 
         fs::remove_dir_all(&root)?;
