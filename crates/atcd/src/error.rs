@@ -34,6 +34,20 @@ pub enum DaemonError {
         source: nix::errno::Errno,
     },
 
+    #[error("POSIX ioctl/termios failure while {context}: {source}")]
+    Rustix {
+        context: &'static str,
+        #[source]
+        source: rustix::io::Errno,
+    },
+
+    #[error("JSON codec failure while {context}: {source}")]
+    Json {
+        context: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+
     #[error("refusing to use symlinked state path '{}'", path.display())]
     SymlinkStatePath { path: PathBuf },
 
@@ -190,5 +204,40 @@ pub enum DaemonError {
         tab_id: atc_protocol::TabId,
         expected: &'static str,
         actual: String,
+    },
+
+    #[error("holder IPC protocol error ({context}): {detail}")]
+    HolderProtocol {
+        context: &'static str,
+        detail: String,
+    },
+
+    #[error("pty-holder failed to start for tab '{tab_id}': {detail}")]
+    HolderStartupFailed {
+        tab_id: atc_protocol::TabId,
+        detail: String,
+    },
+
+    #[error(
+        "unable to read a consistent RingLog scrollback window at '{}' after {attempts} concurrent rotation retries",
+        dir.display()
+    )]
+    ScrollbackReadContention { dir: PathBuf, attempts: usize },
+
+    #[error(
+        "PTY input stalled under backpressure after accepting {sent_bytes} byte(s) with {remaining_bytes} byte(s) unsent: {detail}"
+    )]
+    PtyInputBackpressure {
+        sent_bytes: usize,
+        remaining_bytes: usize,
+        detail: String,
+    },
+
+    #[error(
+        "PTY input side is closed ({accepted_bytes} byte(s) accepted before closure, {undelivered_bytes} byte(s) undelivered)"
+    )]
+    PtyInputClosed {
+        accepted_bytes: usize,
+        undelivered_bytes: usize,
     },
 }

@@ -1,19 +1,44 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-// FIXME(PR 2.4): remove once the `atcd serve` and `atcd pty-holder` CLI dispatcher in `main()` wires all modules.
+// FIXME(PR 2.4): remove once the `atcd serve` coordinator in `main()` wires all modules.
 #![allow(dead_code)]
 
 //! Headless session daemon (`atcd`) binary crate.
 
 mod boot_id;
+mod cli;
 mod config;
 mod error;
+mod holder_ipc;
 mod paths;
+mod pty_flow;
+mod pty_holder;
+mod ring_log;
 mod store;
+mod terminal_stream;
 mod transport;
 
+use clap::Parser;
+
 fn main() {
-    // FIXME(PR 2.4): wire `atcd serve` and `atcd pty-holder` CLI entrypoint.
+    let parsed = cli::AtcdCli::parse();
+    match parsed.into_command() {
+        cli::AtcdCommand::PtyChildExec(args) => {
+            if let Err(err) = pty_holder::run_pty_child_exec_from_json(&args.spec_json) {
+                eprintln!("atcd pty-child-exec error: {err}");
+                std::process::exit(127);
+            }
+        },
+        cli::AtcdCommand::PtyHolder(args) => {
+            if let Err(err) = pty_holder::run_pty_holder_from_spec_json(&args.spec_json) {
+                eprintln!("atcd pty-holder error: {err}");
+                std::process::exit(1);
+            }
+        },
+        cli::AtcdCommand::Serve => {
+            // FIXME(PR 2.4): wire `atcd serve` coordinator event loop.
+        },
+    }
 }
 
 #[cfg(test)]
@@ -40,6 +65,19 @@ mod error_source_tests {
             source: nix::errno::Errno::EPERM,
         };
         assert!(nix_err.source().is_some());
+
+        let rustix_err = DaemonError::Rustix {
+            context: "sample rustix",
+            source: rustix::io::Errno::PERM,
+        };
+        assert!(rustix_err.source().is_some());
+
+        let json_source = serde_json::from_str::<u32>("not-json").expect_err("invalid json");
+        let json_err = DaemonError::Json {
+            context: "sample json",
+            source: json_source,
+        };
+        assert!(json_err.source().is_some());
 
         let toml_err = toml::from_str::<u32>("not = [valid").expect_err("invalid toml");
         let cfg_err = DaemonError::ConfigParse {
