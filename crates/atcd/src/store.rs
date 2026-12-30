@@ -72,7 +72,9 @@ CREATE TABLE tabs (
             AND status_updated_at_utc IS NULL)
         OR
         (kind = 'agent'
+            AND harness IS NOT NULL
             AND harness IN ('agy', 'opencode')
+            AND agent_status IS NOT NULL
             AND agent_status IN ('idle', 'working', 'done', 'needs_input')
             AND prompt_count IS NOT NULL
             AND prompt_count >= 0
@@ -2345,6 +2347,33 @@ mod tests {
                 )
                 .is_err()
         );
+        // Raw agent inserts missing `harness`, missing `agent_status`, or missing both must fail `CHECK`.
+        for (bad_id, bad_harness, bad_status) in [
+            (TabId::from_bytes([0xe1; 16]), None, Some("idle")),
+            (TabId::from_bytes([0xe2; 16]), Some("agy"), None),
+            (TabId::from_bytes([0xe3; 16]), None, None),
+        ] {
+            assert!(
+                store
+                    .raw_connection()
+                    .execute(
+                        "INSERT INTO tabs (
+                            id, workspace_id, kind, title, harness, acp_session_id,
+                            agent_status, prompt_count, status_updated_seq, status_updated_at_utc,
+                            holder_pid, created_at_utc, updated_at_utc
+                         ) VALUES (?1, ?2, 'agent', 'New agent', ?3, NULL, ?4, 0, 1, ?5, NULL, ?5, ?5)",
+                        params![
+                            bad_id.to_string(),
+                            ws_id.to_string(),
+                            bad_harness,
+                            bad_status,
+                            t1.as_str(),
+                        ],
+                    )
+                    .is_err(),
+                "expected SQLite CHECK to reject raw agent tab with harness={bad_harness:?}, agent_status={bad_status:?}"
+            );
+        }
 
         // Update terminal title (OSC 0/2), start and finish an agent prompt turn, and remove the terminal tab.
         let renamed_term =
