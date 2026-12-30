@@ -3,7 +3,7 @@ use {
     thiserror::Error,
 };
 
-/// Errors produced by `atcd` configuration, path setup, boot-ID lookup, and transport security guards.
+/// Errors produced by `atcd` configuration, path setup, boot-ID lookup, SQLite persistence, and transport security guards.
 #[derive(Debug, Error)]
 pub enum DaemonError {
     #[error("$HOME environment variable must be set to a non-empty absolute UTF-8 path")]
@@ -108,4 +108,87 @@ pub enum DaemonError {
 
     #[error("unable to determine OS boot identifier: {detail}")]
     BootIdUnavailable { detail: String },
+
+    #[error("SQLite failure while {context}: {source}")]
+    Sqlite {
+        context: &'static str,
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    #[error(
+        "refusing to open state database '{}' inside insecure parent directory '{}' (expected owner UID {expected_uid} and mode 0700, got owner UID {actual_uid} and mode {actual_mode:04o})",
+        db_path.display(),
+        parent_dir.display()
+    )]
+    InsecureStateParentDir {
+        db_path: PathBuf,
+        parent_dir: PathBuf,
+        expected_uid: u32,
+        actual_uid: u32,
+        actual_mode: u32,
+    },
+
+    #[error("state database path '{}' is not a regular file", path.display())]
+    StateDbPathNotRegularFile { path: PathBuf },
+
+    #[error("unsupported state.db schema user_version {found} (supported up to {supported})")]
+    UnsupportedSchemaVersion { found: i32, supported: u32 },
+
+    #[error("corrupt persisted daemon state ({context}): {detail}")]
+    CorruptPersistedState {
+        context: &'static str,
+        detail: String,
+    },
+
+    #[error("corrupt persisted protocol value ({context}): {source}")]
+    InvalidPersistedProtocolValue {
+        context: &'static str,
+        #[source]
+        source: atc_protocol::ProtocolError,
+    },
+
+    #[error(
+        "invalid canonical workspace directory path '{raw}': must be a non-empty normalized absolute UTF-8 path without '.' or '..' components or NUL bytes"
+    )]
+    InvalidCanonicalWorkspacePath { raw: String },
+
+    #[error("invalid holder process identifier {raw}: must be a positive 32-bit integer")]
+    InvalidHolderPid { raw: i64 },
+
+    #[error("system clock value cannot be represented as a canonical UTC timestamp: {detail}")]
+    SystemClockOutOfRange { detail: String },
+
+    #[error(
+        "workspace conflicts with already-open workspace '{existing_workspace_id}' (canonical path '{existing_path}', sub_path '{existing_sub_path}')"
+    )]
+    WorkspaceAlreadyOpen {
+        existing_workspace_id: atc_protocol::WorkspaceId,
+        existing_path: String,
+        existing_sub_path: atc_protocol::HomeSubPath,
+    },
+
+    #[error("workspace '{workspace_id}' does not exist")]
+    WorkspaceNotFound {
+        workspace_id: atc_protocol::WorkspaceId,
+    },
+
+    #[error("cannot close workspace '{workspace_id}' while {open_tabs} open tab(s) belong to it")]
+    WorkspaceHasOpenTabs {
+        workspace_id: atc_protocol::WorkspaceId,
+        open_tabs: usize,
+    },
+
+    #[error("tab '{tab_id}' already exists")]
+    DuplicateTabId { tab_id: atc_protocol::TabId },
+
+    #[error("tab '{tab_id}' does not exist")]
+    TabNotFound { tab_id: atc_protocol::TabId },
+
+    #[error("tab '{tab_id}' kind mismatch: expected '{expected}', found '{actual}'")]
+    TabKindMismatch {
+        tab_id: atc_protocol::TabId,
+        expected: &'static str,
+        actual: String,
+    },
 }
