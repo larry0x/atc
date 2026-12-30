@@ -41,6 +41,16 @@ pub enum DaemonError {
     StatePathNotDirectory { path: PathBuf },
 
     #[error(
+        "mutable state path '{}' overlaps read-only configuration path '{}'",
+        state_path.display(),
+        config_dir.display()
+    )]
+    OverlappingConfigAndStatePaths {
+        config_dir: PathBuf,
+        state_path: PathBuf,
+    },
+
+    #[error(
         "refusing to bind Unix socket '{}' inside insecure parent directory '{}' (expected owner UID {expected_uid} and mode 0700, got owner UID {actual_uid} and mode {actual_mode:04o})",
         socket_path.display(),
         parent_dir.display()

@@ -74,15 +74,51 @@ impl AtcdPaths {
     }
 
     /// Creates `state_dir`, `daemon_dir`, `holders_dir`, and `scrollback_dir` if missing,
-    /// refuses symlinks, and enforces mode `0700` on each directory (never touching `config_dir`).
+    /// refuses symlinks or any path overlapping `config_dir`, and enforces mode `0700` on each
+    /// directory (never touching `config_dir`).
     pub fn ensure_state_dirs(&self) -> Result<(), DaemonError> {
-        for dir in [
+        self.validate_non_overlapping_lexical()?;
+        self.validate_non_overlapping_on_disk()?;
+
+        for dir in self.managed_state_dirs() {
+            ensure_private_directory(dir)?;
+        }
+        Ok(())
+    }
+
+    const fn managed_state_dirs(&self) -> [&PathBuf; 4] {
+        [
             &self.state_dir,
             &self.daemon_dir,
             &self.holders_dir,
             &self.scrollback_dir,
-        ] {
-            ensure_private_directory(dir)?;
+        ]
+    }
+
+    fn validate_non_overlapping_lexical(&self) -> Result<(), DaemonError> {
+        let norm_config = lexically_normalize_path(&self.config_dir);
+        for state_path in self.managed_state_dirs() {
+            let norm_state = lexically_normalize_path(state_path);
+            if normalized_paths_overlap(&norm_config, &norm_state) {
+                return Err(DaemonError::OverlappingConfigAndStatePaths {
+                    config_dir: self.config_dir.clone(),
+                    state_path: state_path.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_non_overlapping_on_disk(&self) -> Result<(), DaemonError> {
+        let resolved_config = canonicalize_existing_prefix(&self.config_dir)?;
+        for state_path in self.managed_state_dirs() {
+            let resolved_state = canonicalize_existing_prefix(state_path)?;
+            if normalized_paths_overlap(&resolved_config, &resolved_state) {
+                return Err(DaemonError::OverlappingConfigAndStatePaths {
+                    config_dir: self.config_dir.clone(),
+                    state_path: state_path.clone(),
+                });
+            }
         }
         Ok(())
     }
@@ -117,11 +153,13 @@ pub fn resolve_paths_from_vars(
         None => home_dir.join(".local").join("state"),
     };
 
-    Ok(AtcdPaths::from_roots(
+    let paths = AtcdPaths::from_roots(
         home_dir,
         config_base.join(APP_DIR_NAME),
         state_base.join(APP_DIR_NAME),
-    ))
+    );
+    paths.validate_non_overlapping_lexical()?;
+    Ok(paths)
 }
 
 fn resolve_optional_xdg_root(
@@ -145,6 +183,68 @@ fn resolve_optional_xdg_root(
         return Ok(None);
     }
     Ok(Some(candidate))
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::RootDir => out.push(component.as_os_str()),
+            std::path::Component::CurDir => {},
+            std::path::Component::ParentDir => {
+                let can_pop = matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                );
+                if can_pop {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(component.as_os_str());
+                }
+            },
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn normalized_paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf, DaemonError> {
+    let normalized = lexically_normalize_path(path);
+    let mut current = normalized.as_path();
+    let mut missing_tail: Vec<&OsStr> = Vec::new();
+
+    loop {
+        match fs::canonicalize(current) {
+            Ok(mut canonical) => {
+                for part in missing_tail.into_iter().rev() {
+                    canonical.push(part);
+                }
+                return Ok(canonical);
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    return Ok(normalized);
+                };
+                missing_tail.push(name);
+                let Some(parent) = current.parent() else {
+                    return Ok(normalized);
+                };
+                current = parent;
+            },
+            Err(source) => {
+                return Err(DaemonError::PathIo {
+                    context: "resolving path ancestors for overlap verification",
+                    path: current.to_path_buf(),
+                    source,
+                });
+            },
+        }
+    }
 }
 
 fn ensure_private_directory(dir: &Path) -> Result<(), DaemonError> {
@@ -374,6 +474,102 @@ mod tests {
             paths.ensure_state_dirs(),
             Err(DaemonError::SymlinkStatePath { .. })
         ));
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_overlapping_config_and_state_trees_without_mutating_config()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // 1. Equal `XDG_CONFIG_HOME` and `XDG_STATE_HOME` (including dot-segment aliases).
+        assert!(matches!(
+            resolve_paths_from_vars(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/home/alice/shared")),
+                Some(OsStr::new("/home/alice/shared")),
+            ),
+            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
+        ));
+        assert!(matches!(
+            resolve_paths_from_vars(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/home/alice/shared")),
+                Some(OsStr::new("/home/alice/other/../shared/.")),
+            ),
+            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
+        ));
+
+        // 2. `state_dir` nested inside `config_dir`, or `config_dir` nested inside `state_dir`.
+        assert!(matches!(
+            resolve_paths_from_vars(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/home/alice/.config")),
+                Some(OsStr::new("/home/alice/.config/atc")),
+            ),
+            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
+        ));
+        assert!(matches!(
+            resolve_paths_from_vars(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/home/alice/.local/state/atc")),
+                None,
+            ),
+            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
+        ));
+
+        // 3. Sibling directories sharing a string prefix (`/atc` vs `/atc-state`) do not overlap.
+        let sibling = resolve_paths_from_vars(
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("/home/alice/atc")),
+            Some(OsStr::new("/home/alice/atc-state")),
+        )?;
+        assert_eq!(sibling.config_dir, PathBuf::from("/home/alice/atc/atc"));
+        assert_eq!(
+            sibling.state_dir,
+            PathBuf::from("/home/alice/atc-state/atc")
+        );
+
+        // 4. `ensure_state_dirs` rejects both direct `from_roots` overlaps and symlinked XDG roots
+        //    before changing `config_dir` permissions or creating `daemon`, `holders`, or `scrollback`.
+        let unique = format!(
+            "atc-overlap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let xdg_cfg_root = root.join("xdg-config");
+        let config_dir = xdg_cfg_root.join("atc");
+        fs::create_dir_all(&config_dir)?;
+        fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755))?;
+
+        let direct_overlap =
+            AtcdPaths::from_roots(root.clone(), config_dir.clone(), config_dir.clone());
+        assert!(matches!(
+            direct_overlap.ensure_state_dirs(),
+            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
+        ));
+
+        let symlink_state_root = root.join("xdg-state-link");
+        std::os::unix::fs::symlink(&xdg_cfg_root, &symlink_state_root)?;
+        let symlink_overlap = AtcdPaths::from_roots(
+            root.clone(),
+            config_dir.clone(),
+            symlink_state_root.join("atc"),
+        );
+        assert!(matches!(
+            symlink_overlap.ensure_state_dirs(),
+            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
+        ));
+
+        // Verify `config_dir` remained untouched (`0755`, zero daemon subdirectories created).
+        let cfg_mode = fs::symlink_metadata(&config_dir)?.permissions().mode() & 0o777;
+        assert_eq!(cfg_mode, 0o755);
+        assert!(!config_dir.join("daemon").exists());
+        assert!(!config_dir.join("holders").exists());
+        assert!(!config_dir.join("scrollback").exists());
 
         fs::remove_dir_all(&root)?;
         Ok(())
