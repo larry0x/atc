@@ -1,5 +1,5 @@
 [package]
-name              = "atcd"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
+name    = "atcd"
+version = { workspace = true }
+edition = { workspace = true }
+publish = { workspace = true }

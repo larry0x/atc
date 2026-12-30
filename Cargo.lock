@@ -7,9 +7,9 @@ name = "atc"
 version = "0.1.0"
 
 [[package]]
-name = "atcd"
+name = "atc-protocol"
 version = "0.1.0"
 
 [[package]]
-name = "protocol"
+name = "atcd"
 version = "0.1.0"
