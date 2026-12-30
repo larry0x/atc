@@ -52,10 +52,12 @@ pub const HOLDER_FRAME_HEADER_LEN: usize = 5;
 /// Maximum payload length (`1` mebibyte) of a single control or output frame over `holders/<tab_id>.sock`.
 pub const MAX_HOLDER_FRAME_PAYLOAD_LEN: usize = 1_048_576;
 
-const MAX_COORDINATOR_OUTBOUND_QUEUE_BYTES: usize = 2 * 1_048_576;
+const MAX_COORDINATOR_OUTBOUND_QUEUE_BYTES: usize = 4 * 1_048_576;
 const MAX_PTY_INPUT_QUEUE_BYTES: usize = 1_048_576;
 const PTY_READ_CHUNK_LEN: usize = 32_768;
 const MAX_PTY_READ_CHUNKS_PER_TURN: usize = 8;
+const PTY_CLIENT_INPUT_CHUNK_LEN: usize = 32_768;
+const MAX_CLIENT_PENDING_EVENT_BYTES: usize = 16 * 1_048_576;
 
 const CMD_TAG_INPUT: u8 = 0x01;
 const CMD_TAG_RESIZE: u8 = 0x02;
@@ -65,6 +67,11 @@ const EVT_TAG_HELLO: u8 = 0x10;
 const EVT_TAG_OUTPUT: u8 = 0x11;
 const EVT_TAG_TITLE_CHANGED: u8 = 0x12;
 const EVT_TAG_CHILD_EXITED: u8 = 0x13;
+const EVT_TAG_INPUT_CONSUMED: u8 = 0x14;
+const EVT_TAG_INPUT_REJECTED: u8 = 0x15;
+
+const INPUT_REJECT_REASON_QUEUE_FULL: u8 = 0x01;
+const INPUT_REJECT_REASON_PTY_CLOSED: u8 = 0x02;
 
 /// CLI flag carrying the serialized [`PtyHolderLaunchSpec`] JSON passed to `atcd pty-holder`.
 pub const SPEC_JSON_FLAG: &str = "--spec-json";
@@ -178,6 +185,17 @@ pub struct HolderHello {
     pub ring_end_offset: u64,
     pub current_title: String,
     pub child_exit_code: Option<i32>,
+    pub input_queue_capacity: u32,
+    pub input_queue_available: u32,
+}
+
+/// Reason why `atcd pty-holder` rejected trailing bytes of a [`HolderCommand::Input`] frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputRejectReason {
+    /// `pty_input_buf` reached its bounded capacity because the peer exceeded its advertised flow-control window.
+    QueueFull,
+    /// The controller PTY descriptor is closed (child exited or subsidiary side closed).
+    PtyClosed,
 }
 
 /// Commands sent from `atcd serve` to `atcd pty-holder` over `holders/<tab_id>.sock`.
@@ -192,9 +210,26 @@ pub enum HolderCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HolderEvent {
     Hello(HolderHello),
-    Output { stream_offset: u64, data: Vec<u8> },
-    TitleChanged { title: String },
-    ChildExited { exit_code: i32 },
+    Output {
+        stream_offset: u64,
+        data: Vec<u8>,
+    },
+    TitleChanged {
+        title: String,
+    },
+    ChildExited {
+        exit_code: i32,
+    },
+    /// Flow-control credit replenishment emitted whenever bytes drain from `pty-holder`'s input queue into the PTY.
+    InputConsumed {
+        bytes: u32,
+    },
+    /// Explicit overflow or closed-PTY rejection emitted when input bytes cannot be queued or delivered.
+    InputRejected {
+        accepted_bytes: u32,
+        rejected_bytes: u32,
+        reason: InputRejectReason,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -323,6 +358,24 @@ pub fn encode_holder_event(event: &HolderEvent) -> Result<Vec<u8>, DaemonError> 
         HolderEvent::ChildExited { exit_code } => {
             encode_raw_holder_frame(EVT_TAG_CHILD_EXITED, &exit_code.to_be_bytes())
         },
+        HolderEvent::InputConsumed { bytes } => {
+            encode_raw_holder_frame(EVT_TAG_INPUT_CONSUMED, &bytes.to_be_bytes())
+        },
+        HolderEvent::InputRejected {
+            accepted_bytes,
+            rejected_bytes,
+            reason,
+        } => {
+            let reason_byte = match reason {
+                InputRejectReason::QueueFull => INPUT_REJECT_REASON_QUEUE_FULL,
+                InputRejectReason::PtyClosed => INPUT_REJECT_REASON_PTY_CLOSED,
+            };
+            let mut payload = [0_u8; 9];
+            payload[0..4].copy_from_slice(&accepted_bytes.to_be_bytes());
+            payload[4..8].copy_from_slice(&rejected_bytes.to_be_bytes());
+            payload[8] = reason_byte;
+            encode_raw_holder_frame(EVT_TAG_INPUT_REJECTED, &payload)
+        },
     }
 }
 
@@ -370,6 +423,55 @@ pub fn decode_holder_event(tag: u8, payload: &[u8]) -> Result<HolderEvent, Daemo
             }
             let exit_code = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             Ok(HolderEvent::ChildExited { exit_code })
+        },
+        EVT_TAG_INPUT_CONSUMED => {
+            if payload.len() != 4 {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderEvent::InputConsumed",
+                    detail: format!("expected 4-byte payload, got {} bytes", payload.len()),
+                });
+            }
+            let bytes = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            if bytes == 0 {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderEvent::InputConsumed",
+                    detail: "consumed byte count must be non-zero".to_owned(),
+                });
+            }
+            Ok(HolderEvent::InputConsumed { bytes })
+        },
+        EVT_TAG_INPUT_REJECTED => {
+            if payload.len() != 9 {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderEvent::InputRejected",
+                    detail: format!("expected 9-byte payload, got {} bytes", payload.len()),
+                });
+            }
+            let accepted_bytes =
+                u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let rejected_bytes =
+                u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            if rejected_bytes == 0 {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderEvent::InputRejected",
+                    detail: "rejected byte count must be non-zero".to_owned(),
+                });
+            }
+            let reason = match payload[8] {
+                INPUT_REJECT_REASON_QUEUE_FULL => InputRejectReason::QueueFull,
+                INPUT_REJECT_REASON_PTY_CLOSED => InputRejectReason::PtyClosed,
+                other => {
+                    return Err(DaemonError::HolderProtocol {
+                        context: "decoding HolderEvent::InputRejected reason",
+                        detail: format!("unknown InputRejectReason tag 0x{other:02x}"),
+                    });
+                },
+            };
+            Ok(HolderEvent::InputRejected {
+                accepted_bytes,
+                rejected_bytes,
+                reason,
+            })
         },
         other => Err(DaemonError::HolderProtocol {
             context: "decoding HolderEvent tag",
@@ -757,7 +859,10 @@ struct InitializedHolder {
     ring_log: RingLog,
     title_scanner: OscTitleScanner,
     pty_master: Option<OwnedFd>,
+    pty_input_closed: bool,
     pty_input_buf: VecDeque<u8>,
+    unflushed_input_consumed: usize,
+    unflushed_pty_closed_rejected: usize,
     child: Child,
     child_exit_code: Option<i32>,
     coordinator: Option<CoordinatorConn>,
@@ -899,7 +1004,10 @@ impl InitializedHolder {
             ring_log,
             title_scanner: OscTitleScanner::with_initial_title(DEFAULT_TERMINAL_TAB_TITLE),
             pty_master: Some(master),
+            pty_input_closed: false,
             pty_input_buf: VecDeque::new(),
+            unflushed_input_consumed: 0,
+            unflushed_pty_closed_rejected: 0,
             child,
             child_exit_code: None,
             coordinator: None,
@@ -981,6 +1089,17 @@ impl InitializedHolder {
                         continue;
                     }
                     let mut conn = CoordinatorConn::new(stream);
+                    let input_queue_capacity =
+                        u32::try_from(MAX_PTY_INPUT_QUEUE_BYTES).unwrap_or(u32::MAX);
+                    let input_queue_available =
+                        if self.pty_master.is_none() || self.pty_input_closed {
+                            0
+                        } else {
+                            u32::try_from(
+                                MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(self.pty_input_buf.len()),
+                            )
+                            .unwrap_or(u32::MAX)
+                        };
                     let hello = HolderHello {
                         tab_id: self.spec.tab_id,
                         holder_pid: self.holder_pid,
@@ -989,9 +1108,13 @@ impl InitializedHolder {
                         ring_end_offset: self.ring_log.end_offset(),
                         current_title: self.title_scanner.current_title().to_owned(),
                         child_exit_code: self.child_exit_code,
+                        input_queue_capacity,
+                        input_queue_available,
                     };
                     if conn.enqueue_event(&HolderEvent::Hello(hello)).ok() == Some(true) {
                         let _ = conn.flush_nonblocking();
+                        self.unflushed_input_consumed = 0;
+                        self.unflushed_pty_closed_rejected = 0;
                         self.coordinator = Some(conn);
                     }
                 },
@@ -1078,20 +1201,84 @@ impl InitializedHolder {
         }
 
         if hit_eof {
-            self.pty_master = None;
-            self.pty_input_buf.clear();
+            self.mark_pty_closed_and_clear_input_buf(true);
             self.record_child_exit_if_needed();
             return Ok(false);
         }
         Ok(budget_exhausted)
     }
 
-    fn flush_pty_input(&mut self) {
-        let Some(master) = &self.pty_master else {
+    fn mark_pty_closed_and_clear_input_buf(&mut self, drop_master_fd: bool) {
+        if drop_master_fd {
+            self.pty_master = None;
+        }
+        self.pty_input_closed = true;
+        if !self.pty_input_buf.is_empty() {
+            let cleared = self.pty_input_buf.len();
             self.pty_input_buf.clear();
+            self.unflushed_pty_closed_rejected =
+                self.unflushed_pty_closed_rejected.saturating_add(cleared);
+        }
+    }
+
+    fn enqueue_input_rejected(
+        coord: &mut CoordinatorConn,
+        accepted: usize,
+        rejected: usize,
+        reason: InputRejectReason,
+    ) -> bool {
+        let mut remaining_rejected = rejected;
+        let mut first_accepted = u32::try_from(accepted).unwrap_or(u32::MAX);
+        while remaining_rejected > 0 {
+            let chunk = u32::try_from(remaining_rejected).unwrap_or(u32::MAX);
+            remaining_rejected -= chunk as usize;
+            if !coord
+                .enqueue_event(&HolderEvent::InputRejected {
+                    accepted_bytes: first_accepted,
+                    rejected_bytes: chunk,
+                    reason,
+                })
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            first_accepted = 0;
+        }
+        true
+    }
+
+    fn flush_pending_input_events_to_coord(&mut self, coord: &mut CoordinatorConn) -> bool {
+        while self.unflushed_input_consumed > 0 {
+            let chunk = u32::try_from(self.unflushed_input_consumed).unwrap_or(u32::MAX);
+            self.unflushed_input_consumed -= chunk as usize;
+            if !coord
+                .enqueue_event(&HolderEvent::InputConsumed { bytes: chunk })
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+        if self.unflushed_pty_closed_rejected > 0 {
+            let rejected = self.unflushed_pty_closed_rejected;
+            self.unflushed_pty_closed_rejected = 0;
+            if !Self::enqueue_input_rejected(coord, 0, rejected, InputRejectReason::PtyClosed) {
+                return false;
+            }
+        }
+        coord.flush_nonblocking()
+    }
+
+    fn flush_pty_input(&mut self) {
+        if self.pty_input_closed {
+            self.mark_pty_closed_and_clear_input_buf(false);
+            return;
+        }
+        let Some(master) = &self.pty_master else {
+            self.mark_pty_closed_and_clear_input_buf(false);
             return;
         };
 
+        let mut hit_write_error = false;
         while !self.pty_input_buf.is_empty() {
             let (front, _) = self.pty_input_buf.as_slices();
             if front.is_empty() {
@@ -1101,14 +1288,21 @@ impl InitializedHolder {
                 Ok(0) => break,
                 Ok(n) => {
                     self.pty_input_buf.drain(..n);
+                    self.unflushed_input_consumed = self.unflushed_input_consumed.saturating_add(n);
                 },
                 Err(Errno::EAGAIN) => break,
                 Err(Errno::EINTR) => continue,
                 Err(_) => {
-                    self.pty_input_buf.clear();
+                    hit_write_error = true;
                     break;
                 },
             }
+        }
+        if hit_write_error {
+            // Keep `pty_master` open so `drain_pty_output` finishes draining any remaining
+            // subsidiary output bytes before closing the controller descriptor, while marking
+            // the input side closed and reporting any unwritten input bytes as rejected.
+            self.mark_pty_closed_and_clear_input_buf(false);
         }
     }
 
@@ -1117,7 +1311,7 @@ impl InitializedHolder {
             return Ok(false);
         };
 
-        if !coord.flush_nonblocking() {
+        if !self.flush_pending_input_events_to_coord(&mut coord) {
             return Ok(false);
         }
 
@@ -1131,6 +1325,10 @@ impl InitializedHolder {
         );
 
         while !drop_peer && !shutdown_requested {
+            if !coord.flush_nonblocking() {
+                drop_peer = true;
+                break;
+            }
             match coord.stream.read(sock_read_buf) {
                 Ok(0) => {
                     drop_peer = true;
@@ -1156,6 +1354,10 @@ impl InitializedHolder {
             }
         }
 
+        if !drop_peer && !self.flush_pending_input_events_to_coord(&mut coord) {
+            drop_peer = true;
+        }
+
         if !drop_peer {
             self.coordinator = Some(coord);
         }
@@ -1172,13 +1374,51 @@ impl InitializedHolder {
             match coord.decoder.next_raw_frame() {
                 Ok(Some((tag, payload))) => match decode_holder_command(tag, &payload) {
                     Ok(HolderCommand::Input(data)) => {
-                        if self.pty_master.is_some() {
-                            self.flush_pty_input();
-                            let avail =
-                                MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(self.pty_input_buf.len());
-                            let keep = data.len().min(avail);
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if self.pty_master.is_none() || self.pty_input_closed {
+                            self.unflushed_pty_closed_rejected = self
+                                .unflushed_pty_closed_rejected
+                                .saturating_add(data.len());
+                            if !self.flush_pending_input_events_to_coord(coord) {
+                                *drop_peer = true;
+                            }
+                            continue;
+                        }
+
+                        self.flush_pty_input();
+                        if self.pty_input_closed {
+                            self.unflushed_pty_closed_rejected = self
+                                .unflushed_pty_closed_rejected
+                                .saturating_add(data.len());
+                            if !self.flush_pending_input_events_to_coord(coord) {
+                                *drop_peer = true;
+                            }
+                            continue;
+                        }
+
+                        let avail =
+                            MAX_PTY_INPUT_QUEUE_BYTES.saturating_sub(self.pty_input_buf.len());
+                        let keep = data.len().min(avail);
+                        let rejected = data.len() - keep;
+                        if keep > 0 {
                             self.pty_input_buf.extend(&data[..keep]);
-                            self.flush_pty_input();
+                        }
+                        self.flush_pty_input();
+                        if !self.flush_pending_input_events_to_coord(coord) {
+                            *drop_peer = true;
+                        }
+                        if !*drop_peer
+                            && rejected > 0
+                            && (!Self::enqueue_input_rejected(
+                                coord,
+                                keep,
+                                rejected,
+                                InputRejectReason::QueueFull,
+                            ) || !coord.flush_nonblocking())
+                        {
+                            *drop_peer = true;
                         }
                     },
                     Ok(HolderCommand::Resize(size)) => {
@@ -1219,7 +1459,7 @@ impl InitializedHolder {
                         r.contains(PollFlags::POLLHUP) && !r.contains(PollFlags::POLLIN)
                     })
                 {
-                    self.pty_master = None;
+                    self.mark_pty_closed_and_clear_input_buf(true);
                 }
             }
             let code = exit_status_to_code(status);
@@ -1246,13 +1486,14 @@ impl InitializedHolder {
     }
 
     fn emit_child_exited(&mut self, exit_code: i32) {
-        if let Some(coord) = &mut self.coordinator {
-            let keep = coord
-                .enqueue_event(&HolderEvent::ChildExited { exit_code })
-                .unwrap_or(false)
+        if let Some(mut coord) = self.coordinator.take() {
+            let keep = self.flush_pending_input_events_to_coord(&mut coord)
+                && coord
+                    .enqueue_event(&HolderEvent::ChildExited { exit_code })
+                    .unwrap_or(false)
                 && coord.flush_nonblocking();
-            if !keep {
-                self.coordinator = None;
+            if keep {
+                self.coordinator = Some(coord);
             }
         }
     }
@@ -1454,10 +1695,28 @@ fn cleanup_bound_socket_if_same_inode(socket_path: &Path, expected_dev_ino: (u64
     }
 }
 
+/// Decomposed state of a [`PtyHolderClient`] for handing off to a non-blocking coordinator event loop.
+#[derive(Debug)]
+pub struct PtyHolderClientParts {
+    pub stream: UnixStream,
+    pub decoder: HolderFrameDecoder,
+    pub pending_events: VecDeque<HolderEvent>,
+    pub input_queue_capacity: usize,
+    pub input_window_available: usize,
+    pub child_exit_code: Option<i32>,
+}
+
 /// Client connection used by `atcd serve` (and integration tests) to control and stream a `pty-holder`.
 pub struct PtyHolderClient {
     stream: UnixStream,
     decoder: HolderFrameDecoder,
+    pending_events: VecDeque<HolderEvent>,
+    pending_event_bytes: usize,
+    input_queue_capacity: usize,
+    input_window_available: usize,
+    child_exit_code: Option<i32>,
+    pty_closed: bool,
+    latched_rejection: Option<(u32, u32, InputRejectReason)>,
 }
 
 impl PtyHolderClient {
@@ -1480,10 +1739,24 @@ impl PtyHolderClient {
                 path: socket_path.to_path_buf(),
                 source,
             })?;
+        stream
+            .set_write_timeout(read_timeout)
+            .map_err(|source| DaemonError::PathIo {
+                context: "configuring write timeout on pty-holder client socket",
+                path: socket_path.to_path_buf(),
+                source,
+            })?;
 
         let mut client = Self {
             stream,
             decoder: HolderFrameDecoder::new(),
+            pending_events: VecDeque::new(),
+            pending_event_bytes: 0,
+            input_queue_capacity: MAX_PTY_INPUT_QUEUE_BYTES,
+            input_window_available: 0,
+            child_exit_code: None,
+            pty_closed: false,
+            latched_rejection: None,
         };
         match client.read_next_event()? {
             Some(HolderEvent::Hello(hello)) => Ok((client, hello)),
@@ -1498,19 +1771,133 @@ impl PtyHolderClient {
         }
     }
 
+    /// Updates read and write timeouts on the underlying `holders/<tab_id>.sock` stream.
+    pub fn set_io_timeout(&self, timeout: Option<Duration>) -> Result<(), DaemonError> {
+        self.stream
+            .set_read_timeout(timeout)
+            .map_err(|source| DaemonError::Io {
+                context: "updating read timeout on pty-holder client socket",
+                source,
+            })?;
+        self.stream
+            .set_write_timeout(timeout)
+            .map_err(|source| DaemonError::Io {
+                context: "updating write timeout on pty-holder client socket",
+                source,
+            })
+    }
+
+    /// Total capacity in bytes of `pty-holder`'s bounded input queue advertised in [`HolderHello`].
+    pub fn input_queue_capacity(&self) -> usize {
+        self.input_queue_capacity
+    }
+
+    /// Currently available flow-control window in bytes before `pty-holder`'s input queue fills.
+    pub fn available_input_window(&self) -> usize {
+        self.input_window_available
+    }
+
+    /// Non-blockingly drains ready flow-control credits and sends as large a prefix of `bytes`
+    /// as currently fits inside `pty-holder`'s advertised input queue window.
+    ///
+    /// Returns the exact number of bytes accepted (`0..=bytes.len()`). Never silently drops
+    /// trailing bytes and never clogs `holders/<tab_id>.sock` ahead of `Resize` or `Shutdown`.
+    pub fn try_send_input(&mut self, bytes: &[u8]) -> Result<usize, DaemonError> {
+        self.poll_drain_nonblocking_events()?;
+        if let Some((accepted_bytes, rejected_bytes, reason)) = self.latched_rejection.take() {
+            return Err(DaemonError::PtyInputRejected {
+                accepted_bytes,
+                rejected_bytes,
+                reason,
+            });
+        }
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.pty_closed {
+            return Err(DaemonError::PtyInputRejected {
+                accepted_bytes: 0,
+                rejected_bytes: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+                reason: InputRejectReason::PtyClosed,
+            });
+        }
+        if self.input_window_available == 0 {
+            return Ok(0);
+        }
+
+        let mut sent = 0_usize;
+        while sent < bytes.len() {
+            self.poll_drain_nonblocking_events()?;
+            if let Some((accepted_bytes, rejected_bytes, reason)) = self.latched_rejection.take() {
+                return Err(DaemonError::PtyInputRejected {
+                    accepted_bytes,
+                    rejected_bytes,
+                    reason,
+                });
+            }
+            if self.pty_closed || self.input_window_available == 0 {
+                break;
+            }
+            let chunk_len = (bytes.len() - sent)
+                .min(self.input_window_available)
+                .min(PTY_CLIENT_INPUT_CHUNK_LEN);
+            self.write_raw_command(&HolderCommand::Input(
+                bytes[sent..sent + chunk_len].to_vec(),
+            ))?;
+            self.input_window_available -= chunk_len;
+            sent += chunk_len;
+        }
+        self.poll_drain_nonblocking_events()?;
+        if let Some((_, rejected_bytes, reason)) = self.latched_rejection.take() {
+            let actual_accepted = sent.saturating_sub(rejected_bytes as usize);
+            let total_rejected = (rejected_bytes as usize).saturating_add(bytes.len() - sent);
+            return Err(DaemonError::PtyInputRejected {
+                accepted_bytes: u32::try_from(actual_accepted).unwrap_or(u32::MAX),
+                rejected_bytes: u32::try_from(total_rejected).unwrap_or(u32::MAX),
+                reason,
+            });
+        }
+        Ok(sent)
+    }
+
+    /// Sends all of `bytes` to the PTY using credit-based flow control so pastes larger than
+    /// `pty-holder`'s `1`-MiB input buffer are delivered losslessly whenever the child drains stdin,
+    /// or fail with [`DaemonError::PtyInputBackpressure`] / [`DaemonError::PtyInputRejected`] if the
+    /// child refuses to read stdin within the configured socket timeout or closes the PTY.
     pub fn send_input(&mut self, bytes: &[u8]) -> Result<(), DaemonError> {
-        self.send_command(&HolderCommand::Input(bytes.to_vec()))
+        if bytes.is_empty() {
+            let _ = self.try_send_input(bytes)?;
+            return Ok(());
+        }
+
+        let mut sent_total = 0_usize;
+        while sent_total < bytes.len() {
+            let accepted = self.try_send_input(&bytes[sent_total..])?;
+            sent_total += accepted;
+            if sent_total == bytes.len() {
+                return Ok(());
+            }
+            self.wait_for_input_credit(sent_total, bytes.len() - sent_total)?;
+        }
+        Ok(())
     }
 
     pub fn send_resize(&mut self, size: TerminalWindowSize) -> Result<(), DaemonError> {
-        self.send_command(&HolderCommand::Resize(size))
+        self.write_raw_command(&HolderCommand::Resize(size))
     }
 
     pub fn send_shutdown(&mut self) -> Result<(), DaemonError> {
-        self.send_command(&HolderCommand::Shutdown)
+        self.write_raw_command(&HolderCommand::Shutdown)
     }
 
     pub fn send_command(&mut self, cmd: &HolderCommand) -> Result<(), DaemonError> {
+        match cmd {
+            HolderCommand::Input(bytes) => self.send_input(bytes),
+            HolderCommand::Resize(_) | HolderCommand::Shutdown => self.write_raw_command(cmd),
+        }
+    }
+
+    fn write_raw_command(&mut self, cmd: &HolderCommand) -> Result<(), DaemonError> {
         let frame = encode_holder_command(cmd)?;
         self.stream
             .write_all(&frame)
@@ -1525,14 +1912,26 @@ impl PtyHolderClient {
     }
 
     /// Reads the next [`HolderEvent`] frame, returning `Ok(None)` upon clean socket EOF.
+    ///
+    /// Internal [`HolderEvent::InputConsumed`] credit frames are applied automatically to
+    /// replenish [`Self::available_input_window`].
     pub fn read_next_event(&mut self) -> Result<Option<HolderEvent>, DaemonError> {
+        if let Some(event) = self.pop_pending_event() {
+            return Ok(Some(event));
+        }
+
         let mut scratch = [0_u8; 16_384];
         loop {
-            if let Some((tag, payload)) = self.decoder.next_raw_frame()? {
-                return decode_holder_event(tag, &payload).map(Some);
+            self.drain_decoded_wire_events()?;
+            if let Some(event) = self.pop_pending_event() {
+                return Ok(Some(event));
             }
             match self.stream.read(&mut scratch) {
-                Ok(0) => return Ok(None),
+                Ok(0) => {
+                    self.pty_closed = true;
+                    self.input_window_available = 0;
+                    return Ok(None);
+                },
                 Ok(n) => self.decoder.push_bytes(&scratch[..n])?,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(source) => {
@@ -1545,9 +1944,236 @@ impl PtyHolderClient {
         }
     }
 
-    /// Unwraps the underlying verified [`UnixStream`] and any buffered decoder bytes.
-    pub fn into_parts(self) -> (UnixStream, HolderFrameDecoder) {
-        (self.stream, self.decoder)
+    fn observe_wire_event(&mut self, event: &HolderEvent) {
+        match event {
+            HolderEvent::Hello(hello) => {
+                self.input_queue_capacity = usize::try_from(hello.input_queue_capacity)
+                    .unwrap_or(MAX_PTY_INPUT_QUEUE_BYTES);
+                self.input_window_available =
+                    usize::try_from(hello.input_queue_available).unwrap_or(0);
+                self.child_exit_code = hello.child_exit_code;
+                self.pty_closed = hello.child_exit_code.is_some();
+            },
+            HolderEvent::InputConsumed { bytes } => {
+                if !self.pty_closed {
+                    self.input_window_available = self
+                        .input_window_available
+                        .saturating_add(*bytes as usize)
+                        .min(self.input_queue_capacity);
+                }
+            },
+            HolderEvent::InputRejected {
+                accepted_bytes,
+                rejected_bytes,
+                reason,
+            } => {
+                if *reason == InputRejectReason::PtyClosed {
+                    self.pty_closed = true;
+                    self.input_window_available = 0;
+                }
+                match &mut self.latched_rejection {
+                    Some((acc, rej, existing_reason)) => {
+                        *acc = acc.saturating_add(*accepted_bytes);
+                        *rej = rej.saturating_add(*rejected_bytes);
+                        if *reason == InputRejectReason::PtyClosed {
+                            *existing_reason = InputRejectReason::PtyClosed;
+                        }
+                    },
+                    None => {
+                        self.latched_rejection = Some((*accepted_bytes, *rejected_bytes, *reason));
+                    },
+                }
+            },
+            HolderEvent::ChildExited { exit_code } => {
+                self.child_exit_code = Some(*exit_code);
+                self.pty_closed = true;
+                self.input_window_available = 0;
+            },
+            HolderEvent::Output { .. } | HolderEvent::TitleChanged { .. } => {},
+        }
+    }
+
+    fn enqueue_pending_event(&mut self, event: HolderEvent) {
+        self.pending_event_bytes = self
+            .pending_event_bytes
+            .saturating_add(approx_holder_event_bytes(&event));
+        self.pending_events.push_back(event);
+    }
+
+    fn pop_pending_event(&mut self) -> Option<HolderEvent> {
+        let event = self.pending_events.pop_front()?;
+        self.pending_event_bytes = self
+            .pending_event_bytes
+            .saturating_sub(approx_holder_event_bytes(&event));
+        Some(event)
+    }
+
+    fn drain_decoded_wire_events(&mut self) -> Result<(), DaemonError> {
+        while let Some((tag, payload)) = self.decoder.next_raw_frame()? {
+            let event = decode_holder_event(tag, &payload)?;
+            self.observe_wire_event(&event);
+            if !matches!(event, HolderEvent::InputConsumed { .. }) {
+                self.enqueue_pending_event(event);
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_drain_nonblocking_events(&mut self) -> Result<(), DaemonError> {
+        self.drain_decoded_wire_events()?;
+        let mut scratch = [0_u8; 16_384];
+        while self.pending_event_bytes < MAX_CLIENT_PENDING_EVENT_BYTES {
+            let mut pfd = [PollFd::new(self.stream.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut pfd, PollTimeout::ZERO) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let revents = pfd[0].revents().unwrap_or(PollFlags::empty());
+                    if !revents
+                        .intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+                    {
+                        break;
+                    }
+                },
+                Err(Errno::EINTR) => continue,
+                Err(source) => {
+                    return Err(DaemonError::Nix {
+                        context: "polling pty-holder client socket for flow-control updates",
+                        source,
+                    });
+                },
+            }
+
+            match self.stream.read(&mut scratch) {
+                Ok(0) => {
+                    self.pty_closed = true;
+                    self.input_window_available = 0;
+                    break;
+                },
+                Ok(n) => {
+                    self.decoder.push_bytes(&scratch[..n])?;
+                    self.drain_decoded_wire_events()?;
+                },
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(source) => {
+                    return Err(DaemonError::Io {
+                        context: "draining ready HolderEvents from pty-holder socket",
+                        source,
+                    });
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_for_input_credit(
+        &mut self,
+        sent_bytes: usize,
+        remaining_bytes: usize,
+    ) -> Result<(), DaemonError> {
+        let mut scratch = [0_u8; 16_384];
+        while self.input_window_available == 0 {
+            self.drain_decoded_wire_events()?;
+            if let Some((_, rejected_bytes, reason)) = self.latched_rejection.take() {
+                let actual_accepted = sent_bytes.saturating_sub(rejected_bytes as usize);
+                let total_rejected = (rejected_bytes as usize).saturating_add(remaining_bytes);
+                return Err(DaemonError::PtyInputRejected {
+                    accepted_bytes: u32::try_from(actual_accepted).unwrap_or(u32::MAX),
+                    rejected_bytes: u32::try_from(total_rejected).unwrap_or(u32::MAX),
+                    reason,
+                });
+            }
+            if self.pty_closed {
+                return Err(DaemonError::PtyInputRejected {
+                    accepted_bytes: u32::try_from(sent_bytes).unwrap_or(u32::MAX),
+                    rejected_bytes: u32::try_from(remaining_bytes).unwrap_or(u32::MAX),
+                    reason: InputRejectReason::PtyClosed,
+                });
+            }
+            if self.input_window_available > 0 {
+                return Ok(());
+            }
+            if self.pending_event_bytes >= MAX_CLIENT_PENDING_EVENT_BYTES {
+                return Err(DaemonError::PtyInputBackpressure {
+                    sent_bytes,
+                    remaining_bytes,
+                    detail: "client buffered event queue reached 16 MiB while waiting for PTY stdin to drain; drain read_next_event() or use try_send_input()".to_owned(),
+                });
+            }
+
+            match self.stream.read(&mut scratch) {
+                Ok(0) => {
+                    self.pty_closed = true;
+                    self.input_window_available = 0;
+                    return Err(DaemonError::PtyInputBackpressure {
+                        sent_bytes,
+                        remaining_bytes,
+                        detail: "pty-holder closed socket while waiting for PTY input buffer space"
+                            .to_owned(),
+                    });
+                },
+                Ok(n) => {
+                    self.decoder.push_bytes(&scratch[..n])?;
+                    self.drain_decoded_wire_events()?;
+                },
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Err(DaemonError::PtyInputBackpressure {
+                        sent_bytes,
+                        remaining_bytes,
+                        detail: "timed out waiting for child process to consume PTY stdin"
+                            .to_owned(),
+                    });
+                },
+                Err(source) => {
+                    return Err(DaemonError::Io {
+                        context: "waiting for PTY input flow-control credit",
+                        source,
+                    });
+                },
+            }
+        }
+
+        if let Some((_, rejected_bytes, reason)) = self.latched_rejection.take() {
+            let actual_accepted = sent_bytes.saturating_sub(rejected_bytes as usize);
+            let total_rejected = (rejected_bytes as usize).saturating_add(remaining_bytes);
+            return Err(DaemonError::PtyInputRejected {
+                accepted_bytes: u32::try_from(actual_accepted).unwrap_or(u32::MAX),
+                rejected_bytes: u32::try_from(total_rejected).unwrap_or(u32::MAX),
+                reason,
+            });
+        }
+        if self.pty_closed {
+            return Err(DaemonError::PtyInputRejected {
+                accepted_bytes: u32::try_from(sent_bytes).unwrap_or(u32::MAX),
+                rejected_bytes: u32::try_from(remaining_bytes).unwrap_or(u32::MAX),
+                reason: InputRejectReason::PtyClosed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Unwraps the underlying verified [`UnixStream`] and flow-control state.
+    pub fn into_parts(self) -> PtyHolderClientParts {
+        PtyHolderClientParts {
+            stream: self.stream,
+            decoder: self.decoder,
+            pending_events: self.pending_events,
+            input_queue_capacity: self.input_queue_capacity,
+            input_window_available: self.input_window_available,
+            child_exit_code: self.child_exit_code,
+        }
+    }
+}
+
+fn approx_holder_event_bytes(event: &HolderEvent) -> usize {
+    match event {
+        HolderEvent::Hello(hello) => 64 + hello.current_title.len(),
+        HolderEvent::Output { data, .. } => 32 + data.len(),
+        HolderEvent::TitleChanged { title } => 24 + title.len(),
+        HolderEvent::ChildExited { .. } => 16,
+        HolderEvent::InputConsumed { .. } => 16,
+        HolderEvent::InputRejected { .. } => 24,
     }
 }
 
@@ -1663,6 +2289,8 @@ mod tests {
                 ring_end_offset: 128,
                 current_title: "zsh".to_owned(),
                 child_exit_code: None,
+                input_queue_capacity: 1_048_576,
+                input_queue_available: 1_048_576,
             }),
             HolderEvent::Output {
                 stream_offset: 128,
@@ -1670,6 +2298,17 @@ mod tests {
             },
             HolderEvent::TitleChanged {
                 title: "cargo test".to_owned(),
+            },
+            HolderEvent::InputConsumed { bytes: 65_536 },
+            HolderEvent::InputRejected {
+                accepted_bytes: 1_024,
+                rejected_bytes: 4_096,
+                reason: InputRejectReason::QueueFull,
+            },
+            HolderEvent::InputRejected {
+                accepted_bytes: 0,
+                rejected_bytes: 512,
+                reason: InputRejectReason::PtyClosed,
             },
             HolderEvent::ChildExited { exit_code: 0 },
         ];
@@ -1946,6 +2585,137 @@ mod tests {
         Ok(())
     }
 
+    fn posix_cksum_crc32(data: &[u8]) -> u32 {
+        fn byte_crc(val: u8) -> u32 {
+            let mut c = u32::from(val) << 24;
+            for _ in 0..8 {
+                if (c & 0x8000_0000) != 0 {
+                    c = (c << 1) ^ 0x04C1_1DB7;
+                } else {
+                    c <<= 1;
+                }
+            }
+            c
+        }
+
+        let mut crc = 0_u32;
+        for &b in data {
+            let idx = ((crc >> 24) as u8) ^ b;
+            crc = (crc << 8) ^ byte_crc(idx);
+        }
+        let mut n = data.len();
+        while n > 0 {
+            let b = (n & 0xFF) as u8;
+            let idx = ((crc >> 24) as u8) ^ b;
+            crc = (crc << 8) ^ byte_crc(idx);
+            n >>= 8;
+        }
+        !crc
+    }
+
+    #[test]
+    fn large_paste_during_temporary_stdin_pause_delivers_all_bytes_losslessly()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-ph6-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x06; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+        let scrollback_dir = paths.tab_scrollback_dir(tab_id);
+
+        // `1.5` MiB (`> MAX_PTY_INPUT_QUEUE_BYTES = 1` MiB) of varied printable ASCII bytes so any
+        // truncation, dropped slice, reordering, or duplication alters both byte count and CRC-32.
+        let paste_len = 1_572_864_usize;
+        let paste_payload: Vec<u8> = (0..paste_len)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(i >> 7)) % 95) as u8 + 32)
+            .collect();
+        let expected_crc = posix_cksum_crc32(&paste_payload);
+
+        let script = format!(
+            "stty -icanon -echo min 1 time 0; printf '\\nPAUSE_READY\\n'; sleep 0.3; out=$(head -c {paste_len} | cksum); printf '\\nCKSUM=%s:DONE\\n' \"$out\""
+        );
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir,
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), script],
+            },
+            max_segment_payload_len: 65_536,
+            shutdown_grace_ms: 100,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client, hello) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(10)))?;
+        assert_eq!(
+            hello.input_queue_capacity as usize,
+            MAX_PTY_INPUT_QUEUE_BYTES
+        );
+        assert_eq!(
+            hello.input_queue_available as usize,
+            MAX_PTY_INPUT_QUEUE_BYTES
+        );
+
+        let mut out = String::new();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline && !out.contains("PAUSE_READY") {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                out.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(out.contains("PAUSE_READY"));
+
+        // Send all `1.5` MiB while the child is paused inside `sleep 0.3`; flow control must pace
+        // frames against `InputConsumed` credits and deliver every single byte losslessly.
+        for chunk in paste_payload.chunks(65_536) {
+            client.send_input(chunk)?;
+        }
+
+        let mut observed_cksum: Option<(u32, usize)> = None;
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < finish_deadline && observed_cksum.is_none() {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                out.push_str(&String::from_utf8_lossy(&data));
+                for line in out.lines() {
+                    if let Some(idx) = line.find("CKSUM=")
+                        && let Some((raw, _)) = line[idx + "CKSUM=".len()..].split_once(":DONE")
+                    {
+                        let mut parts = raw.split_whitespace();
+                        if let (Some(crc_s), Some(len_s)) = (parts.next(), parts.next())
+                            && let (Ok(crc), Ok(len)) =
+                                (crc_s.parse::<u32>(), len_s.parse::<usize>())
+                        {
+                            observed_cksum = Some((crc, len));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            observed_cksum,
+            Some((expected_crc, paste_len)),
+            "expected lossless delivery of all {paste_len} bytes, output was: {out}"
+        );
+
+        client.send_shutdown()?;
+        while client.read_next_event()?.is_some() {}
+        drop(client);
+        assert!(holder_child.wait()?.success());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     #[test]
     fn large_paste_with_unread_stdin_does_not_block_resize_or_shutdown()
     -> Result<(), Box<dyn core::error::Error>> {
@@ -1971,7 +2741,7 @@ mod tests {
                 program: PathBuf::from("/bin/sh"),
                 args: vec![
                     "-c".to_owned(),
-                    "stty -echo; printf 'READY_%s\\n' UNREAD_STDIN; sleep 60".to_owned(),
+                    "stty -icanon -echo; printf 'READY_%s\\n' UNREAD_STDIN; sleep 60".to_owned(),
                 ],
             },
             max_segment_payload_len: 4096,
@@ -1990,13 +2760,41 @@ mod tests {
         }
         assert!(out.contains("READY_UNREAD_STDIN"));
 
-        // Flood `1.5` MiB (`> MAX_PTY_INPUT_QUEUE_BYTES`) while `sleep 60` is not reading stdin.
+        // 1. Non-blocking `try_send_input` saturates the `1`-MiB holder window and then reports `0`
+        //    accepted bytes rather than silently dropping input or clogging `holders/<tab_id>.sock`.
         let chunk = vec![b'x'; 65_536];
+        let mut total_accepted = 0_usize;
         for _ in 0..24 {
-            client.send_input(&chunk)?;
+            let n = client.try_send_input(&chunk)?;
+            total_accepted += n;
+            if n == 0 {
+                break;
+            }
         }
+        assert!(
+            total_accepted >= MAX_PTY_INPUT_QUEUE_BYTES,
+            "expected at least 1 MiB accepted before backpressure, got {total_accepted}"
+        );
+        assert_eq!(client.available_input_window(), 0);
+        assert_eq!(client.try_send_input(&chunk)?, 0);
 
-        // Control commands (`Resize` and `Shutdown`) must remain readable and execute immediately.
+        // 2. Blocking `send_input` surfaces `DaemonError::PtyInputBackpressure` on timeout rather
+        //    than silently truncating and returning `Ok(())`.
+        client.set_io_timeout(Some(Duration::from_millis(120)))?;
+        let err = client
+            .send_input(&chunk)
+            .expect_err("send_input must report backpressure when stdin remains unread");
+        assert!(
+            matches!(err, DaemonError::PtyInputBackpressure {
+                sent_bytes: 0,
+                remaining_bytes: 65_536,
+                ..
+            }),
+            "unexpected error variant: {err:?}"
+        );
+        client.set_io_timeout(Some(Duration::from_secs(5)))?;
+
+        // 3. Control commands (`Resize` and `Shutdown`) remain immediately readable and execute promptly.
         client.send_resize(TerminalWindowSize {
             cols: 120,
             rows: 40,
@@ -2009,6 +2807,106 @@ mod tests {
 
         let exit_status = holder_child.wait()?;
         assert!(exit_status.success());
+        assert!(!holder_sock.exists());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn raw_unpaced_input_flood_emits_input_rejected_and_keeps_shutdown_responsive()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-ph7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x07; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+        let scrollback_dir = paths.tab_scrollback_dir(tab_id);
+
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir,
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "stty -icanon -echo; printf 'RAW_FLOOD_READY\\n'; sleep 60".to_owned(),
+                ],
+            },
+            max_segment_payload_len: 4096,
+            shutdown_grace_ms: 100,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client, _) = PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+
+        let mut out = String::new();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline && !out.contains("RAW_FLOOD_READY") {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                out.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(out.contains("RAW_FLOOD_READY"));
+
+        // Unwrap raw `UnixStream` and intentionally bypass `PtyHolderClient`'s credit window.
+        let PtyHolderClientParts {
+            mut stream,
+            mut decoder,
+            ..
+        } = client.into_parts();
+
+        let raw_input_frame = encode_holder_command(&HolderCommand::Input(vec![b'z'; 65_536]))?;
+        for _ in 0..24 {
+            stream.write_all(&raw_input_frame)?;
+        }
+        stream.write_all(&encode_holder_command(&HolderCommand::Shutdown)?)?;
+        stream.flush()?;
+
+        let mut total_rejected = 0_u64;
+        let mut saw_child_exited = false;
+        let mut scratch = [0_u8; 16_384];
+        loop {
+            while let Some((tag, payload)) = decoder.next_raw_frame()? {
+                match decode_holder_event(tag, &payload)? {
+                    HolderEvent::InputRejected {
+                        rejected_bytes,
+                        reason: InputRejectReason::QueueFull,
+                        ..
+                    } => {
+                        total_rejected += u64::from(rejected_bytes);
+                    },
+                    HolderEvent::ChildExited { .. } => {
+                        saw_child_exited = true;
+                    },
+                    _ => {},
+                }
+            }
+            match stream.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => decoder.push_bytes(&scratch[..n])?,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(Box::new(err)),
+            }
+        }
+
+        assert!(
+            total_rejected > 0,
+            "expected explicit HolderEvent::InputRejected(QueueFull) when peer bypasses flow-control window"
+        );
+        assert!(
+            saw_child_exited,
+            "Shutdown behind raw input flood must still execute"
+        );
+        assert!(holder_child.wait()?.success());
         assert!(!holder_sock.exists());
 
         fs::remove_dir_all(&root)?;

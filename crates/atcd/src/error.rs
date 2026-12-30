@@ -223,4 +223,22 @@ pub enum DaemonError {
         dir.display()
     )]
     ScrollbackReadContention { dir: PathBuf, attempts: usize },
+
+    #[error(
+        "PTY input stalled under backpressure after accepting {sent_bytes} byte(s) with {remaining_bytes} byte(s) unsent: {detail}"
+    )]
+    PtyInputBackpressure {
+        sent_bytes: usize,
+        remaining_bytes: usize,
+        detail: String,
+    },
+
+    #[error(
+        "pty-holder rejected {rejected_bytes} input byte(s) after accepting {accepted_bytes} byte(s) ({reason:?})"
+    )]
+    PtyInputRejected {
+        accepted_bytes: u32,
+        rejected_bytes: u32,
+        reason: crate::pty_holder::InputRejectReason,
+    },
 }
