@@ -45,4 +45,4 @@ permissions:
 
 jobs:
   rust:
-    uses: larry0x/tools/.github/workflows/rust.yml@48edd01d1b9388639e1fc533693a4d06ab7eeef3
+    uses: larry0x/tools/.github/workflows/rust.yml@8763af2ff63175f75db24030ef0b91e4cc97f78b

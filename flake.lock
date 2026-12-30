@@ -29,11 +29,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798560009,
-        "narHash": "sha256-0rwY2lJv6zHFD0lNSFnXTQo+iEWMr8TddnWlvkYAfNc=",
+        "lastModified": 1798608158,
+        "narHash": "sha256-m2k6XfqqZPFDo1fLgxE9btmPmkQs8qNpZpybFiITA+o=",
         "owner": "larry0x",
         "repo": "tools",
-        "rev": "48edd01d1b9388639e1fc533693a4d06ab7eeef3",
+        "rev": "8763af2ff63175f75db24030ef0b91e4cc97f78b",
         "type": "github"
       },
       "original": {

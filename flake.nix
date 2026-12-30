@@ -27,6 +27,7 @@
 
       toolsFiles = [
         ".editorconfig"
+        ".envrc"
         ".gitignore"
         ".markdownlint-cli2.yaml"
         ".yamlfmt.yaml"
