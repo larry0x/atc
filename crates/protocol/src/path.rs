@@ -427,21 +427,21 @@ mod tests {
     }
 
     #[test]
-    fn joining_validated_paths_preserves_canonical_form() {
-        let ws = HomeSubPath::try_new("workspace/atc");
-        let dir = RelFilePath::try_new("crates/protocol");
-        let leaf = RelFilePath::try_new("src/lib.rs");
-        if let (Ok(ws), Ok(dir), Ok(leaf)) = (ws, dir, leaf) {
-            let rel = dir.join(&leaf);
-            assert_eq!(rel.as_str(), "crates/protocol/src/lib.rs");
-            assert_eq!(
-                ws.join_rel(&rel).as_str(),
-                "workspace/atc/crates/protocol/src/lib.rs"
-            );
-            assert_eq!(
-                HomeSubPath::root().join_rel(&rel).as_str(),
-                "crates/protocol/src/lib.rs"
-            );
-        }
+    fn joining_validated_paths_preserves_canonical_form() -> Result<(), ProtocolError> {
+        let ws = HomeSubPath::try_new("workspace/atc")?;
+        let dir = RelFilePath::try_new("crates/protocol")?;
+        let leaf = RelFilePath::try_new("src/lib.rs")?;
+
+        let rel = dir.join(&leaf);
+        assert_eq!(rel.as_str(), "crates/protocol/src/lib.rs");
+        assert_eq!(
+            ws.join_rel(&rel).as_str(),
+            "workspace/atc/crates/protocol/src/lib.rs"
+        );
+        assert_eq!(
+            HomeSubPath::root().join_rel(&rel).as_str(),
+            "crates/protocol/src/lib.rs"
+        );
+        Ok(())
     }
 }
