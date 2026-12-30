@@ -2706,7 +2706,7 @@ mod tests {
     #[test]
     fn send_input_reports_full_request_delivery_counts_when_pty_closes_after_first_window()
     -> Result<(), Box<dyn core::error::Error>> {
-        use crate::holder_ipc::encode_raw_frame;
+        use {crate::holder_ipc::encode_raw_frame, std::sync::Barrier};
 
         // 1. Deterministic framed-socket test exercising `try_send_input_from_offset` directly
         //    with `prior_sent > 0` when `PtyInputClosed` arrives after an earlier window succeeded.
@@ -2721,6 +2721,9 @@ mod tests {
         let mock_sock = paths.holders_dir.join("mock-flow.sock");
         let listener = bind_private_unix_listener(&mock_sock)?;
         listener.set_nonblocking(false)?;
+
+        let iter1_returned = Barrier::new(2);
+        let closure_written = Barrier::new(2);
 
         std::thread::scope(|scope| -> Result<(), Box<dyn core::error::Error>> {
             let server = scope.spawn(|| -> Result<(), DaemonError> {
@@ -2747,13 +2750,16 @@ mod tests {
                         source,
                     })?;
 
-                // Read iteration 1's 4,096-byte Input frame (5-byte header + 4,096-byte payload).
+                // Read iteration 1's 4,096-byte Input frame (5-byte header + 4,096-byte payload),
+                // then wait until iteration 1 has returned `Ok(4_096)` on the client thread before
+                // emitting `PtyInputClosed`.
                 let mut first_frame = vec![0_u8; 5 + 4_096];
                 peer.read_exact(&mut first_frame)
                     .map_err(|source| DaemonError::Io {
                         context: "reading iteration-1 Input frame",
                         source,
                     })?;
+                iter1_returned.wait();
 
                 // Queue `PtyInputClosed { undelivered_bytes: 1_000 }` before iteration 2 calls
                 // `try_send_input_from_offset(&bytes[4096..], 4096)`.
@@ -2765,6 +2771,7 @@ mod tests {
                         context: "writing mock PtyInputClosed",
                         source,
                     })?;
+                closure_written.wait();
                 Ok(())
             });
 
@@ -2773,9 +2780,8 @@ mod tests {
             let full_req = vec![b'X'; 12_288];
             let first_sent = mock_client.try_send_input_from_offset(&full_req, 0)?;
             assert_eq!(first_sent, 4_096);
-
-            let mut pfd = [PollFd::new(mock_client.conn.as_fd(), PollFlags::POLLIN)];
-            let _ = poll(&mut pfd, PollTimeout::from(1_000_u16));
+            iter1_returned.wait();
+            closure_written.wait();
 
             match mock_client.try_send_input_from_offset(&full_req[first_sent..], first_sent) {
                 Err(DaemonError::PtyInputClosed {
