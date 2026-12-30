@@ -23,10 +23,10 @@ Shared wire data structures, validated domain newtypes, multiplexed framing code
 
 ## Phase 2 — `atcd` (`crates/atcd`) Core and Terminals
 
-Headless coordinator daemon and detached POSIX (Portable Operating System Interface) PTY holder architecture in `crates/atcd` (structured as a library target plus thin binary entrypoint, with zero `gpui` or graphics/windowing system library dependencies).
+Headless coordinator daemon and detached POSIX (Portable Operating System Interface) PTY holder architecture in binary crate `crates/atcd` (with zero `gpui` or graphics/windowing system library dependencies).
 
 - [x] **PR 2.1 — XDG (Cross-Desktop Group) paths, read-only daemon configuration, and transport security guards**:
-  - Add minimal headless dependencies for configuration and Unix credential/network inspection to `crates/atcd/Cargo.toml`, and split `crates/atcd` into `src/lib.rs` and `src/main.rs` so each subsystem can be tested directly.
+  - Add minimal headless dependencies for configuration and Unix credential/network inspection to `crates/atcd/Cargo.toml`.
   - Implement XDG directory resolution (`$XDG_CONFIG_HOME/atc` falling back to `$HOME/.config/atc`, and mode-`0700` `$XDG_STATE_HOME/atc` falling back to `$HOME/.local/state/atc`), read-only `$XDG_CONFIG_HOME/atc/atcd.toml` parsing with deterministic compiled defaults, and OS (Operating System) boot-identifier lookup (`kern.bootsessionuuid` on `aarch64-darwin` and `/proc/sys/kernel/random/boot_id` on `aarch64-linux` and `x86_64-linux`).
   - Implement the Tailscale and loopback TCP (Transmission Control Protocol) IP (Internet Protocol) validator (permitting IPv4 (Internet Protocol version `4`) addresses in `100.64.0.0/10` and `127.0.0.0/8` and IPv6 (Internet Protocol version `6`) addresses in `fd7a:115c:a1e0::/48` and `::1`, while rejecting `0.0.0.0`, `::`, LAN (Local Area Network), and public addresses on both bind configuration and accepted remote peers) together with mode-`0600` Unix domain socket binding and peer effective-UID (User Identifier) verification (`LOCAL_PEERCRED` on macOS, `SO_PEERCRED` on Linux), accompanied by unit and local socket tests.
 - [ ] **PR 2.2 — SQLite WAL (Write-Ahead Logging) persistence and boot-lifecycle reconciliation**:
