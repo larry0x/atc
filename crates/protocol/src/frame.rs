@@ -752,4 +752,57 @@ mod tests {
         assert_eq!(decoder.buffered_len(), 0);
         Ok(())
     }
+
+    #[test]
+    fn max_editable_file_with_escaped_control_chars_round_trips_read_and_write_frames()
+    -> Result<(), ProtocolError> {
+        // An 8-mebibyte (`MAX_EDITABLE_FILE_LEN`) UTF-8 file filled with `\t` and `\x1b`
+        // would expand to 16..48 mebibytes under plain JSON string escaping. Verify that both
+        // `RequestOp::WriteFile` and `FileReadResult::Utf8` stay well within `MAX_FRAME_PAYLOAD_LEN`
+        // and round-trip identically through `FrameDecoder`.
+        let pattern = "\t\x1b\"\\";
+        let repeat_count = (crate::records::MAX_EDITABLE_FILE_LEN as usize) / pattern.len();
+        let worst_case_content = pattern.repeat(repeat_count);
+        assert_eq!(
+            worst_case_content.len() as u64,
+            crate::records::MAX_EDITABLE_FILE_LEN
+        );
+
+        let ws_id = crate::id::WorkspaceId::from_bytes([0x33; 16]);
+        let rel_path = crate::path::RelFilePath::try_new("logs/escaped.txt")?;
+        let digest = crate::digest::Sha256Digest::from_bytes([0x44; 32]);
+
+        let write_frame = ClientFrame::Control(ClientControl::Request {
+            id: RequestId::new(101),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path,
+                content: worst_case_content.clone(),
+                expected_sha256: digest,
+            },
+        });
+        let write_wire = write_frame.encode_to_vec()?;
+        assert!(write_wire.len() <= FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD_LEN);
+
+        let mut client_decoder = FrameDecoder::new();
+        client_decoder.extend_from_slice(&write_wire);
+        assert_eq!(client_decoder.decode_client_frame()?, Some(write_frame));
+
+        let read_frame = ServerFrame::Control(ServerControl::Response {
+            id: RequestId::new(101),
+            result: Ok(ResponseBody::FileRead(
+                crate::records::FileReadResult::Utf8 {
+                    content: worst_case_content,
+                    sha256: digest,
+                },
+            )),
+        });
+        let read_wire = read_frame.encode_to_vec()?;
+        assert!(read_wire.len() <= FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD_LEN);
+
+        let mut server_decoder = FrameDecoder::new();
+        server_decoder.extend_from_slice(&read_wire);
+        assert_eq!(server_decoder.decode_server_frame()?, Some(read_frame));
+        Ok(())
+    }
 }

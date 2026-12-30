@@ -147,6 +147,7 @@ pub enum RequestOp {
     WriteFile {
         workspace_id: WorkspaceId,
         rel_path: RelFilePath,
+        #[serde(with = "crate::base64_utf8")]
         content: String,
         expected_sha256: Sha256Digest,
     },

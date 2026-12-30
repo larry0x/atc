@@ -3,6 +3,7 @@
 
 //! Shared wire newtypes, framing, RPC schema, and pure deterministic snapshot reducers for ATC.
 
+mod base64_utf8;
 pub mod digest;
 pub mod error;
 pub mod frame;

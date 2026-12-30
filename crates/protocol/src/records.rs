@@ -270,6 +270,7 @@ pub enum NonEditableReason {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FileReadResult {
     Utf8 {
+        #[serde(with = "crate::base64_utf8")]
         content: String,
         sha256: Sha256Digest,
     },
