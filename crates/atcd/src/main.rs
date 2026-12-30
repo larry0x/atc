@@ -9,11 +9,31 @@ mod boot_id;
 mod config;
 mod error;
 mod paths;
+mod pty_holder;
+mod ring_log;
 mod store;
+mod terminal_stream;
 mod transport;
 
 fn main() {
-    // FIXME(PR 2.4): wire `atcd serve` and `atcd pty-holder` CLI entrypoint.
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("pty-holder") => {
+            if let Err(err) = pty_holder::run_cli_from_args(&args[2..]) {
+                eprintln!("atcd pty-holder error: {err}");
+                std::process::exit(1);
+            }
+        },
+        Some("pty-child-exec") => {
+            if let Err(err) = pty_holder::run_child_exec_cli_from_args(&args[2..]) {
+                eprintln!("atcd pty-child-exec error: {err}");
+                std::process::exit(127);
+            }
+        },
+        _ => {
+            // FIXME(PR 2.4): wire `atcd serve` coordinator entrypoint.
+        },
+    }
 }
 
 #[cfg(test)]
@@ -69,5 +89,18 @@ mod error_source_tests {
             source: proto_err,
         };
         assert!(persisted_proto_err.source().is_some());
+
+        let rustix_err = DaemonError::Rustix {
+            context: "sample rustix",
+            source: rustix::io::Errno::PERM,
+        };
+        assert!(rustix_err.source().is_some());
+
+        let json_err = serde_json::from_str::<u32>("not-json").expect_err("invalid json");
+        let daemon_json_err = DaemonError::Json {
+            context: "sample json",
+            source: json_err,
+        };
+        assert!(daemon_json_err.source().is_some());
     }
 }

@@ -9,8 +9,9 @@ publish = false
 
 [workspace.dependencies]
 atc-protocol = { path = "crates/protocol" }
-nix          = { version = "0.32", default-features = false, features = ["hostname", "net", "socket", "user"] }
+nix          = { version = "0.32", default-features = false, features = ["fs", "hostname", "net", "poll", "process", "signal", "socket", "term", "user"] }
 rusqlite     = { version = "0.44", default-features = false, features = ["bundled"] }
+rustix       = { version = "1.1", default-features = false, features = ["process", "std", "termios"] }
 serde        = { version = "1.0", default-features = false, features = ["derive", "std"] }
 serde_json   = { version = "1.0", default-features = false, features = ["std"] }
 thiserror    = { version = "2.0", default-features = false }

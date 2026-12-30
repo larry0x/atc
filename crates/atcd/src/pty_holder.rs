@@ -1,0 +1,1860 @@
+use {
+    crate::{
+        error::DaemonError,
+        ring_log::{MAX_SEGMENT_PAYLOAD_LEN, RingLog},
+        store::HolderPid,
+        terminal_stream::{DEFAULT_TERMINAL_TAB_TITLE, OscTitleScanner},
+        transport::{accept_verified_unix_peer, bind_private_unix_listener, verify_unix_peer_uid},
+    },
+    atc_protocol::TabId,
+    core::time::Duration,
+    nix::{
+        errno::Errno,
+        fcntl::{FcntlArg, OFlag, fcntl},
+        poll::{PollFd, PollFlags, PollTimeout, poll},
+        pty::{OpenptyResult, Winsize as NixWinsize, openpty},
+        sys::signal::{Signal, killpg},
+        unistd::{Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getsid, setsid},
+    },
+    rustix::{
+        process::ioctl_tiocsctty,
+        termios::{Winsize as RustixWinsize, tcsetwinsize},
+    },
+    serde::{Deserialize, Serialize},
+    std::{
+        collections::VecDeque,
+        fs::{self, OpenOptions},
+        io::{BufRead, BufReader, ErrorKind, Read, Write},
+        os::{
+            fd::{AsFd, OwnedFd},
+            unix::{
+                fs::{MetadataExt, PermissionsExt},
+                net::{UnixListener, UnixStream},
+                process::{CommandExt, ExitStatusExt},
+            },
+        },
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        time::Instant,
+    },
+};
+
+/// Default `2`-second grace window after `SIGHUP` before escalating to `SIGTERM` / `SIGKILL` (`docs/spec.md` Section `3.4`).
+pub const DEFAULT_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+const SIGTERM_ESCALATION_WAIT: Duration = Duration::from_millis(250);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const EVENT_LOOP_POLL_TIMEOUT_MS: u16 = 50;
+
+/// Fixed 5-byte frame header (`4`-byte big-endian payload length + `1`-byte frame tag) on `holders/<tab_id>.sock`.
+pub const HOLDER_FRAME_HEADER_LEN: usize = 5;
+
+/// Maximum payload length (`1` mebibyte) of a single control or output frame over `holders/<tab_id>.sock`.
+pub const MAX_HOLDER_FRAME_PAYLOAD_LEN: usize = 1_048_576;
+
+const MAX_COORDINATOR_OUTBOUND_QUEUE_BYTES: usize = 2 * 1_048_576;
+const MAX_PTY_INPUT_QUEUE_BYTES: usize = 1_048_576;
+const PTY_READ_CHUNK_LEN: usize = 32_768;
+
+const CMD_TAG_INPUT: u8 = 0x01;
+const CMD_TAG_RESIZE: u8 = 0x02;
+const CMD_TAG_SHUTDOWN: u8 = 0x03;
+
+const EVT_TAG_HELLO: u8 = 0x10;
+const EVT_TAG_OUTPUT: u8 = 0x11;
+const EVT_TAG_TITLE_CHANGED: u8 = 0x12;
+const EVT_TAG_CHILD_EXITED: u8 = 0x13;
+
+/// CLI flag carrying the serialized [`PtyHolderLaunchSpec`] JSON passed to `atcd pty-holder`.
+pub const SPEC_JSON_FLAG: &str = "--spec-json";
+
+#[cfg(test)]
+const TEST_TRAMPOLINE_MODE_ENV: &str = "ATCD_TEST_CHILD_TRAMPOLINE_MODE";
+#[cfg(test)]
+const TEST_CHILD_EXEC_JSON_ENV: &str = "ATCD_TEST_PTY_CHILD_EXEC_JSON";
+#[cfg(test)]
+const TEST_HOLDER_SPEC_JSON_ENV: &str = "ATCD_TEST_PTY_HOLDER_SPEC_JSON";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PtyChildExecSpec {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+/// Character-cell and pixel dimensions applied to a POSIX PTY via `TIOCSWINSZ`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalWindowSize {
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_w: u16,
+    pub pixel_h: u16,
+}
+
+impl Default for TerminalWindowSize {
+    fn default() -> Self {
+        Self {
+            cols: 80,
+            rows: 24,
+            pixel_w: 0,
+            pixel_h: 0,
+        }
+    }
+}
+
+impl TerminalWindowSize {
+    pub fn to_nix_winsize(self) -> NixWinsize {
+        NixWinsize {
+            ws_row: self.rows.max(1),
+            ws_col: self.cols.max(1),
+            ws_xpixel: self.pixel_w,
+            ws_ypixel: self.pixel_h,
+        }
+    }
+
+    pub fn to_rustix_winsize(self) -> RustixWinsize {
+        RustixWinsize {
+            ws_row: self.rows.max(1),
+            ws_col: self.cols.max(1),
+            ws_xpixel: self.pixel_w,
+            ws_ypixel: self.pixel_h,
+        }
+    }
+}
+
+/// Command executed inside the subsidiary PTY by `atcd pty-holder`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum HolderShellCommand {
+    /// Standard production login shell (`$SHELL -l`, falling back to `passwd` shell `-l`, then `/bin/sh -l`).
+    LoginShell,
+    /// Explicit executable and argument vector (used for deterministic testing).
+    Custom { program: PathBuf, args: Vec<String> },
+}
+
+/// Launch specification passed to a detached `atcd pty-holder` subprocess.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyHolderLaunchSpec {
+    pub tab_id: TabId,
+    pub workspace_dir: PathBuf,
+    pub holder_socket_path: PathBuf,
+    pub scrollback_dir: PathBuf,
+    pub initial_size: TerminalWindowSize,
+    pub shell: HolderShellCommand,
+    pub max_segment_payload_len: usize,
+    pub shutdown_grace_ms: u64,
+}
+
+impl PtyHolderLaunchSpec {
+    /// Constructs a production `PtyHolderLaunchSpec` with `4`-MiB `RingLog` segments and a `2`-second shutdown grace timeout.
+    pub fn new_login_shell(
+        tab_id: TabId,
+        workspace_dir: PathBuf,
+        holder_socket_path: PathBuf,
+        scrollback_dir: PathBuf,
+        initial_size: TerminalWindowSize,
+    ) -> Self {
+        Self {
+            tab_id,
+            workspace_dir,
+            holder_socket_path,
+            scrollback_dir,
+            initial_size,
+            shell: HolderShellCommand::LoginShell,
+            max_segment_payload_len: MAX_SEGMENT_PAYLOAD_LEN,
+            shutdown_grace_ms: u64::try_from(DEFAULT_SHUTDOWN_GRACE_TIMEOUT.as_millis())
+                .unwrap_or(2_000),
+        }
+    }
+}
+
+/// Initial handshake metadata sent immediately by `atcd pty-holder` whenever `atcd serve` connects or reattaches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderHello {
+    pub tab_id: TabId,
+    pub holder_pid: i32,
+    pub shell_pid: u32,
+    pub ring_start_offset: u64,
+    pub ring_end_offset: u64,
+    pub current_title: String,
+    pub child_exit_code: Option<i32>,
+}
+
+/// Commands sent from `atcd serve` to `atcd pty-holder` over `holders/<tab_id>.sock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderCommand {
+    Input(Vec<u8>),
+    Resize(TerminalWindowSize),
+    Shutdown,
+}
+
+/// Events streamed from `atcd pty-holder` to `atcd serve` over `holders/<tab_id>.sock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HolderEvent {
+    Hello(HolderHello),
+    Output { stream_offset: u64, data: Vec<u8> },
+    TitleChanged { title: String },
+    ChildExited { exit_code: i32 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StartupReadinessLine {
+    ok: bool,
+    holder_pid: Option<i32>,
+    shell_pid: Option<u32>,
+    error: Option<String>,
+}
+
+/// Pure login-shell path selector implementing Section `3.2`:
+/// `$SHELL` -> `passwd` shell -> `/bin/sh`.
+pub fn select_shell_path(
+    env_shell: Option<&str>,
+    passwd_shell: Option<&str>,
+    is_executable_file: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    for candidate in [env_shell, passwd_shell].into_iter().flatten() {
+        if !candidate.is_empty() && !candidate.contains('\0') {
+            let path = Path::new(candidate);
+            if path.is_absolute() && is_executable_file(path) {
+                return path.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from("/bin/sh")
+}
+
+/// Resolves the active user's login shell executable on the host OS.
+pub fn resolve_login_shell_path() -> PathBuf {
+    let env_shell = std::env::var("SHELL").ok();
+    let passwd_shell = User::from_uid(Uid::effective())
+        .ok()
+        .flatten()
+        .and_then(|u| u.shell.into_os_string().into_string().ok());
+
+    select_shell_path(
+        env_shell.as_deref(),
+        passwd_shell.as_deref(),
+        is_executable_regular_file,
+    )
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+/// Pure frame encoder for [`HolderCommand`].
+pub fn encode_holder_command(cmd: &HolderCommand) -> Result<Vec<u8>, DaemonError> {
+    match cmd {
+        HolderCommand::Input(bytes) => encode_raw_holder_frame(CMD_TAG_INPUT, bytes),
+        HolderCommand::Resize(size) => {
+            let mut payload = [0_u8; 8];
+            payload[0..2].copy_from_slice(&size.cols.to_be_bytes());
+            payload[2..4].copy_from_slice(&size.rows.to_be_bytes());
+            payload[4..6].copy_from_slice(&size.pixel_w.to_be_bytes());
+            payload[6..8].copy_from_slice(&size.pixel_h.to_be_bytes());
+            encode_raw_holder_frame(CMD_TAG_RESIZE, &payload)
+        },
+        HolderCommand::Shutdown => encode_raw_holder_frame(CMD_TAG_SHUTDOWN, &[]),
+    }
+}
+
+/// Pure frame decoder for a single `(tag, payload)` [`HolderCommand`].
+pub fn decode_holder_command(tag: u8, payload: &[u8]) -> Result<HolderCommand, DaemonError> {
+    match tag {
+        CMD_TAG_INPUT => Ok(HolderCommand::Input(payload.to_vec())),
+        CMD_TAG_RESIZE => {
+            if payload.len() != 8 {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderCommand::Resize",
+                    detail: format!("expected 8-byte payload, got {} bytes", payload.len()),
+                });
+            }
+            let cols = u16::from_be_bytes([payload[0], payload[1]]);
+            let rows = u16::from_be_bytes([payload[2], payload[3]]);
+            let pixel_w = u16::from_be_bytes([payload[4], payload[5]]);
+            let pixel_h = u16::from_be_bytes([payload[6], payload[7]]);
+            Ok(HolderCommand::Resize(TerminalWindowSize {
+                cols,
+                rows,
+                pixel_w,
+                pixel_h,
+            }))
+        },
+        CMD_TAG_SHUTDOWN => {
+            if !payload.is_empty() {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderCommand::Shutdown",
+                    detail: format!("expected empty payload, got {} bytes", payload.len()),
+                });
+            }
+            Ok(HolderCommand::Shutdown)
+        },
+        other => Err(DaemonError::HolderProtocol {
+            context: "decoding HolderCommand tag",
+            detail: format!("unknown command tag 0x{other:02x}"),
+        }),
+    }
+}
+
+/// Pure frame encoder for [`HolderEvent`].
+pub fn encode_holder_event(event: &HolderEvent) -> Result<Vec<u8>, DaemonError> {
+    match event {
+        HolderEvent::Hello(hello) => {
+            let json = serde_json::to_vec(hello).map_err(|source| DaemonError::Json {
+                context: "serializing HolderHello",
+                source,
+            })?;
+            encode_raw_holder_frame(EVT_TAG_HELLO, &json)
+        },
+        HolderEvent::Output {
+            stream_offset,
+            data,
+        } => {
+            let mut payload = Vec::with_capacity(8 + data.len());
+            payload.extend_from_slice(&stream_offset.to_be_bytes());
+            payload.extend_from_slice(data);
+            encode_raw_holder_frame(EVT_TAG_OUTPUT, &payload)
+        },
+        HolderEvent::TitleChanged { title } => {
+            encode_raw_holder_frame(EVT_TAG_TITLE_CHANGED, title.as_bytes())
+        },
+        HolderEvent::ChildExited { exit_code } => {
+            encode_raw_holder_frame(EVT_TAG_CHILD_EXITED, &exit_code.to_be_bytes())
+        },
+    }
+}
+
+/// Pure frame decoder for a single `(tag, payload)` [`HolderEvent`].
+pub fn decode_holder_event(tag: u8, payload: &[u8]) -> Result<HolderEvent, DaemonError> {
+    match tag {
+        EVT_TAG_HELLO => {
+            let hello: HolderHello =
+                serde_json::from_slice(payload).map_err(|source| DaemonError::Json {
+                    context: "deserializing HolderHello",
+                    source,
+                })?;
+            Ok(HolderEvent::Hello(hello))
+        },
+        EVT_TAG_OUTPUT => {
+            if payload.len() < 8 {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderEvent::Output",
+                    detail: format!("expected at least 8 bytes, got {}", payload.len()),
+                });
+            }
+            let mut off_bytes = [0_u8; 8];
+            off_bytes.copy_from_slice(&payload[..8]);
+            let stream_offset = u64::from_be_bytes(off_bytes);
+            Ok(HolderEvent::Output {
+                stream_offset,
+                data: payload[8..].to_vec(),
+            })
+        },
+        EVT_TAG_TITLE_CHANGED => {
+            let title = core::str::from_utf8(payload)
+                .map_err(|err| DaemonError::HolderProtocol {
+                    context: "decoding HolderEvent::TitleChanged UTF-8",
+                    detail: err.to_string(),
+                })?
+                .to_owned();
+            Ok(HolderEvent::TitleChanged { title })
+        },
+        EVT_TAG_CHILD_EXITED => {
+            if payload.len() != 4 {
+                return Err(DaemonError::HolderProtocol {
+                    context: "decoding HolderEvent::ChildExited",
+                    detail: format!("expected 4-byte payload, got {} bytes", payload.len()),
+                });
+            }
+            let exit_code = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            Ok(HolderEvent::ChildExited { exit_code })
+        },
+        other => Err(DaemonError::HolderProtocol {
+            context: "decoding HolderEvent tag",
+            detail: format!("unknown event tag 0x{other:02x}"),
+        }),
+    }
+}
+
+fn encode_raw_holder_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, DaemonError> {
+    if payload.len() > MAX_HOLDER_FRAME_PAYLOAD_LEN {
+        return Err(DaemonError::HolderProtocol {
+            context: "encoding holder frame",
+            detail: format!(
+                "payload length {} exceeds limit {MAX_HOLDER_FRAME_PAYLOAD_LEN}",
+                payload.len()
+            ),
+        });
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| DaemonError::HolderProtocol {
+        context: "encoding holder frame length",
+        detail: "payload length overflowed u32".to_owned(),
+    })?;
+    let mut frame = Vec::with_capacity(HOLDER_FRAME_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&len_u32.to_be_bytes());
+    frame.push(tag);
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+/// Incremental length-prefixed frame decoder for `holders/<tab_id>.sock` streams.
+#[derive(Debug, Default)]
+pub struct HolderFrameDecoder {
+    buf: Vec<u8>,
+    read_pos: usize,
+}
+
+impl HolderFrameDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<(), DaemonError> {
+        if self.read_pos > 0 && self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        }
+        let unread = self.buf.len() - self.read_pos;
+        if unread.saturating_add(chunk.len())
+            > MAX_HOLDER_FRAME_PAYLOAD_LEN + HOLDER_FRAME_HEADER_LEN + 65_536
+        {
+            return Err(DaemonError::HolderProtocol {
+                context: "buffering incoming holder frame bytes",
+                detail: "incoming buffer exceeded maximum frame limit".to_owned(),
+            });
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    pub fn next_raw_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, DaemonError> {
+        let unread = &self.buf[self.read_pos..];
+        if unread.len() < HOLDER_FRAME_HEADER_LEN {
+            return Ok(None);
+        }
+        let declared_len =
+            u32::from_be_bytes([unread[0], unread[1], unread[2], unread[3]]) as usize;
+        if declared_len > MAX_HOLDER_FRAME_PAYLOAD_LEN {
+            return Err(DaemonError::HolderProtocol {
+                context: "decoding holder frame header",
+                detail: format!(
+                    "declared payload length {declared_len} exceeds {MAX_HOLDER_FRAME_PAYLOAD_LEN}"
+                ),
+            });
+        }
+        let total = HOLDER_FRAME_HEADER_LEN + declared_len;
+        if unread.len() < total {
+            return Ok(None);
+        }
+
+        let tag = unread[4];
+        let payload = unread[HOLDER_FRAME_HEADER_LEN..total].to_vec();
+        self.read_pos += total;
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 65_536 {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        Ok(Some((tag, payload)))
+    }
+}
+
+/// Handle returned by [`spawn_pty_holder`] pairing the validated [`HolderPid`] with the [`Child`] handle
+/// so the spawning coordinator can reap the holder upon shutdown without leaving a zombie entry.
+#[derive(Debug)]
+pub struct SpawnedPtyHolder {
+    pub holder_pid: HolderPid,
+    pub child: Child,
+}
+
+/// Spawns a detached `atcd pty-holder` subprocess using `atcd_executable` (`["pty-holder", "--spec-json", ...]`)
+/// and waits for its pipe readiness handshake confirming `setsid()`, `openpty(3)`, `RingLog`, and `holders/<tab_id>.sock` bind.
+pub fn spawn_pty_holder(
+    atcd_executable: &Path,
+    spec: &PtyHolderLaunchSpec,
+) -> Result<SpawnedPtyHolder, DaemonError> {
+    let spec_json = serde_json::to_string(spec).map_err(|source| DaemonError::Json {
+        context: "serializing PtyHolderLaunchSpec",
+        source,
+    })?;
+    let mut cmd = Command::new(atcd_executable);
+    cmd.args(["pty-holder", SPEC_JSON_FLAG, &spec_json]);
+    let (holder_pid, child) = spawn_prepared_holder_command(cmd, spec.tab_id)?;
+    Ok(SpawnedPtyHolder { holder_pid, child })
+}
+
+fn spawn_prepared_holder_command(
+    mut cmd: Command,
+    tab_id: TabId,
+) -> Result<(HolderPid, Child), DaemonError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| DaemonError::HolderStartupFailed {
+            tab_id,
+            detail: format!("failed to spawn pty-holder process: {source}"),
+        })?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DaemonError::HolderStartupFailed {
+            tab_id,
+            detail: "missing piped stdout on spawned pty-holder".to_owned(),
+        })?;
+
+    let mut reader = BufReader::new(stdout);
+    let mut json_line: Option<String> = None;
+    let mut line_buf = String::new();
+    for _ in 0..16 {
+        line_buf.clear();
+        match reader.read_line(&mut line_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line_buf.trim();
+                if trimmed.starts_with('{') {
+                    json_line = Some(trimmed.to_owned());
+                    break;
+                }
+            },
+            Err(source) => {
+                drop(reader);
+                let _ = child.wait();
+                return Err(DaemonError::HolderStartupFailed {
+                    tab_id,
+                    detail: format!("reading readiness pipe failed: {source}"),
+                });
+            },
+        }
+    }
+    drop(reader);
+
+    let Some(trimmed_json) = json_line else {
+        let status = child.wait().ok();
+        return Err(DaemonError::HolderStartupFailed {
+            tab_id,
+            detail: format!("pty-holder exited before readiness handshake (status: {status:?})"),
+        });
+    };
+
+    let parsed: StartupReadinessLine = serde_json::from_str(&trimmed_json).map_err(|source| {
+        let _ = child.wait();
+        DaemonError::HolderStartupFailed {
+            tab_id,
+            detail: format!("invalid readiness JSON '{trimmed_json}': {source}"),
+        }
+    })?;
+
+    if !parsed.ok {
+        let _ = child.wait();
+        return Err(DaemonError::HolderStartupFailed {
+            tab_id,
+            detail: parsed
+                .error
+                .unwrap_or_else(|| "unknown pty-holder startup error".to_owned()),
+        });
+    }
+
+    let raw_pid = parsed
+        .holder_pid
+        .ok_or_else(|| DaemonError::HolderStartupFailed {
+            tab_id,
+            detail: "readiness handshake omitted holder_pid".to_owned(),
+        })?;
+    let holder_pid = HolderPid::try_new(raw_pid)?;
+    Ok((holder_pid, child))
+}
+
+/// Entrypoint invoked by `atcd pty-child-exec --spec-json <JSON>` inside the child shell process.
+///
+/// Establishes a dedicated POSIX session (`setsid()`), attaches standard input (the subsidiary PTY)
+/// as that session's controlling terminal (`TIOCSCTTY`), and `exec`s the login shell in-place.
+pub fn run_child_exec_cli_from_args(args: &[String]) -> Result<(), DaemonError> {
+    if args.len() != 2 || args[0] != SPEC_JSON_FLAG {
+        return Err(DaemonError::InvalidConfig {
+            reason: format!("expected usage: atcd pty-child-exec {SPEC_JSON_FLAG} <json>"),
+        });
+    }
+    run_pty_child_exec_from_json(&args[1])
+}
+
+fn run_pty_child_exec_from_json(spec_json: &str) -> Result<(), DaemonError> {
+    let exec_spec: PtyChildExecSpec =
+        serde_json::from_str(spec_json).map_err(|source| DaemonError::Json {
+            context: "parsing PtyChildExecSpec JSON",
+            source,
+        })?;
+
+    setsid().map_err(|source| DaemonError::Nix {
+        context: "creating child shell POSIX session via setsid",
+        source,
+    })?;
+
+    ioctl_tiocsctty(std::io::stdin()).map_err(|source| DaemonError::Rustix {
+        context: "attaching subsidiary PTY as child shell controlling terminal (TIOCSCTTY)",
+        source,
+    })?;
+
+    let mut cmd = Command::new(&exec_spec.program);
+    cmd.args(&exec_spec.args);
+    #[cfg(test)]
+    {
+        cmd.env_remove(TEST_CHILD_EXEC_JSON_ENV)
+            .env_remove(TEST_HOLDER_SPEC_JSON_ENV)
+            .env_remove(TEST_TRAMPOLINE_MODE_ENV);
+    }
+
+    let source = cmd.exec();
+    Err(DaemonError::PathIo {
+        context: "execing child shell inside pty-child-exec",
+        path: exec_spec.program,
+        source,
+    })
+}
+
+/// Entrypoint invoked by `atcd pty-holder --spec-json <JSON>`.
+pub fn run_cli_from_args(args: &[String]) -> Result<(), DaemonError> {
+    if args.len() != 2 || args[0] != SPEC_JSON_FLAG {
+        return Err(DaemonError::InvalidConfig {
+            reason: format!("expected usage: atcd pty-holder {SPEC_JSON_FLAG} <json>"),
+        });
+    }
+    let spec: PtyHolderLaunchSpec =
+        serde_json::from_str(&args[1]).map_err(|source| DaemonError::Json {
+            context: "parsing pty-holder --spec-json argument",
+            source,
+        })?;
+    run_pty_holder_process(spec)
+}
+
+/// Executes the full detached `pty-holder` lifecycle in the current subprocess, emitting the JSON
+/// readiness line on `stdout`, detaching standard streams to `/dev/null`, and serving `holders/<tab_id>.sock`.
+pub fn run_pty_holder_process(spec: PtyHolderLaunchSpec) -> Result<(), DaemonError> {
+    match InitializedHolder::initialize(spec) {
+        Ok(mut holder) => {
+            let ready = StartupReadinessLine {
+                ok: true,
+                holder_pid: Some(holder.holder_pid),
+                shell_pid: Some(holder.shell_pid),
+                error: None,
+            };
+            write_readiness_and_detach_stdio(&ready)?;
+            holder.run_event_loop()
+        },
+        Err(err) => {
+            let failed = StartupReadinessLine {
+                ok: false,
+                holder_pid: None,
+                shell_pid: None,
+                error: Some(err.to_string()),
+            };
+            let _ = write_readiness_line(&failed);
+            Err(err)
+        },
+    }
+}
+
+fn write_readiness_line(msg: &StartupReadinessLine) -> Result<(), DaemonError> {
+    let mut line = serde_json::to_vec(msg).map_err(|source| DaemonError::Json {
+        context: "serializing pty-holder readiness handshake",
+        source,
+    })?;
+    line.push(b'\n');
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&line).map_err(|source| DaemonError::Io {
+        context: "writing pty-holder readiness line",
+        source,
+    })?;
+    stdout.flush().map_err(|source| DaemonError::Io {
+        context: "flushing pty-holder readiness line",
+        source,
+    })
+}
+
+fn write_readiness_and_detach_stdio(msg: &StartupReadinessLine) -> Result<(), DaemonError> {
+    write_readiness_line(msg)?;
+
+    let dev_null = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|source| DaemonError::PathIo {
+            context: "opening /dev/null to detach pty-holder stdio",
+            path: PathBuf::from("/dev/null"),
+            source,
+        })?;
+    dup2_stdin(&dev_null).map_err(|source| DaemonError::Nix {
+        context: "redirecting pty-holder stdin to /dev/null",
+        source,
+    })?;
+    dup2_stdout(&dev_null).map_err(|source| DaemonError::Nix {
+        context: "redirecting pty-holder stdout to /dev/null",
+        source,
+    })?;
+    dup2_stderr(&dev_null).map_err(|source| DaemonError::Nix {
+        context: "redirecting pty-holder stderr to /dev/null",
+        source,
+    })?;
+    Ok(())
+}
+
+struct CoordinatorConn {
+    stream: UnixStream,
+    decoder: HolderFrameDecoder,
+    out_queue: VecDeque<Vec<u8>>,
+    out_front_offset: usize,
+    queued_bytes: usize,
+}
+
+impl CoordinatorConn {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            decoder: HolderFrameDecoder::new(),
+            out_queue: VecDeque::new(),
+            out_front_offset: 0,
+            queued_bytes: 0,
+        }
+    }
+
+    fn has_pending_writes(&self) -> bool {
+        !self.out_queue.is_empty()
+    }
+
+    fn enqueue_event(&mut self, event: &HolderEvent) -> Result<bool, DaemonError> {
+        let frame = encode_holder_event(event)?;
+        if self.queued_bytes.saturating_add(frame.len()) > MAX_COORDINATOR_OUTBOUND_QUEUE_BYTES {
+            // Stalled coordinator peer: signal caller to drop connection rather than stalling PTY draining.
+            return Ok(false);
+        }
+        self.queued_bytes += frame.len();
+        self.out_queue.push_back(frame);
+        Ok(true)
+    }
+
+    fn flush_nonblocking(&mut self) -> bool {
+        while let Some(front) = self.out_queue.front() {
+            let remaining = &front[self.out_front_offset..];
+            match self.stream.write(remaining) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.out_front_offset += n;
+                    self.queued_bytes = self.queued_bytes.saturating_sub(n);
+                    if self.out_front_offset == front.len() {
+                        self.out_queue.pop_front();
+                        self.out_front_offset = 0;
+                    }
+                },
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+struct InitializedHolder {
+    spec: PtyHolderLaunchSpec,
+    holder_pid: i32,
+    shell_pid: u32,
+    shell_pgid: Pid,
+    listener: UnixListener,
+    bound_socket_identity: (u64, u64),
+    ring_log: RingLog,
+    title_scanner: OscTitleScanner,
+    pty_master: Option<OwnedFd>,
+    pty_input_buf: VecDeque<u8>,
+    child: Child,
+    child_exit_code: Option<i32>,
+    coordinator: Option<CoordinatorConn>,
+}
+
+impl InitializedHolder {
+    fn initialize(spec: PtyHolderLaunchSpec) -> Result<Self, DaemonError> {
+        if !spec.workspace_dir.is_absolute() || !spec.workspace_dir.is_dir() {
+            return Err(DaemonError::InvalidConfig {
+                reason: format!(
+                    "workspace directory '{}' does not exist or is not an absolute directory",
+                    spec.workspace_dir.display()
+                ),
+            });
+        }
+
+        // Detach into a dedicated POSIX session (`setsid()`). If already a session leader, continue.
+        match setsid() {
+            Ok(_) => {},
+            Err(Errno::EPERM) if getsid(None) == Ok(Pid::this()) => {},
+            Err(source) => {
+                return Err(DaemonError::Nix {
+                    context: "creating detached POSIX session via setsid",
+                    source,
+                });
+            },
+        }
+
+        let ring_log =
+            RingLog::open_with_max_payload(&spec.scrollback_dir, spec.max_segment_payload_len)?;
+        let listener = bind_private_unix_listener(&spec.holder_socket_path)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| DaemonError::PathIo {
+                context: "setting O_NONBLOCK on pty-holder Unix listener",
+                path: spec.holder_socket_path.clone(),
+                source,
+            })?;
+        let sock_meta = fs::symlink_metadata(&spec.holder_socket_path).map_err(|source| {
+            DaemonError::PathIo {
+                context: "reading bound pty-holder socket inode identity",
+                path: spec.holder_socket_path.clone(),
+                source,
+            }
+        })?;
+        let bound_socket_identity = (sock_meta.dev(), sock_meta.ino());
+
+        let OpenptyResult { master, slave } = openpty(&spec.initial_size.to_nix_winsize(), None)
+            .map_err(|source| {
+                cleanup_bound_socket_if_same_inode(&spec.holder_socket_path, bound_socket_identity);
+                DaemonError::Nix {
+                    context: "allocating pseudo-terminal via openpty",
+                    source,
+                }
+            })?;
+
+        let (program, args) = match &spec.shell {
+            HolderShellCommand::LoginShell => (resolve_login_shell_path(), vec!["-l".to_owned()]),
+            HolderShellCommand::Custom { program, args } => (program.clone(), args.clone()),
+        };
+        let child_exec_json = serde_json::to_string(&PtyChildExecSpec {
+            program: program.clone(),
+            args,
+        })
+        .map_err(|source| {
+            cleanup_bound_socket_if_same_inode(&spec.holder_socket_path, bound_socket_identity);
+            DaemonError::Json {
+                context: "serializing PtyChildExecSpec",
+                source,
+            }
+        })?;
+
+        let self_exe = std::env::current_exe().map_err(|source| {
+            cleanup_bound_socket_if_same_inode(&spec.holder_socket_path, bound_socket_identity);
+            DaemonError::Io {
+                context: "resolving current atcd executable for pty-child-exec",
+                source,
+            }
+        })?;
+
+        let slave_in = slave.try_clone().map_err(|source| {
+            cleanup_bound_socket_if_same_inode(&spec.holder_socket_path, bound_socket_identity);
+            DaemonError::Io {
+                context: "duplicating subsidiary PTY fd for stdin",
+                source,
+            }
+        })?;
+        let slave_out = slave.try_clone().map_err(|source| {
+            cleanup_bound_socket_if_same_inode(&spec.holder_socket_path, bound_socket_identity);
+            DaemonError::Io {
+                context: "duplicating subsidiary PTY fd for stdout",
+                source,
+            }
+        })?;
+
+        let term_val = std::env::var("TERM")
+            .ok()
+            .filter(|val| !val.trim().is_empty())
+            .unwrap_or_else(|| "xterm-256color".to_owned());
+
+        let mut cmd = build_child_trampoline_command(&self_exe, &child_exec_json);
+        cmd.current_dir(&spec.workspace_dir)
+            .env("TERM", term_val)
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave));
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(source) => {
+                cleanup_bound_socket_if_same_inode(&spec.holder_socket_path, bound_socket_identity);
+                return Err(DaemonError::PathIo {
+                    context: "spawning child shell trampoline in pty-holder",
+                    path: program,
+                    source,
+                });
+            },
+        };
+
+        let shell_pid = child.id();
+        let shell_pid_i32 = i32::try_from(shell_pid).map_err(|_| {
+            cleanup_bound_socket_if_same_inode(&spec.holder_socket_path, bound_socket_identity);
+            DaemonError::InvalidHolderPid {
+                raw: i64::from(shell_pid),
+            }
+        })?;
+        let shell_pgid = Pid::from_raw(shell_pid_i32);
+
+        set_fd_nonblocking(&master)?;
+
+        let holder_pid = Pid::this().as_raw();
+        Ok(Self {
+            spec,
+            holder_pid,
+            shell_pid,
+            shell_pgid,
+            listener,
+            bound_socket_identity,
+            ring_log,
+            title_scanner: OscTitleScanner::with_initial_title(DEFAULT_TERMINAL_TAB_TITLE),
+            pty_master: Some(master),
+            pty_input_buf: VecDeque::new(),
+            child,
+            child_exit_code: None,
+            coordinator: None,
+        })
+    }
+
+    fn run_event_loop(&mut self) -> Result<(), DaemonError> {
+        let mut pty_read_buf = vec![0_u8; PTY_READ_CHUNK_LEN];
+        let mut sock_read_buf = vec![0_u8; 16_384];
+
+        loop {
+            self.poll_once()?;
+            self.accept_incoming_coordinators();
+            self.drain_pty_output(&mut pty_read_buf)?;
+            self.flush_pty_input();
+
+            if self.process_coordinator_io(&mut sock_read_buf)? {
+                // `HolderCommand::Shutdown` received: terminate child process group, unlink socket
+                // inode before closing the client stream, flush final exit event, and exit cleanly.
+                let grace = Duration::from_millis(self.spec.shutdown_grace_ms);
+                let code = self.shutdown_child_process_group(grace);
+                cleanup_bound_socket_if_same_inode(
+                    &self.spec.holder_socket_path,
+                    self.bound_socket_identity,
+                );
+                if let Some(coord) = &mut self.coordinator {
+                    let _ = coord.enqueue_event(&HolderEvent::ChildExited { exit_code: code });
+                    let _ = coord.flush_nonblocking();
+                }
+                self.coordinator = None;
+                return Ok(());
+            }
+
+            self.check_spontaneous_child_exit(&mut pty_read_buf)?;
+        }
+    }
+
+    fn poll_once(&self) -> Result<(), DaemonError> {
+        let mut poll_fds = Vec::with_capacity(3);
+        poll_fds.push(PollFd::new(self.listener.as_fd(), PollFlags::POLLIN));
+
+        if let Some(master) = &self.pty_master {
+            let mut flags = PollFlags::POLLIN;
+            if !self.pty_input_buf.is_empty() {
+                flags |= PollFlags::POLLOUT;
+            }
+            poll_fds.push(PollFd::new(master.as_fd(), flags));
+        }
+
+        if let Some(coord) = &self.coordinator {
+            let mut flags = PollFlags::empty();
+            if self.pty_input_buf.len() < MAX_PTY_INPUT_QUEUE_BYTES {
+                flags |= PollFlags::POLLIN;
+            }
+            if coord.has_pending_writes() {
+                flags |= PollFlags::POLLOUT;
+            }
+            if !flags.is_empty() {
+                poll_fds.push(PollFd::new(coord.stream.as_fd(), flags));
+            }
+        }
+
+        match poll(&mut poll_fds, PollTimeout::from(EVENT_LOOP_POLL_TIMEOUT_MS)) {
+            Ok(_) | Err(Errno::EINTR) => Ok(()),
+            Err(source) => Err(DaemonError::Nix {
+                context: "polling pty-holder descriptors",
+                source,
+            }),
+        }
+    }
+
+    fn accept_incoming_coordinators(&mut self) {
+        loop {
+            match accept_verified_unix_peer(&self.listener) {
+                Ok(stream) => {
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    let mut conn = CoordinatorConn::new(stream);
+                    let hello = HolderHello {
+                        tab_id: self.spec.tab_id,
+                        holder_pid: self.holder_pid,
+                        shell_pid: self.shell_pid,
+                        ring_start_offset: self.ring_log.start_offset(),
+                        ring_end_offset: self.ring_log.end_offset(),
+                        current_title: self.title_scanner.current_title().to_owned(),
+                        child_exit_code: self.child_exit_code,
+                    };
+                    if conn.enqueue_event(&HolderEvent::Hello(hello)).ok() == Some(true) {
+                        let _ = conn.flush_nonblocking();
+                        self.coordinator = Some(conn);
+                    }
+                },
+                Err(DaemonError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock => {
+                    break;
+                },
+                Err(_) => {
+                    // Reject unauthorized (`PeerUidMismatch`) or transient broken peers and keep serving.
+                    break;
+                },
+            }
+        }
+    }
+
+    fn drain_pty_output(&mut self, read_buf: &mut [u8]) -> Result<(), DaemonError> {
+        let mut hit_eof = false;
+
+        if let Some(master) = &self.pty_master {
+            loop {
+                match nix::unistd::read(master, read_buf) {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    },
+                    Ok(n) => {
+                        let chunk = &read_buf[..n];
+                        let (stream_offset, _) = self.ring_log.append(chunk)?;
+                        let title_updates = self.title_scanner.push(chunk);
+
+                        if let Some(coord) = &mut self.coordinator {
+                            let mut keep = coord
+                                .enqueue_event(&HolderEvent::Output {
+                                    stream_offset,
+                                    data: chunk.to_vec(),
+                                })
+                                .unwrap_or(false);
+                            if keep {
+                                for title in title_updates {
+                                    if !coord
+                                        .enqueue_event(&HolderEvent::TitleChanged { title })
+                                        .unwrap_or(false)
+                                    {
+                                        keep = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if keep {
+                                keep = coord.flush_nonblocking();
+                            }
+                            if !keep {
+                                self.coordinator = None;
+                            }
+                        }
+                    },
+                    Err(Errno::EAGAIN) => break,
+                    Err(Errno::EINTR) => continue,
+                    Err(Errno::EIO) => {
+                        // Linux returns `EIO` on `read(master_fd)` when all subsidiary PTY fds close.
+                        hit_eof = true;
+                        break;
+                    },
+                    Err(_) => {
+                        hit_eof = true;
+                        break;
+                    },
+                }
+            }
+        }
+
+        if hit_eof {
+            self.pty_master = None;
+            self.pty_input_buf.clear();
+            self.record_child_exit_if_needed();
+        }
+        Ok(())
+    }
+
+    fn flush_pty_input(&mut self) {
+        let Some(master) = &self.pty_master else {
+            self.pty_input_buf.clear();
+            return;
+        };
+
+        while !self.pty_input_buf.is_empty() {
+            let (front, _) = self.pty_input_buf.as_slices();
+            if front.is_empty() {
+                break;
+            }
+            match nix::unistd::write(master, front) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.pty_input_buf.drain(..n);
+                },
+                Err(Errno::EAGAIN) => break,
+                Err(Errno::EINTR) => continue,
+                Err(_) => {
+                    self.pty_input_buf.clear();
+                    break;
+                },
+            }
+        }
+    }
+
+    fn process_coordinator_io(&mut self, sock_read_buf: &mut [u8]) -> Result<bool, DaemonError> {
+        let Some(mut coord) = self.coordinator.take() else {
+            return Ok(false);
+        };
+
+        if !coord.flush_nonblocking() {
+            return Ok(false);
+        }
+
+        let mut drop_peer = false;
+        let mut shutdown_requested = false;
+
+        self.drain_decoded_coordinator_commands(
+            &mut coord,
+            &mut drop_peer,
+            &mut shutdown_requested,
+        );
+
+        while !drop_peer
+            && !shutdown_requested
+            && self.pty_input_buf.len() < MAX_PTY_INPUT_QUEUE_BYTES
+        {
+            match coord.stream.read(sock_read_buf) {
+                Ok(0) => {
+                    drop_peer = true;
+                    break;
+                },
+                Ok(n) => {
+                    if coord.decoder.push_bytes(&sock_read_buf[..n]).is_err() {
+                        drop_peer = true;
+                        break;
+                    }
+                    self.drain_decoded_coordinator_commands(
+                        &mut coord,
+                        &mut drop_peer,
+                        &mut shutdown_requested,
+                    );
+                },
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    drop_peer = true;
+                    break;
+                },
+            }
+        }
+
+        if !drop_peer {
+            self.coordinator = Some(coord);
+        }
+        Ok(shutdown_requested)
+    }
+
+    fn drain_decoded_coordinator_commands(
+        &mut self,
+        coord: &mut CoordinatorConn,
+        drop_peer: &mut bool,
+        shutdown_requested: &mut bool,
+    ) {
+        while !*drop_peer
+            && !*shutdown_requested
+            && self.pty_input_buf.len() < MAX_PTY_INPUT_QUEUE_BYTES
+        {
+            match coord.decoder.next_raw_frame() {
+                Ok(Some((tag, payload))) => match decode_holder_command(tag, &payload) {
+                    Ok(HolderCommand::Input(data)) => {
+                        if self.pty_master.is_some() {
+                            self.pty_input_buf.extend(&data);
+                            self.flush_pty_input();
+                        }
+                    },
+                    Ok(HolderCommand::Resize(size)) => {
+                        if let Some(master) = &self.pty_master {
+                            let _ = tcsetwinsize(master, size.to_rustix_winsize());
+                        }
+                    },
+                    Ok(HolderCommand::Shutdown) => {
+                        *shutdown_requested = true;
+                    },
+                    Err(_) => {
+                        *drop_peer = true;
+                    },
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    *drop_peer = true;
+                },
+            }
+        }
+    }
+
+    fn check_spontaneous_child_exit(&mut self, read_buf: &mut [u8]) -> Result<(), DaemonError> {
+        if self.child_exit_code.is_some() {
+            return Ok(());
+        }
+
+        if let Ok(Some(status)) = self.child.try_wait() {
+            // Drain any remaining buffered PTY output before closing `pty_master` and reporting exit!
+            self.drain_pty_output(read_buf)?;
+            // If a background grandchild still holds the subsidiary fd open, keep `pty_master` open
+            // unless `poll` reported `POLLHUP` on `pty_master`.
+            if let Some(master) = &self.pty_master {
+                let mut check = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
+                if poll(&mut check, PollTimeout::ZERO).is_ok()
+                    && check[0].revents().is_some_and(|r| {
+                        r.contains(PollFlags::POLLHUP) && !r.contains(PollFlags::POLLIN)
+                    })
+                {
+                    self.pty_master = None;
+                }
+            }
+            let code = exit_status_to_code(status);
+            self.child_exit_code = Some(code);
+            self.emit_child_exited(code);
+        }
+        Ok(())
+    }
+
+    fn record_child_exit_if_needed(&mut self) {
+        if self.child_exit_code.is_some() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                let code = exit_status_to_code(status);
+                self.child_exit_code = Some(code);
+                self.emit_child_exited(code);
+                return;
+            }
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+        }
+    }
+
+    fn emit_child_exited(&mut self, exit_code: i32) {
+        if let Some(coord) = &mut self.coordinator {
+            let keep = coord
+                .enqueue_event(&HolderEvent::ChildExited { exit_code })
+                .unwrap_or(false)
+                && coord.flush_nonblocking();
+            if !keep {
+                self.coordinator = None;
+            }
+        }
+    }
+
+    fn shutdown_child_process_group(&mut self, grace_timeout: Duration) -> i32 {
+        // 1. Close controller PTY descriptor and send `SIGHUP` (+ `SIGCONT` for stopped jobs) to process group.
+        self.pty_master = None;
+        self.pty_input_buf.clear();
+
+        let _ = killpg(self.shell_pgid, Signal::SIGHUP);
+        let _ = killpg(self.shell_pgid, Signal::SIGCONT);
+
+        let sighup_deadline = Instant::now() + grace_timeout;
+        loop {
+            self.try_reap_direct_child();
+            if self.child_exit_code.is_some() && !is_process_group_alive(self.shell_pgid) {
+                return self.child_exit_code.unwrap_or(0);
+            }
+            if Instant::now() >= sighup_deadline {
+                break;
+            }
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+        }
+
+        // 2. Grace timeout elapsed: escalate to `SIGTERM`, then `SIGKILL`.
+        let _ = killpg(self.shell_pgid, Signal::SIGTERM);
+        let _ = killpg(self.shell_pgid, Signal::SIGCONT);
+        let sigterm_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
+        while Instant::now() < sigterm_deadline {
+            self.try_reap_direct_child();
+            if self.child_exit_code.is_some() && !is_process_group_alive(self.shell_pgid) {
+                return self.child_exit_code.unwrap_or(-15);
+            }
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+        }
+
+        let _ = killpg(self.shell_pgid, Signal::SIGKILL);
+        if self.child_exit_code.is_none()
+            && let Ok(status) = self.child.wait()
+        {
+            self.child_exit_code = Some(exit_status_to_code(status));
+        }
+        self.child_exit_code.unwrap_or(-9)
+    }
+
+    fn try_reap_direct_child(&mut self) {
+        if self.child_exit_code.is_none()
+            && let Ok(Some(status)) = self.child.try_wait()
+        {
+            self.child_exit_code = Some(exit_status_to_code(status));
+        }
+    }
+}
+
+impl Drop for InitializedHolder {
+    fn drop(&mut self) {
+        cleanup_bound_socket_if_same_inode(
+            &self.spec.holder_socket_path,
+            self.bound_socket_identity,
+        );
+    }
+}
+
+fn build_child_trampoline_command(self_exe: &Path, child_exec_json: &str) -> Command {
+    #[cfg(test)]
+    if std::env::var_os(TEST_TRAMPOLINE_MODE_ENV).is_some() {
+        let mut cmd = Command::new(self_exe);
+        cmd.env_remove(TEST_HOLDER_SPEC_JSON_ENV)
+            .env(TEST_CHILD_EXEC_JSON_ENV, child_exec_json)
+            .args([
+                "--quiet",
+                "--exact",
+                "pty_holder::tests::subprocess_pty_holder_helper_entrypoint",
+                "--nocapture",
+            ]);
+        return cmd;
+    }
+
+    let mut cmd = Command::new(self_exe);
+    cmd.args(["pty-child-exec", SPEC_JSON_FLAG, child_exec_json]);
+    cmd
+}
+
+fn is_process_group_alive(pgid: Pid) -> bool {
+    match killpg(pgid, None) {
+        Ok(()) | Err(Errno::EPERM) => true,
+        Err(Errno::ESRCH) | Err(_) => false,
+    }
+}
+
+fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        -sig
+    } else {
+        -1
+    }
+}
+
+fn set_fd_nonblocking<F: AsFd>(fd: F) -> Result<(), DaemonError> {
+    let raw_flags = fcntl(&fd, FcntlArg::F_GETFL).map_err(|source| DaemonError::Nix {
+        context: "reading descriptor flags via fcntl(F_GETFL)",
+        source,
+    })?;
+    let next_flags = OFlag::from_bits_retain(raw_flags) | OFlag::O_NONBLOCK;
+    fcntl(&fd, FcntlArg::F_SETFL(next_flags)).map_err(|source| DaemonError::Nix {
+        context: "setting O_NONBLOCK via fcntl(F_SETFL)",
+        source,
+    })?;
+    Ok(())
+}
+
+fn cleanup_bound_socket_if_same_inode(socket_path: &Path, expected_dev_ino: (u64, u64)) {
+    if let Ok(meta) = fs::symlink_metadata(socket_path)
+        && (meta.dev(), meta.ino()) == expected_dev_ino
+    {
+        let _ = fs::remove_file(socket_path);
+    }
+}
+
+/// Client connection used by `atcd serve` (and integration tests) to control and stream a `pty-holder`.
+pub struct PtyHolderClient {
+    stream: UnixStream,
+    decoder: HolderFrameDecoder,
+}
+
+impl PtyHolderClient {
+    /// Connects to `holders/<tab_id>.sock`, verifies peer effective UID matches `geteuid()`,
+    /// and reads the initial [`HolderHello`] frame.
+    pub fn connect(
+        socket_path: &Path,
+        read_timeout: Option<Duration>,
+    ) -> Result<(Self, HolderHello), DaemonError> {
+        let stream = UnixStream::connect(socket_path).map_err(|source| DaemonError::PathIo {
+            context: "connecting to pty-holder Unix domain socket",
+            path: socket_path.to_path_buf(),
+            source,
+        })?;
+        let _ = verify_unix_peer_uid(&stream)?;
+        stream
+            .set_read_timeout(read_timeout)
+            .map_err(|source| DaemonError::PathIo {
+                context: "configuring read timeout on pty-holder client socket",
+                path: socket_path.to_path_buf(),
+                source,
+            })?;
+
+        let mut client = Self {
+            stream,
+            decoder: HolderFrameDecoder::new(),
+        };
+        match client.read_next_event()? {
+            Some(HolderEvent::Hello(hello)) => Ok((client, hello)),
+            Some(other) => Err(DaemonError::HolderProtocol {
+                context: "reading initial HolderHello",
+                detail: format!("expected HolderEvent::Hello, received {other:?}"),
+            }),
+            None => Err(DaemonError::HolderProtocol {
+                context: "reading initial HolderHello",
+                detail: "pty-holder closed connection before sending HolderHello".to_owned(),
+            }),
+        }
+    }
+
+    pub fn send_input(&mut self, bytes: &[u8]) -> Result<(), DaemonError> {
+        self.send_command(&HolderCommand::Input(bytes.to_vec()))
+    }
+
+    pub fn send_resize(&mut self, size: TerminalWindowSize) -> Result<(), DaemonError> {
+        self.send_command(&HolderCommand::Resize(size))
+    }
+
+    pub fn send_shutdown(&mut self) -> Result<(), DaemonError> {
+        self.send_command(&HolderCommand::Shutdown)
+    }
+
+    pub fn send_command(&mut self, cmd: &HolderCommand) -> Result<(), DaemonError> {
+        let frame = encode_holder_command(cmd)?;
+        self.stream
+            .write_all(&frame)
+            .map_err(|source| DaemonError::Io {
+                context: "writing HolderCommand to pty-holder socket",
+                source,
+            })?;
+        self.stream.flush().map_err(|source| DaemonError::Io {
+            context: "flushing HolderCommand to pty-holder socket",
+            source,
+        })
+    }
+
+    /// Reads the next [`HolderEvent`] frame, returning `Ok(None)` upon clean socket EOF.
+    pub fn read_next_event(&mut self) -> Result<Option<HolderEvent>, DaemonError> {
+        let mut scratch = [0_u8; 16_384];
+        loop {
+            if let Some((tag, payload)) = self.decoder.next_raw_frame()? {
+                return decode_holder_event(tag, &payload).map(Some);
+            }
+            match self.stream.read(&mut scratch) {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.decoder.push_bytes(&scratch[..n])?,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(DaemonError::Io {
+                        context: "reading HolderEvent from pty-holder socket",
+                        source,
+                    });
+                },
+            }
+        }
+    }
+
+    /// Unwraps the underlying verified [`UnixStream`] and any buffered decoder bytes.
+    pub fn into_parts(self) -> (UnixStream, HolderFrameDecoder) {
+        (self.stream, self.decoder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{paths::AtcdPaths, terminal_stream::sanitize_replay_bytes},
+        nix::sys::signal::kill,
+    };
+
+    /// Dedicated subprocess entrypoint invoked when a multi-process integration test spawns the
+    /// unit-test executable as a detached `pty-holder` or `pty-child-exec` child process.
+    #[test]
+    fn subprocess_pty_holder_helper_entrypoint() {
+        if let Ok(exec_json) = std::env::var(TEST_CHILD_EXEC_JSON_ENV) {
+            let _ = run_pty_child_exec_from_json(&exec_json);
+            std::process::exit(127);
+        }
+        let Ok(spec_json) = std::env::var(TEST_HOLDER_SPEC_JSON_ENV) else {
+            return;
+        };
+        let spec: PtyHolderLaunchSpec =
+            serde_json::from_str(&spec_json).expect("valid test PtyHolderLaunchSpec JSON");
+        let code = match run_pty_holder_process(spec) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+        std::process::exit(code);
+    }
+
+    fn spawn_test_pty_holder(
+        spec: &PtyHolderLaunchSpec,
+    ) -> Result<(HolderPid, Child), DaemonError> {
+        let exe = std::env::current_exe().map_err(|source| DaemonError::Io {
+            context: "resolving current test executable path",
+            source,
+        })?;
+        let spec_json = serde_json::to_string(spec).map_err(|source| DaemonError::Json {
+            context: "serializing test PtyHolderLaunchSpec",
+            source,
+        })?;
+        let mut cmd = Command::new(exe);
+        cmd.env(TEST_TRAMPOLINE_MODE_ENV, "1")
+            .env(TEST_HOLDER_SPEC_JSON_ENV, spec_json)
+            .args([
+                "--quiet",
+                "--exact",
+                "pty_holder::tests::subprocess_pty_holder_helper_entrypoint",
+                "--nocapture",
+            ]);
+        spawn_prepared_holder_command(cmd, spec.tab_id)
+    }
+
+    #[test]
+    fn select_shell_path_prefers_env_then_passwd_then_bin_sh() {
+        let allow_zsh = |p: &Path| p == Path::new("/run/current-system/sw/bin/zsh");
+        assert_eq!(
+            select_shell_path(
+                Some("/run/current-system/sw/bin/zsh"),
+                Some("/bin/bash"),
+                allow_zsh,
+            ),
+            PathBuf::from("/run/current-system/sw/bin/zsh")
+        );
+
+        // Relative, empty, NUL, or non-executable `$SHELL` falls back to `passwd` shell, then `/bin/sh`.
+        let allow_bash = |p: &Path| p == Path::new("/bin/bash");
+        assert_eq!(
+            select_shell_path(Some("zsh"), Some("/bin/bash"), allow_bash),
+            PathBuf::from("/bin/bash")
+        );
+        assert_eq!(
+            select_shell_path(Some("/missing/zsh"), Some("/missing/bash"), |_| false),
+            PathBuf::from("/bin/sh")
+        );
+    }
+
+    #[test]
+    fn holder_protocol_frames_round_trip_across_fragmented_reads() -> Result<(), DaemonError> {
+        let cmds = [
+            HolderCommand::Input(b"ls -la\n".to_vec()),
+            HolderCommand::Resize(TerminalWindowSize {
+                cols: 132,
+                rows: 43,
+                pixel_w: 1056,
+                pixel_h: 688,
+            }),
+            HolderCommand::Shutdown,
+        ];
+
+        let mut wire = Vec::new();
+        for cmd in &cmds {
+            wire.extend_from_slice(&encode_holder_command(cmd)?);
+        }
+
+        let mut decoder = HolderFrameDecoder::new();
+        let mut decoded_cmds = Vec::new();
+        for chunk in wire.chunks(3) {
+            decoder.push_bytes(chunk)?;
+            while let Some((tag, payload)) = decoder.next_raw_frame()? {
+                decoded_cmds.push(decode_holder_command(tag, &payload)?);
+            }
+        }
+        assert_eq!(decoded_cmds, cmds);
+
+        let evts = [
+            HolderEvent::Hello(HolderHello {
+                tab_id: TabId::from_bytes([0x55; 16]),
+                holder_pid: 9001,
+                shell_pid: 9002,
+                ring_start_offset: 0,
+                ring_end_offset: 128,
+                current_title: "zsh".to_owned(),
+                child_exit_code: None,
+            }),
+            HolderEvent::Output {
+                stream_offset: 128,
+                data: b"hello\r\n".to_vec(),
+            },
+            HolderEvent::TitleChanged {
+                title: "cargo test".to_owned(),
+            },
+            HolderEvent::ChildExited { exit_code: 0 },
+        ];
+
+        let mut evt_wire = Vec::new();
+        for evt in &evts {
+            evt_wire.extend_from_slice(&encode_holder_event(evt)?);
+        }
+        let mut evt_decoder = HolderFrameDecoder::new();
+        let mut decoded_evts = Vec::new();
+        for chunk in evt_wire.chunks(7) {
+            evt_decoder.push_bytes(chunk)?;
+            while let Some((tag, payload)) = evt_decoder.next_raw_frame()? {
+                decoded_evts.push(decode_holder_event(tag, &payload)?);
+            }
+        }
+        assert_eq!(decoded_evts, evts);
+        Ok(())
+    }
+
+    #[test]
+    fn detached_pty_holder_survives_disconnect_drains_ringlog_scans_osc_resizes_and_reattaches()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // Short `/tmp` path keeps Unix domain socket path well within macOS 104-byte `sun_path`.
+        let root = PathBuf::from(format!("/tmp/atc-ph1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x01; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+        let scrollback_dir = paths.tab_scrollback_dir(tab_id);
+
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir.clone(),
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir: scrollback_dir.clone(),
+            initial_size: TerminalWindowSize {
+                cols: 90,
+                rows: 30,
+                pixel_w: 900,
+                pixel_h: 600,
+            },
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: Vec::new(),
+            },
+            max_segment_payload_len: 4096,
+            shutdown_grace_ms: 500,
+        };
+
+        let (holder_pid, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client1, hello1) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+        assert_eq!(hello1.tab_id, tab_id);
+        assert_eq!(hello1.holder_pid, holder_pid.as_raw());
+        assert_eq!(hello1.current_title, "Terminal");
+
+        // 1. Verify working directory, controlling terminal (`/dev/tty`), initial `stty size` (`30 90`),
+        //    and `OSC 2` window-title detection!
+        client1.send_input(
+            b"printf '\\033]2;Phase2-Shell\\007'; pwd; test -c /dev/tty && printf 'TTY_%s\\n' OK; stty size\n",
+        )?;
+
+        let mut saw_title = false;
+        let mut live_acc = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(evt) = client1.read_next_event()? {
+                match evt {
+                    HolderEvent::Output { data, .. } => {
+                        live_acc.push_str(&String::from_utf8_lossy(&data));
+                    },
+                    HolderEvent::TitleChanged { title } if title == "Phase2-Shell" => {
+                        saw_title = true;
+                    },
+                    _ => {},
+                }
+                if saw_title && live_acc.contains("TTY_OK") && live_acc.contains("30 90") {
+                    break;
+                }
+            }
+        }
+        assert!(saw_title, "expected OSC 2 TitleChanged('Phase2-Shell')");
+        assert!(
+            live_acc.contains("TTY_OK"),
+            "expected /dev/tty controlling terminal, got: {live_acc}"
+        );
+        assert!(
+            live_acc.contains("30 90"),
+            "expected initial winsize '30 90', got: {live_acc}"
+        );
+
+        // 2. Resize PTY to `50` rows x `140` cols and verify `TIOCGWINSZ` inside the shell!
+        client1.send_resize(TerminalWindowSize {
+            cols: 140,
+            rows: 50,
+            pixel_w: 1400,
+            pixel_h: 1000,
+        })?;
+        client1.send_input(b"stty size\n")?;
+        while Instant::now() < deadline && !live_acc.contains("50 140") {
+            if let Some(HolderEvent::Output { data, .. }) = client1.read_next_event()? {
+                live_acc.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(
+            live_acc.contains("50 140"),
+            "expected resized winsize '50 140', got: {live_acc}"
+        );
+
+        // 3. Start a command that emits output + OSC title update AFTER `client1` disconnects
+        //    (simulating `atcd serve` crashing/restarting mid-command)!
+        client1.send_input(
+            b"sleep 0.15; printf '\\033]0;DetachedTitle\\007'; printf 'WHILE_%s\\n' DISCONNECTED_MARKER\n",
+        )?;
+        drop(client1);
+
+        // Wait while ZERO coordinator is connected so `pty-holder` drains directly into `RingLog`.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let mut ring_has_marker = false;
+        while Instant::now() < wait_deadline {
+            let snap = RingLog::read_retained_from_dir(&scrollback_dir)?;
+            if String::from_utf8_lossy(&snap.bytes).contains("WHILE_DISCONNECTED_MARKER") {
+                ring_has_marker = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            ring_has_marker,
+            "pty-holder must continue draining PTY output to RingLog while disconnected"
+        );
+
+        // 4. Reconnect as `client2`: `HolderHello` must report updated `DetachedTitle`, and shell is still interactive!
+        let (mut client2, hello2) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+        assert_eq!(hello2.current_title, "DetachedTitle");
+        assert_eq!(hello2.child_exit_code, None);
+
+        let sanitized = sanitize_replay_bytes(
+            &RingLog::read_retained_up_to(&scrollback_dir, Some(hello2.ring_end_offset))?.bytes,
+            false,
+        );
+        assert!(String::from_utf8_lossy(&sanitized).contains("WHILE_DISCONNECTED_MARKER"));
+
+        client2.send_input(b"printf 'AFTER_%s\\n' REATTACH_OK\n")?;
+        let mut post_reattach = String::new();
+        let reattach_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < reattach_deadline && !post_reattach.contains("AFTER_REATTACH_OK") {
+            if let Some(HolderEvent::Output { data, .. }) = client2.read_next_event()? {
+                post_reattach.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(post_reattach.contains("AFTER_REATTACH_OK"));
+
+        // 5. Graceful `Shutdown` terminates child process group, removes `holders/<tab_id>.sock`, and exits `pty-holder`.
+        client2.send_shutdown()?;
+        while client2.read_next_event()?.is_some() {}
+        drop(client2);
+
+        let holder_exit = holder_child.wait()?;
+        assert!(holder_exit.success());
+        assert!(
+            !holder_sock.exists(),
+            "pty-holder must unlink its socket on shutdown"
+        );
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_escalates_from_sighup_to_sigterm_sigkill_across_entire_process_group()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-ph2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x02; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+        let scrollback_dir = paths.tab_scrollback_dir(tab_id);
+
+        // Spawn a shell that traps/ignores `SIGHUP` (`trap '' HUP`) AND spawns a background child
+        // in the same process group ignoring both `SIGHUP` and `SIGTERM`, printing its PID so we can
+        // verify the entire process group is terminated after the grace window!
+        let script = "trap '' HUP TERM; (trap '' HUP TERM; while :; do sleep 1; done) & echo BG_PID=$!; wait";
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir,
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), script.to_owned()],
+            },
+            max_segment_payload_len: 4096,
+            shutdown_grace_ms: 200,
+        };
+
+        let (holder_pid, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client, hello) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+        let shell_pgid = Pid::from_raw(i32::try_from(hello.shell_pid)?);
+
+        let mut output = String::new();
+        let mut bg_pid: Option<Pid> = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && bg_pid.is_none() {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                output.push_str(&String::from_utf8_lossy(&data));
+                for line in output.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("BG_PID=")
+                        && let Ok(parsed) = rest.trim().parse::<i32>()
+                    {
+                        bg_pid = Some(Pid::from_raw(parsed));
+                    }
+                }
+            }
+        }
+        let bg_pid = bg_pid.expect("stubborn background child PID should be printed");
+        assert!(
+            kill(bg_pid, None).is_ok(),
+            "background child should be running"
+        );
+
+        let started_shutdown = Instant::now();
+        client.send_shutdown()?;
+        while client.read_next_event()?.is_some() {}
+        let elapsed = started_shutdown.elapsed();
+
+        // Must have respected the `200`-ms `SIGHUP` grace timeout before escalating to `SIGTERM` / `SIGKILL`.
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "shutdown escalated before SIGHUP grace window ({elapsed:?})"
+        );
+
+        let holder_exit = holder_child.wait()?;
+        assert!(holder_exit.success());
+
+        let wait_dead = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_dead {
+            if kill(bg_pid, None) == Err(Errno::ESRCH)
+                && killpg(shell_pgid, None) == Err(Errno::ESRCH)
+                && kill(Pid::from_raw(holder_pid.as_raw()), None) == Err(Errno::ESRCH)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(kill(bg_pid, None), Err(Errno::ESRCH));
+        assert_eq!(killpg(shell_pgid, None), Err(Errno::ESRCH));
+        assert_eq!(
+            kill(Pid::from_raw(holder_pid.as_raw()), None),
+            Err(Errno::ESRCH)
+        );
+        assert!(!holder_sock.exists());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+}

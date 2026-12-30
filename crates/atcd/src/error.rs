@@ -34,6 +34,20 @@ pub enum DaemonError {
         source: nix::errno::Errno,
     },
 
+    #[error("POSIX ioctl/termios failure while {context}: {source}")]
+    Rustix {
+        context: &'static str,
+        #[source]
+        source: rustix::io::Errno,
+    },
+
+    #[error("JSON codec failure while {context}: {source}")]
+    Json {
+        context: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+
     #[error("refusing to use symlinked state path '{}'", path.display())]
     SymlinkStatePath { path: PathBuf },
 
@@ -190,5 +204,17 @@ pub enum DaemonError {
         tab_id: atc_protocol::TabId,
         expected: &'static str,
         actual: String,
+    },
+
+    #[error("pty-holder protocol error ({context}): {detail}")]
+    HolderProtocol {
+        context: &'static str,
+        detail: String,
+    },
+
+    #[error("pty-holder failed to start for tab '{tab_id}': {detail}")]
+    HolderStartupFailed {
+        tab_id: atc_protocol::TabId,
+        detail: String,
     },
 }
