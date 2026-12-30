@@ -16,10 +16,10 @@ pub enum ProtocolError {
     InvalidSha256(#[from] Sha256ParseError),
 
     #[error("invalid home-relative workspace subpath: {0}")]
-    InvalidHomeSubPath(PathValidationError),
+    InvalidHomeSubPath(#[source] PathValidationError),
 
     #[error("invalid workspace-relative file path: {0}")]
-    InvalidRelFilePath(PathValidationError),
+    InvalidRelFilePath(#[source] PathValidationError),
 }
 
 /// Validation failure for [`crate::MachineName`].
@@ -81,4 +81,29 @@ pub enum TimestampError {
 
     #[error("Unix millisecond timestamp {unix_millis} lies outside 0000-01-01..=9999-12-31")]
     OutOfRange { unix_millis: i64 },
+}
+
+#[cfg(test)]
+mod tests {
+    use {super::*, core::error::Error};
+
+    #[test]
+    fn all_protocol_error_variants_preserve_underlying_source() {
+        let uuid_err = uuid::Uuid::parse_str("invalid").expect_err("expected invalid UUID");
+        let errors = [
+            ProtocolError::InvalidMachineName(MachineNameError::Empty),
+            ProtocolError::InvalidUuid(uuid_err),
+            ProtocolError::InvalidTimestamp(TimestampError::InvalidFormat),
+            ProtocolError::InvalidSha256(Sha256ParseError::InvalidLength { actual: 0 }),
+            ProtocolError::InvalidHomeSubPath(PathValidationError::ParentTraversal),
+            ProtocolError::InvalidRelFilePath(PathValidationError::Empty),
+        ];
+
+        for err in &errors {
+            assert!(
+                err.source().is_some(),
+                "expected Error::source() to return Some for {err:?}"
+            );
+        }
+    }
 }
