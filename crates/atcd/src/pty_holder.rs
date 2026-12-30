@@ -14,7 +14,7 @@ use {
         poll::{PollFd, PollFlags, PollTimeout, poll},
         pty::{OpenptyResult, Winsize as NixWinsize, openpty},
         sys::signal::{Signal, killpg},
-        unistd::{Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getsid, setsid},
+        unistd::{Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getsid, setsid, tcgetpgrp},
     },
     rustix::{
         process::ioctl_tiocsctty,
@@ -1232,18 +1232,40 @@ impl InitializedHolder {
         }
     }
 
+    fn collect_target_process_groups(&self, out: &mut Vec<Pid>) {
+        if !out.contains(&self.shell_pgid) {
+            out.push(self.shell_pgid);
+        }
+        if let Some(master) = &self.pty_master
+            && let Ok(fg_pgid) = tcgetpgrp(master)
+            && fg_pgid.as_raw() > 0
+            && !out.contains(&fg_pgid)
+        {
+            out.push(fg_pgid);
+        }
+        #[cfg(target_os = "linux")]
+        collect_linux_session_pgids(self.shell_pgid, out);
+    }
+
     fn shutdown_child_process_group(&mut self, grace_timeout: Duration) -> i32 {
-        // 1. Close controller PTY descriptor and send `SIGHUP` (+ `SIGCONT` for stopped jobs) to process group.
+        // 1. Capture both `shell_pgid` and the PTY's active foreground job process group (`TIOCGPGRP`)
+        //    BEFORE closing the controller PTY descriptor so foreground commands placed into their own
+        //    process group by an interactive job-control shell receive escalation and are waited on.
+        let mut target_pgids = Vec::with_capacity(4);
+        self.collect_target_process_groups(&mut target_pgids);
+
         self.pty_master = None;
         self.pty_input_buf.clear();
 
-        let _ = killpg(self.shell_pgid, Signal::SIGHUP);
-        let _ = killpg(self.shell_pgid, Signal::SIGCONT);
+        signal_process_groups(&target_pgids, Signal::SIGHUP);
+        signal_process_groups(&target_pgids, Signal::SIGCONT);
 
         let sighup_deadline = Instant::now() + grace_timeout;
         loop {
             self.try_reap_direct_child();
-            if self.child_exit_code.is_some() && !is_process_group_alive(self.shell_pgid) {
+            #[cfg(target_os = "linux")]
+            collect_linux_session_pgids(self.shell_pgid, &mut target_pgids);
+            if self.child_exit_code.is_some() && all_process_groups_exited(&target_pgids) {
                 return self.child_exit_code.unwrap_or(0);
             }
             if Instant::now() >= sighup_deadline {
@@ -1252,24 +1274,34 @@ impl InitializedHolder {
             std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
         }
 
-        // 2. Grace timeout elapsed: escalate to `SIGTERM`, then `SIGKILL`.
-        let _ = killpg(self.shell_pgid, Signal::SIGTERM);
-        let _ = killpg(self.shell_pgid, Signal::SIGCONT);
+        // 2. Grace timeout elapsed: escalate to `SIGTERM`, then `SIGKILL` across all target groups.
+        #[cfg(target_os = "linux")]
+        collect_linux_session_pgids(self.shell_pgid, &mut target_pgids);
+        signal_process_groups(&target_pgids, Signal::SIGTERM);
+        signal_process_groups(&target_pgids, Signal::SIGCONT);
         let sigterm_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
         while Instant::now() < sigterm_deadline {
             self.try_reap_direct_child();
-            if self.child_exit_code.is_some() && !is_process_group_alive(self.shell_pgid) {
+            if self.child_exit_code.is_some() && all_process_groups_exited(&target_pgids) {
                 return self.child_exit_code.unwrap_or(-15);
             }
             std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
         }
 
-        let _ = killpg(self.shell_pgid, Signal::SIGKILL);
+        #[cfg(target_os = "linux")]
+        collect_linux_session_pgids(self.shell_pgid, &mut target_pgids);
+        signal_process_groups(&target_pgids, Signal::SIGKILL);
         if self.child_exit_code.is_none()
             && let Ok(status) = self.child.wait()
         {
             self.child_exit_code = Some(exit_status_to_code(status));
         }
+
+        let sigkill_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
+        while Instant::now() < sigkill_deadline && !all_process_groups_exited(&target_pgids) {
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+        }
+
         self.child_exit_code.unwrap_or(-9)
     }
 
@@ -1315,6 +1347,54 @@ fn is_process_group_alive(pgid: Pid) -> bool {
     match killpg(pgid, None) {
         Ok(()) | Err(Errno::EPERM) => true,
         Err(Errno::ESRCH) | Err(_) => false,
+    }
+}
+
+fn all_process_groups_exited(pgids: &[Pid]) -> bool {
+    pgids.iter().all(|&pgid| !is_process_group_alive(pgid))
+}
+
+fn signal_process_groups(pgids: &[Pid], signal: Signal) {
+    for &pgid in pgids {
+        if is_process_group_alive(pgid) {
+            let _ = killpg(pgid, signal);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_session_pgids(session_id: Pid, out: &mut Vec<Pid>) {
+    let target_sid = session_id.as_raw();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let stat_path = entry.path().join("stat");
+        let Ok(stat_text) = fs::read_to_string(stat_path) else {
+            continue;
+        };
+        let Some(rparen) = stat_text.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat_text[rparen + 1..].split_whitespace().collect();
+        // Fields after `(comm)`: `[0]=state`, `[1]=ppid`, `[2]=pgrp`, `[3]=session`.
+        if fields.len() >= 4
+            && let (Ok(pgrp), Ok(sid)) = (fields[2].parse::<i32>(), fields[3].parse::<i32>())
+            && sid == target_sid
+            && pgrp > 0
+        {
+            let pgid = Pid::from_raw(pgrp);
+            if !out.contains(&pgid) {
+                out.push(pgid);
+            }
+        }
     }
 }
 
@@ -1900,6 +1980,88 @@ mod tests {
 
         let exit_status = holder_child.wait()?;
         assert!(exit_status.success());
+        assert!(!holder_sock.exists());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_terminates_foreground_job_in_separate_job_control_process_group()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nix::unistd::getpgid;
+
+        let root = PathBuf::from(format!("/tmp/atc-ph4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x04; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+        let scrollback_dir = paths.tab_scrollback_dir(tab_id);
+
+        // Launch `/bin/sh -m` (job control enabled) so foreground commands run in their own process group!
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir,
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-m".to_owned()],
+            },
+            max_segment_payload_len: 4096,
+            shutdown_grace_ms: 200,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client, hello) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+        let shell_pgid = Pid::from_raw(i32::try_from(hello.shell_pid)?);
+
+        // Run a foreground job in its own process group (`fg_pgid != shell_pgid`) that ignores `HUP` and `TERM`,
+        // while the parent `sh -m` (`shell_pgid`) does NOT ignore `HUP`.
+        client.send_input(
+            b"/bin/sh -c 'trap \"\" HUP TERM; printf \"FG_JOB=%s\\n\" \"$$\"; while :; do sleep 1; done'\n",
+        )?;
+
+        let mut output = String::new();
+        let mut fg_pid: Option<Pid> = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && fg_pid.is_none() {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                output.push_str(&String::from_utf8_lossy(&data));
+                for line in output.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("FG_JOB=")
+                        && let Ok(parsed) = rest.trim().parse::<i32>()
+                    {
+                        fg_pid = Some(Pid::from_raw(parsed));
+                    }
+                }
+            }
+        }
+
+        let fg_pid = fg_pid.expect("foreground job PID should be printed");
+        let fg_pgid = getpgid(Some(fg_pid))?;
+        assert_ne!(
+            fg_pgid, shell_pgid,
+            "job-control shell `sh -m` must place foreground command in its own process group"
+        );
+
+        client.send_shutdown()?;
+        while client.read_next_event()?.is_some() {}
+        drop(client);
+
+        let holder_exit = holder_child.wait()?;
+        assert!(holder_exit.success());
+
+        // Foreground job process group MUST be dead immediately upon shutdown completion!
+        assert_eq!(kill(fg_pid, None), Err(Errno::ESRCH));
+        assert_eq!(killpg(fg_pgid, None), Err(Errno::ESRCH));
         assert!(!holder_sock.exists());
 
         fs::remove_dir_all(&root)?;
