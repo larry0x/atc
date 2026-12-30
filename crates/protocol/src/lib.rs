@@ -10,14 +10,16 @@ pub mod frame;
 pub mod id;
 pub mod path;
 pub mod records;
+pub mod reducer;
 pub mod rpc;
+pub mod sorting;
 pub mod timestamp;
 
 pub use {
     digest::Sha256Digest,
     error::{
         FrameError, JsonCodecError, MachineNameError, PathValidationError, ProtocolError,
-        Sha256ParseError, TimestampError,
+        ReducerError, Sha256ParseError, TimestampError,
     },
     frame::{
         ClientFrame, FRAME_HEADER_LEN, FrameDecoder, FrameKind, MAX_FRAME_PAYLOAD_LEN, ServerFrame,
@@ -34,9 +36,19 @@ pub use {
         TabDetails, TabRecord, ToolCallStatus, TreeEntry, TreeEntryKind, WorkspaceGitSummary,
         WorkspacePathMatches, WorkspaceRecord, WorkspaceTree, WriteFileResult,
     },
+    reducer::{
+        MAX_FALLBACK_AGENT_TITLE_CHARS, NEW_AGENT_TAB_TITLE, SequencedSnapshot, apply_agent_update,
+        apply_event, apply_sequenced_event, derive_fallback_agent_title, validate_snapshot,
+        workspace_activity_status,
+    },
     rpc::{
         ClientControl, DaemonEvent, PROTOCOL_VERSION, RequestOp, ResponseBody, RpcError,
         RpcErrorCode, ServerControl,
+    },
+    sorting::{
+        AgentListItem, AgentsSortOrder, SpacesSortOrder, WorkspaceListItem, collect_sorted_agents,
+        collect_sorted_workspaces, compare_agents, compare_workspaces, sort_agents,
+        sort_workspaces,
     },
     timestamp::UtcTimestamp,
 };
