@@ -69,6 +69,12 @@ impl HomeSubPath {
         self.0.is_empty()
     }
 
+    /// Returns an iterator over path segments (`0` segments when empty, `split('/')` otherwise).
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        let non_empty = !self.0.is_empty();
+        self.0.split('/').filter(move |_| non_empty)
+    }
+
     /// Formats the subpath with its leading `~/` prefix (`"~/"` when empty, `"~/<sub_path>"` otherwise).
     pub fn to_tilde_string(&self) -> String {
         if self.0.is_empty() {

@@ -1,4 +1,13 @@
-use {core::fmt, std::sync::Arc, thiserror::Error};
+use {
+    crate::{
+        id::{SeqNo, TabId, WorkspaceId},
+        path::HomeSubPath,
+        records::ActivityStatus,
+    },
+    core::fmt,
+    std::sync::Arc,
+    thiserror::Error,
+};
 
 /// Top-level error returned by `atc-protocol` validation, framing, and reduction operations.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -23,6 +32,9 @@ pub enum ProtocolError {
 
     #[error("wire frame error: {0}")]
     Frame(#[from] FrameError),
+
+    #[error("snapshot reducer error: {0}")]
+    Reducer(#[from] ReducerError),
 }
 
 /// Validation failure for [`crate::MachineName`].
@@ -121,6 +133,75 @@ pub enum FrameError {
     InvalidControlJson(#[from] JsonCodecError),
 }
 
+/// Pure snapshot and Agent-timeline state-reduction failure.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ReducerError {
+    #[error(
+        "event sequence discontinuity (expected {expected:?}, received {actual}); snapshot resynchronization required"
+    )]
+    SequenceGap {
+        expected: Option<SeqNo>,
+        actual: SeqNo,
+    },
+
+    #[error("duplicate workspace identifier {workspace_id} in snapshot")]
+    DuplicateWorkspaceId { workspace_id: WorkspaceId },
+
+    #[error("duplicate workspace subpath '~/{sub_path}' in snapshot")]
+    DuplicateWorkspaceSubPath { sub_path: HomeSubPath },
+
+    #[error("duplicate tab identifier {tab_id} in snapshot")]
+    DuplicateTabId { tab_id: TabId },
+
+    #[error("referenced workspace {workspace_id} does not exist in snapshot")]
+    WorkspaceNotFound { workspace_id: WorkspaceId },
+
+    #[error("referenced tab {tab_id} does not exist in snapshot")]
+    TabNotFound { tab_id: TabId },
+
+    #[error("workspace {workspace_id} cannot change its immutable subpath or creation timestamp")]
+    ImmutableWorkspacePathChanged { workspace_id: WorkspaceId },
+
+    #[error("workspace {workspace_id} cannot be removed while {open_tabs} tab(s) remain open")]
+    WorkspaceHasOpenTabs {
+        workspace_id: WorkspaceId,
+        open_tabs: usize,
+    },
+
+    #[error(
+        "tab {tab_id} cannot change its workspace, tab category, harness, or creation timestamp"
+    )]
+    ImmutableTabIdentityChanged { tab_id: TabId },
+
+    #[error("tab {tab_id} is a terminal tab and cannot process agent updates")]
+    NotAnAgentTab { tab_id: TabId },
+
+    #[error("agent tab {tab_id} already has an active turn")]
+    TurnAlreadyActive { tab_id: TabId },
+
+    #[error(
+        "invalid activity state for agent tab {tab_id} (prompt_count={prompt_count}, status={status:?})"
+    )]
+    InvalidActivityState {
+        tab_id: TabId,
+        prompt_count: u64,
+        status: ActivityStatus,
+    },
+
+    #[error("fresh idle agent tab {tab_id} must carry initial title 'New agent'")]
+    InvalidIdleAgentTitle { tab_id: TabId },
+
+    #[error("agent tab {tab_id} prompt counter decreased or overflowed")]
+    InvalidPromptCountProgression { tab_id: TabId },
+
+    #[error("agent tab {tab_id} status_updated_seq regressed from {previous} to {next}")]
+    InvalidStatusSequenceProgression {
+        tab_id: TabId,
+        previous: SeqNo,
+        next: SeqNo,
+    },
+}
+
 /// Cloneable, equality-comparable wrapper around [`serde_json::Error`] preserving `Error::source`.
 #[derive(Clone, Debug)]
 pub struct JsonCodecError(Arc<serde_json::Error>);
@@ -168,6 +249,11 @@ mod tests {
         let frame_err = FrameError::from(codec_err);
         assert!(frame_err.source().is_some());
 
+        let reducer_err = ReducerError::SequenceGap {
+            expected: Some(SeqNo::new(1)),
+            actual: SeqNo::new(3),
+        };
+
         let errors = [
             ProtocolError::InvalidMachineName(MachineNameError::Empty),
             ProtocolError::InvalidUuid(uuid_err),
@@ -176,6 +262,7 @@ mod tests {
             ProtocolError::InvalidHomeSubPath(PathValidationError::ParentTraversal),
             ProtocolError::InvalidRelFilePath(PathValidationError::Empty),
             ProtocolError::Frame(frame_err),
+            ProtocolError::Reducer(reducer_err),
         ];
 
         for err in &errors {
