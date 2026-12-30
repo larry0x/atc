@@ -886,6 +886,7 @@ struct InitializedHolder {
     ring_log: RingLog,
     title_scanner: OscTitleScanner,
     pty_master: Option<OwnedFd>,
+    pty_output_closed: bool,
     pty_input_closed: bool,
     pty_input_buf: VecDeque<u8>,
     unflushed_input_consumed: usize,
@@ -1040,6 +1041,7 @@ impl InitializedHolder {
             ring_log,
             title_scanner: OscTitleScanner::with_initial_title(DEFAULT_TERMINAL_TAB_TITLE),
             pty_master: Some(master),
+            pty_output_closed: false,
             pty_input_closed: false,
             pty_input_buf: VecDeque::new(),
             unflushed_input_consumed: 0,
@@ -1054,16 +1056,19 @@ impl InitializedHolder {
     fn run_event_loop(&mut self) -> Result<(), DaemonError> {
         let mut pty_read_buf = vec![0_u8; PTY_READ_CHUNK_LEN];
         let mut sock_read_buf = vec![0_u8; 16_384];
-        let mut pty_budget_exhausted = false;
+        let mut immediate_next_poll = false;
 
         loop {
-            self.poll_once(pty_budget_exhausted)?;
+            self.poll_once(immediate_next_poll)?;
             self.accept_incoming_coordinators();
-            pty_budget_exhausted =
+            let pty_budget_exhausted =
                 self.drain_pty_output(&mut pty_read_buf, MAX_PTY_READ_CHUNKS_PER_TURN)?;
             self.flush_pty_input();
 
-            if self.process_coordinator_io(&mut sock_read_buf)? {
+            let (shutdown_requested, coord_budget_exhausted) =
+                self.process_coordinator_io(&mut sock_read_buf)?;
+            immediate_next_poll = pty_budget_exhausted || coord_budget_exhausted;
+            if shutdown_requested {
                 // `HolderCommand::Shutdown` received: terminate child process group, unlink socket
                 // inode before closing the client stream, flush final exit event, and exit cleanly.
                 let grace = Duration::from_millis(self.spec.shutdown_grace_ms);
@@ -1088,7 +1093,9 @@ impl InitializedHolder {
         let mut poll_fds = Vec::with_capacity(3);
         poll_fds.push(PollFd::new(self.listener.as_fd(), PollFlags::POLLIN));
 
-        if let Some(master) = &self.pty_master {
+        if !self.pty_output_closed
+            && let Some(master) = &self.pty_master
+        {
             let mut flags = PollFlags::POLLIN;
             if !self.pty_input_buf.is_empty() {
                 flags |= PollFlags::POLLOUT;
@@ -1177,6 +1184,9 @@ impl InitializedHolder {
         read_buf: &mut [u8],
         max_chunks: usize,
     ) -> Result<bool, DaemonError> {
+        if self.pty_output_closed {
+            return Ok(false);
+        }
         let mut hit_eof = false;
         let mut chunks_read = 0_usize;
         let mut budget_exhausted = false;
@@ -1240,8 +1250,15 @@ impl InitializedHolder {
         }
 
         if hit_eof {
-            self.mark_pty_closed_and_clear_input_buf(true);
+            self.pty_output_closed = true;
+            // Retain `pty_master` while `self.child` remains alive so Linux does not trigger
+            // `tty_vhangup` `SIGHUP` on a running child that merely redirected its stdio streams.
+            let drop_master_now = self.child_exit_code.is_some();
+            self.mark_pty_closed_and_clear_input_buf(drop_master_now);
             self.record_child_exit_if_needed();
+            if self.child_exit_code.is_some() {
+                self.pty_master = None;
+            }
             return Ok(false);
         }
         Ok(budget_exhausted)
@@ -1357,71 +1374,89 @@ impl InitializedHolder {
         }
     }
 
-    fn process_coordinator_io(&mut self, sock_read_buf: &mut [u8]) -> Result<bool, DaemonError> {
+    fn process_coordinator_io(
+        &mut self,
+        sock_read_buf: &mut [u8],
+    ) -> Result<(bool, bool), DaemonError> {
+        const MAX_COORD_READ_CHUNKS_PER_TURN: usize = 64;
+
         let Some(mut coord) = self.coordinator.take() else {
-            return Ok(false);
+            return Ok((false, false));
         };
 
-        if !self.flush_pending_input_events_to_coord(&mut coord) {
-            return Ok(false);
-        }
-
-        let mut drop_peer = false;
+        // Do not return early if outbound flushing hits `EPIPE` (`write_broken = true`): a
+        // disconnecting coordinator may have sent final `Input`, `Resize`, or `Shutdown` frames
+        // right before closing its socket, so always drain readable commands first.
+        let mut write_broken = !self.flush_pending_input_events_to_coord(&mut coord);
+        let mut read_closed = false;
+        let mut protocol_error = false;
         let mut shutdown_requested = false;
+        let mut budget_exhausted = false;
 
         self.drain_decoded_coordinator_commands(
             &mut coord,
-            &mut drop_peer,
+            &mut write_broken,
+            &mut protocol_error,
             &mut shutdown_requested,
         );
 
-        while !drop_peer && !shutdown_requested {
-            if !coord.flush_nonblocking() {
-                drop_peer = true;
-                break;
+        let mut read_chunks = 0_usize;
+        while !read_closed
+            && !protocol_error
+            && !shutdown_requested
+            && read_chunks < MAX_COORD_READ_CHUNKS_PER_TURN
+        {
+            if !write_broken && !coord.flush_nonblocking() {
+                write_broken = true;
             }
             match coord.stream.read(sock_read_buf) {
                 Ok(0) => {
-                    drop_peer = true;
+                    read_closed = true;
                     break;
                 },
                 Ok(n) => {
+                    read_chunks += 1;
                     if coord.decoder.push_bytes(&sock_read_buf[..n]).is_err() {
-                        drop_peer = true;
+                        protocol_error = true;
                         break;
                     }
                     self.drain_decoded_coordinator_commands(
                         &mut coord,
-                        &mut drop_peer,
+                        &mut write_broken,
+                        &mut protocol_error,
                         &mut shutdown_requested,
                     );
+                    if read_chunks == MAX_COORD_READ_CHUNKS_PER_TURN {
+                        budget_exhausted = true;
+                    }
                 },
                 Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    drop_peer = true;
+                    read_closed = true;
                     break;
                 },
             }
         }
 
-        if !drop_peer && !self.flush_pending_input_events_to_coord(&mut coord) {
-            drop_peer = true;
+        if !write_broken && !self.flush_pending_input_events_to_coord(&mut coord) {
+            write_broken = true;
         }
 
-        if !drop_peer {
+        if !write_broken && !read_closed && !protocol_error {
             self.coordinator = Some(coord);
         }
-        Ok(shutdown_requested)
+        Ok((shutdown_requested, budget_exhausted))
     }
 
     fn drain_decoded_coordinator_commands(
         &mut self,
         coord: &mut CoordinatorConn,
-        drop_peer: &mut bool,
+        write_broken: &mut bool,
+        protocol_error: &mut bool,
         shutdown_requested: &mut bool,
     ) {
-        while !*drop_peer && !*shutdown_requested {
+        while !*protocol_error && !*shutdown_requested {
             match coord.decoder.next_raw_frame() {
                 Ok(Some((tag, payload))) => match decode_holder_command(tag, &payload) {
                     Ok(HolderCommand::Input(data)) => {
@@ -1432,8 +1467,8 @@ impl InitializedHolder {
                             self.unflushed_pty_closed_rejected = self
                                 .unflushed_pty_closed_rejected
                                 .saturating_add(data.len());
-                            if !self.flush_pending_input_events_to_coord(coord) {
-                                *drop_peer = true;
+                            if !*write_broken && !self.flush_pending_input_events_to_coord(coord) {
+                                *write_broken = true;
                             }
                             continue;
                         }
@@ -1443,8 +1478,8 @@ impl InitializedHolder {
                             self.unflushed_pty_closed_rejected = self
                                 .unflushed_pty_closed_rejected
                                 .saturating_add(data.len());
-                            if !self.flush_pending_input_events_to_coord(coord) {
-                                *drop_peer = true;
+                            if !*write_broken && !self.flush_pending_input_events_to_coord(coord) {
+                                *write_broken = true;
                             }
                             continue;
                         }
@@ -1457,10 +1492,10 @@ impl InitializedHolder {
                             self.pty_input_buf.extend(&data[..keep]);
                         }
                         self.flush_pty_input();
-                        if !self.flush_pending_input_events_to_coord(coord) {
-                            *drop_peer = true;
+                        if !*write_broken && !self.flush_pending_input_events_to_coord(coord) {
+                            *write_broken = true;
                         }
-                        if !*drop_peer
+                        if !*write_broken
                             && rejected > 0
                             && (!Self::enqueue_input_rejected(
                                 coord,
@@ -1469,7 +1504,7 @@ impl InitializedHolder {
                                 InputRejectReason::QueueFull,
                             ) || !coord.flush_nonblocking())
                         {
-                            *drop_peer = true;
+                            *write_broken = true;
                         }
                     },
                     Ok(HolderCommand::Resize(size)) => {
@@ -1481,12 +1516,12 @@ impl InitializedHolder {
                         *shutdown_requested = true;
                     },
                     Err(_) => {
-                        *drop_peer = true;
+                        *protocol_error = true;
                     },
                 },
                 Ok(None) => break,
                 Err(_) => {
-                    *drop_peer = true;
+                    *protocol_error = true;
                 },
             }
         }
@@ -1501,15 +1536,18 @@ impl InitializedHolder {
             // Drain buffered PTY output (bounded so a surviving background writer cannot monopolize
             // this turn) before closing `pty_master` and reporting exit.
             let _ = self.drain_pty_output(read_buf, MAX_PTY_READ_CHUNKS_PER_TURN * 4)?;
-            // If a background grandchild still holds the subsidiary fd open, keep `pty_master` open
-            // unless `poll` reported `POLLHUP` on `pty_master`.
-            if let Some(master) = &self.pty_master {
+            if self.pty_output_closed {
+                self.pty_master = None;
+            } else if let Some(master) = &self.pty_master {
+                // If a background grandchild still holds the subsidiary fd open, keep `pty_master` open
+                // unless `poll` reported `POLLHUP` on `pty_master`.
                 let mut check = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
                 if poll(&mut check, PollTimeout::ZERO).is_ok()
                     && check[0].revents().is_some_and(|r| {
                         r.contains(PollFlags::POLLHUP) && !r.contains(PollFlags::POLLIN)
                     })
                 {
+                    self.pty_output_closed = true;
                     self.mark_pty_closed_and_clear_input_buf(true);
                 }
             }
