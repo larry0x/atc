@@ -9,6 +9,7 @@ mod boot_id;
 mod config;
 mod error;
 mod paths;
+mod store;
 mod transport;
 
 fn main() {
@@ -54,5 +55,19 @@ mod error_source_tests {
             source: name_err,
         };
         assert!(invalid_machine.source().is_some());
+
+        let sqlite_err = DaemonError::Sqlite {
+            context: "sample sqlite",
+            source: rusqlite::Error::InvalidQuery,
+        };
+        assert!(sqlite_err.source().is_some());
+
+        let proto_err =
+            atc_protocol::WorkspaceId::try_new("not-a-uuid").expect_err("bad uuid must fail");
+        let persisted_proto_err = DaemonError::InvalidPersistedProtocolValue {
+            context: "sample persisted protocol value",
+            source: proto_err,
+        };
+        assert!(persisted_proto_err.source().is_some());
     }
 }
