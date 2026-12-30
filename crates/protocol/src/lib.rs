@@ -3,18 +3,40 @@
 
 //! Shared wire newtypes, framing, RPC schema, and pure deterministic snapshot reducers for ATC.
 
+mod base64_utf8;
 pub mod digest;
 pub mod error;
+pub mod frame;
 pub mod id;
 pub mod path;
+pub mod records;
+pub mod rpc;
 pub mod timestamp;
 
 pub use {
     digest::Sha256Digest,
     error::{
-        MachineNameError, PathValidationError, ProtocolError, Sha256ParseError, TimestampError,
+        FrameError, JsonCodecError, MachineNameError, PathValidationError, ProtocolError,
+        Sha256ParseError, TimestampError,
+    },
+    frame::{
+        ClientFrame, FRAME_HEADER_LEN, FrameDecoder, FrameKind, MAX_FRAME_PAYLOAD_LEN, ServerFrame,
+        encode_client_control, encode_server_control, encode_terminal_ack, encode_terminal_input,
+        encode_terminal_output,
     },
     id::{MachineName, RequestId, SeqNo, TabId, WorkspaceId},
     path::{HomeSubPath, RelFilePath},
+    records::{
+        ActivityStatus, AgentTabMeta, AgentTabSnapshot, AgentTimelineEntry, AgentUpdate,
+        DaemonSnapshot, DiffHunk, DiffLine, DiffLineKind, DiffSection, ExactPathStatus, FileDiff,
+        FileReadResult, GitChangeEntry, GitChangeFlag, GitChanges, HarnessAvailability,
+        HarnessKind, MAX_EDITABLE_FILE_LEN, MatchedDirEntry, NonEditableReason, PromptBlock,
+        TabDetails, TabRecord, ToolCallStatus, TreeEntry, TreeEntryKind, WorkspaceGitSummary,
+        WorkspacePathMatches, WorkspaceRecord, WorkspaceTree, WriteFileResult,
+    },
+    rpc::{
+        ClientControl, DaemonEvent, PROTOCOL_VERSION, RequestOp, ResponseBody, RpcError,
+        RpcErrorCode, ServerControl,
+    },
     timestamp::UtcTimestamp,
 };
