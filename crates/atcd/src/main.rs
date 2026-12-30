@@ -1,22 +1,25 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
-// FIXME(PR 2.4): remove once the `atcd serve` coordinator in `main()` wires all modules.
-#![allow(dead_code)]
 
 //! Headless session daemon (`atcd`) binary crate.
 
 mod boot_id;
 mod cli;
+mod client_conn;
 mod config;
 mod error;
+mod harnesses;
 mod holder_ipc;
 mod paths;
 mod pty_flow;
 mod pty_holder;
 mod ring_log;
+mod serve;
 mod store;
+mod terminal_attach;
 mod terminal_stream;
 mod transport;
+mod workspace_ops;
 
 use clap::Parser;
 
@@ -36,7 +39,10 @@ fn main() {
             }
         },
         cli::AtcdCommand::Serve => {
-            // FIXME(PR 2.4): wire `atcd serve` coordinator event loop.
+            if let Err(err) = serve::run_serve_from_env() {
+                eprintln!("atcd serve error: {err}");
+                std::process::exit(1);
+            }
         },
     }
 }

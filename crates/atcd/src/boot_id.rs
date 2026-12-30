@@ -1,4 +1,4 @@
-use {crate::error::DaemonError, core::fmt, std::path::Path};
+use {crate::error::DaemonError, core::fmt};
 
 /// Validated non-empty single-line OS boot identifier free of control characters.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,7 +45,8 @@ pub fn parse_boot_id(raw: &str) -> Result<BootId, DaemonError> {
 }
 
 /// Reads a [`BootId`] from a plain UTF-8 file (such as `/proc/sys/kernel/random/boot_id`).
-pub fn read_boot_id_from_file(path: &Path) -> Result<BootId, DaemonError> {
+#[cfg(any(target_os = "linux", test))]
+pub fn read_boot_id_from_file(path: &std::path::Path) -> Result<BootId, DaemonError> {
     let raw = std::fs::read_to_string(path).map_err(|source| DaemonError::PathIo {
         context: "reading OS boot identifier",
         path: path.to_path_buf(),
@@ -79,7 +80,7 @@ pub fn read_current_boot_id() -> Result<BootId, DaemonError> {
 
     #[cfg(target_os = "linux")]
     {
-        read_boot_id_from_file(Path::new("/proc/sys/kernel/random/boot_id"))
+        read_boot_id_from_file(std::path::Path::new("/proc/sys/kernel/random/boot_id"))
     }
 }
 

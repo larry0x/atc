@@ -18,9 +18,11 @@ pub const SEGMENT_HEADER_LEN: usize = 24;
 pub const MAX_SEGMENT_PAYLOAD_LEN: usize = 4_194_304;
 
 /// Maximum on-disk byte size $S_{\text{seg}} + H_{\text{seg}} = 4{,}194{,}328$ of a single segment file.
+#[cfg(test)]
 pub const MAX_SEGMENT_FILE_LEN: u64 = (SEGMENT_HEADER_LEN + MAX_SEGMENT_PAYLOAD_LEN) as u64;
 
 /// Hard upper bound $2(S_{\text{seg}} + H_{\text{seg}}) = 8{,}388{,}656$ bytes consumed on disk by one Terminal tab.
+#[cfg(test)]
 pub const MAX_TAB_SCROLLBACK_DISK_BYTES: u64 = 2 * MAX_SEGMENT_FILE_LEN;
 
 const PRIVATE_DIR_MODE: u32 = 0o700;
@@ -115,6 +117,7 @@ pub struct RingLog {
 
 impl RingLog {
     /// Opens or recovers the two-segment `RingLog` in `dir` with default `4`-MiB segment capacity ($S_{\text{seg}}$).
+    #[cfg(test)]
     pub fn open(dir: &Path) -> Result<Self, DaemonError> {
         Self::open_with_max_payload(dir, MAX_SEGMENT_PAYLOAD_LEN)
     }
@@ -267,11 +270,6 @@ impl RingLog {
         }
     }
 
-    /// Directory path backing this `RingLog`.
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Earliest stream byte offset currently retained on disk.
     pub const fn start_offset(&self) -> u64 {
         match self.older_range {
@@ -286,18 +284,15 @@ impl RingLog {
     }
 
     /// Total payload bytes currently retained on disk ($B_{\text{retained}}$).
+    #[cfg(test)]
     pub const fn retained_len(&self) -> u64 {
         self.end_offset() - self.start_offset()
     }
 
     /// Active segment slot currently receiving appends.
+    #[cfg(test)]
     pub const fn active_slot(&self) -> SegmentSlot {
         self.active_slot
-    }
-
-    /// Active segment generation number $g \in \mathbb{N}$.
-    pub const fn active_generation(&self) -> u64 {
-        self.active_header.generation
     }
 
     /// Appends raw PTY output bytes to the active segment, rotating across `a.log` and `b.log`
@@ -365,11 +360,13 @@ impl RingLog {
     }
 
     /// Reads all retained payload bytes from this `RingLog`'s directory in chronological order.
+    #[cfg(test)]
     pub fn read_retained(&self) -> Result<RetainedScrollback, DaemonError> {
         Self::read_retained_up_to(&self.dir, Some(self.end_offset()))
     }
 
     /// Reads all retained payload bytes from `dir` read-only without modifying `a.log` or `b.log`.
+    #[cfg(test)]
     pub fn read_retained_from_dir(dir: &Path) -> Result<RetainedScrollback, DaemonError> {
         Self::read_retained_up_to(dir, None)
     }
@@ -426,6 +423,7 @@ impl RingLog {
     }
 
     /// Computes total on-disk bytes currently consumed by `a.log` and `b.log` inside `dir` ($B_{\text{tab}}$).
+    #[cfg(test)]
     pub fn total_disk_bytes(dir: &Path) -> Result<u64, DaemonError> {
         let mut total = 0_u64;
         for slot in [SegmentSlot::A, SegmentSlot::B] {

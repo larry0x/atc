@@ -1,5 +1,5 @@
 use {
-    crate::{error::DaemonError, holder_ipc::encode_raw_frame},
+    crate::error::DaemonError,
     atc_protocol::TabId,
     nix::pty::Winsize as NixWinsize,
     rustix::termios::Winsize as RustixWinsize,
@@ -129,9 +129,10 @@ pub fn encode_holder_command_parts(cmd: &HolderCommand) -> (u8, Vec<u8>) {
 }
 
 /// Pure wire-frame encoder for [`HolderCommand`].
+#[cfg(test)]
 pub fn encode_holder_command(cmd: &HolderCommand) -> Result<Vec<u8>, DaemonError> {
     let (tag, payload) = encode_holder_command_parts(cmd);
-    encode_raw_frame(tag, &payload)
+    crate::holder_ipc::encode_raw_frame(tag, &payload)
 }
 
 /// Pure frame decoder for a single `(tag, payload)` [`HolderCommand`].
@@ -208,9 +209,10 @@ pub fn encode_holder_event_parts(event: &HolderEvent) -> Result<(u8, Vec<u8>), D
 }
 
 /// Pure wire-frame encoder for [`HolderEvent`].
+#[cfg(test)]
 pub fn encode_holder_event(event: &HolderEvent) -> Result<Vec<u8>, DaemonError> {
     let (tag, payload) = encode_holder_event_parts(event)?;
-    encode_raw_frame(tag, &payload)
+    crate::holder_ipc::encode_raw_frame(tag, &payload)
 }
 
 /// Pure frame decoder for a single `(tag, payload)` [`HolderEvent`].
@@ -462,10 +464,6 @@ impl ClientInputFlow {
         Self { capacity, state }
     }
 
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     pub fn available_window(&self) -> usize {
         match self.state {
             ClientPtyInputState::Open { available_window } => available_window,
@@ -519,6 +517,7 @@ impl ClientInputFlow {
 
     /// If the PTY input side is closed, consumes and returns any latched undelivered byte count
     /// reported by `pty-holder` (leaving the tracker in `Closed { latched_undelivered_bytes: 0 }`).
+    #[cfg(test)]
     pub fn take_closed_undelivered(&mut self) -> Option<usize> {
         match &mut self.state {
             ClientPtyInputState::Open { .. } => None,

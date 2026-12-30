@@ -9,7 +9,7 @@ use {
             decode_holder_command, decode_holder_event, encode_holder_command_parts,
             encode_holder_event_parts,
         },
-        ring_log::{MAX_SEGMENT_PAYLOAD_LEN, RingLog},
+        ring_log::RingLog,
         store::HolderPid,
         terminal_stream::{DEFAULT_TERMINAL_TAB_TITLE, OscTitleScanner},
         transport::{accept_verified_unix_peer, bind_private_unix_listener, verify_unix_peer_uid},
@@ -55,6 +55,7 @@ const PTY_READ_CHUNK_LEN: usize = 32_768;
 const MAX_PTY_READ_CHUNKS_PER_TURN: usize = 8;
 const MAX_COORD_READ_CHUNKS_PER_TURN: usize = 64;
 
+#[cfg(test)]
 const PTY_CLIENT_INPUT_CHUNK_LEN: usize = 4_096;
 const MAX_CLIENT_OUT_BUF_BYTES: usize = 256 * 1_024;
 const MAX_CLIENT_PENDING_EVENT_BYTES: usize = 16 * 1_048_576;
@@ -95,29 +96,6 @@ pub struct PtyHolderLaunchSpec {
     pub shell: HolderShellCommand,
     pub max_segment_payload_len: usize,
     pub shutdown_grace_ms: u64,
-}
-
-impl PtyHolderLaunchSpec {
-    /// Constructs a production `PtyHolderLaunchSpec` with `4`-MiB `RingLog` segments and a `2`-second shutdown grace timeout.
-    pub fn new_login_shell(
-        tab_id: TabId,
-        workspace_dir: PathBuf,
-        holder_socket_path: PathBuf,
-        scrollback_dir: PathBuf,
-        initial_size: TerminalWindowSize,
-    ) -> Self {
-        Self {
-            tab_id,
-            workspace_dir,
-            holder_socket_path,
-            scrollback_dir,
-            initial_size,
-            shell: HolderShellCommand::LoginShell,
-            max_segment_payload_len: MAX_SEGMENT_PAYLOAD_LEN,
-            shutdown_grace_ms: u64::try_from(DEFAULT_SHUTDOWN_GRACE_TIMEOUT.as_millis())
-                .unwrap_or(2_000),
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -187,6 +165,31 @@ pub fn spawn_pty_holder(
     })?;
     let mut cmd = Command::new(atcd_executable);
     cmd.args(["pty-holder", SPEC_JSON_FLAG, &spec_json]);
+    let (holder_pid, child) = spawn_prepared_holder_command(cmd, spec.tab_id)?;
+    Ok(SpawnedPtyHolder { holder_pid, child })
+}
+
+#[cfg(test)]
+pub fn spawn_test_pty_holder_for_serve(
+    spec: &PtyHolderLaunchSpec,
+) -> Result<SpawnedPtyHolder, DaemonError> {
+    let exe = std::env::current_exe().map_err(|source| DaemonError::Io {
+        context: "resolving current test executable path for pty-holder",
+        source,
+    })?;
+    let spec_json = serde_json::to_string(spec).map_err(|source| DaemonError::Json {
+        context: "serializing test PtyHolderLaunchSpec for serve",
+        source,
+    })?;
+    let mut cmd = Command::new(exe);
+    cmd.env(TEST_TRAMPOLINE_MODE_ENV, "1")
+        .env(TEST_HOLDER_SPEC_JSON_ENV, spec_json)
+        .args([
+            "--quiet",
+            "--exact",
+            "pty_holder::tests::subprocess_pty_holder_helper_entrypoint",
+            "--nocapture",
+        ]);
     let (holder_pid, child) = spawn_prepared_holder_command(cmd, spec.tab_id)?;
     Ok(SpawnedPtyHolder { holder_pid, child })
 }
@@ -1320,14 +1323,12 @@ impl PtyHolderClient {
         Ok(())
     }
 
-    pub fn input_queue_capacity(&self) -> usize {
-        self.input_flow.capacity()
-    }
-
+    #[cfg(test)]
     pub fn available_input_window(&self) -> usize {
         self.input_flow.available_window()
     }
 
+    #[cfg(test)]
     pub fn is_pty_input_closed(&self) -> bool {
         self.input_flow.is_closed()
     }
@@ -1335,10 +1336,12 @@ impl PtyHolderClient {
     /// Non-blockingly drains ready flow-control events, flushes any retained outbound frame tail,
     /// and transmits as large a prefix of `bytes` as currently fits in both `pty-holder`'s credit
     /// window and the non-blocking Unix domain socket send buffer.
+    #[cfg(test)]
     pub fn try_send_input(&mut self, bytes: &[u8]) -> Result<usize, DaemonError> {
         self.try_send_input_from_offset(bytes, 0)
     }
 
+    #[cfg(test)]
     fn try_send_input_from_offset(
         &mut self,
         bytes: &[u8],
@@ -1431,6 +1434,7 @@ impl PtyHolderClient {
     /// Sends all of `bytes` to the PTY using credit-based flow control and non-blocking framed
     /// socket writes, delivering pastes larger than `1` MiB losslessly or failing explicitly with
     /// [`DaemonError::PtyInputBackpressure`] / [`DaemonError::PtyInputClosed`].
+    #[cfg(test)]
     pub fn send_input(&mut self, bytes: &[u8]) -> Result<(), DaemonError> {
         if bytes.is_empty() {
             let _ = self.try_send_input(bytes)?;
@@ -1451,32 +1455,22 @@ impl PtyHolderClient {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn try_send_resize(&mut self, size: TerminalWindowSize) -> Result<bool, DaemonError> {
         self.enqueue_and_try_flush_control(&HolderCommand::Resize(size))
     }
 
+    #[cfg(test)]
     pub fn send_resize(&mut self, size: TerminalWindowSize) -> Result<(), DaemonError> {
         let deadline = self.io_timeout.map(|d| Instant::now() + d);
         let _ = self.enqueue_and_try_flush_control(&HolderCommand::Resize(size))?;
         self.flush_control_until_deadline(deadline)
     }
 
-    pub fn try_send_shutdown(&mut self) -> Result<bool, DaemonError> {
-        self.enqueue_and_try_flush_control(&HolderCommand::Shutdown)
-    }
-
     pub fn send_shutdown(&mut self) -> Result<(), DaemonError> {
         let deadline = self.io_timeout.map(|d| Instant::now() + d);
         let _ = self.enqueue_and_try_flush_control(&HolderCommand::Shutdown)?;
         self.flush_control_until_deadline(deadline)
-    }
-
-    pub fn send_command(&mut self, cmd: &HolderCommand) -> Result<(), DaemonError> {
-        match cmd {
-            HolderCommand::Input(bytes) => self.send_input(bytes),
-            HolderCommand::Resize(size) => self.send_resize(*size),
-            HolderCommand::Shutdown => self.send_shutdown(),
-        }
     }
 
     /// Reads the next user-visible [`HolderEvent`], returning `Ok(None)` upon clean socket EOF.
@@ -1598,6 +1592,7 @@ impl PtyHolderClient {
         Ok(())
     }
 
+    #[cfg(test)]
     fn flush_input_tail_until_deadline(
         &mut self,
         deadline: Option<Instant>,
@@ -1676,6 +1671,7 @@ impl PtyHolderClient {
         Some(event)
     }
 
+    #[cfg(test)]
     fn wait_for_input_progress(
         &mut self,
         deadline: Option<Instant>,

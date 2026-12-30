@@ -206,6 +206,8 @@ pub struct PersistedTab {
 }
 
 /// Parameters for persisting an Agent tab header and status mutation in `state.db`.
+// TODO(Phase 4): wired by acp-holder supervisor when updating Agent tab session state.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTabUpdate<'a> {
     pub title: &'a str,
@@ -345,6 +347,7 @@ pub struct StateStore {
 
 impl StateStore {
     /// Opens (or initializes) an on-disk `state.db` in WAL mode inside a verified mode-`0700` parent directory.
+    #[cfg(test)]
     pub fn open(db_path: &Path) -> Result<Self, DaemonError> {
         let parent_dir = validate_db_parent_path(db_path)?;
         let parent_lock = lock_verified_state_parent(parent_dir, db_path)?;
@@ -354,6 +357,7 @@ impl StateStore {
     }
 
     /// Initializes an in-memory SQLite [`StateStore`] with identical schema, triggers, and `foreign_keys = ON`.
+    #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, DaemonError> {
         let mut conn = Connection::open_in_memory().map_err(|source| DaemonError::Sqlite {
             context: "opening in-memory SQLite database",
@@ -405,6 +409,7 @@ impl StateStore {
     }
 
     /// Queries the active SQLite `PRAGMA journal_mode` (returns `"wal"` on file-backed stores).
+    #[cfg(test)]
     pub fn journal_mode(&self) -> Result<String, DaemonError> {
         self.conn
             .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
@@ -415,6 +420,7 @@ impl StateStore {
     }
 
     /// Queries the active SQLite `PRAGMA user_version`.
+    #[cfg(test)]
     pub fn schema_version(&self) -> Result<u32, DaemonError> {
         let raw: i32 = self
             .conn
@@ -451,6 +457,7 @@ impl StateStore {
     }
 
     /// Reads `meta.last_event_seq`, returning [`SeqNo::ZERO`] when not yet recorded.
+    #[cfg(test)]
     pub fn stored_event_seq(&self) -> Result<SeqNo, DaemonError> {
         read_stored_event_seq_in_conn(&self.conn)
     }
@@ -470,26 +477,6 @@ impl StateStore {
             source,
         })?;
         Ok(effective)
-    }
-
-    /// Reconciles `current_boot_id` ($b_{\text{curr}}$) against `meta.boot_id` ($b_{\text{stored}}$).
-    ///
-    /// - When $b_{\text{curr}} = b_{\text{stored}}$ ([`BootTransition::SameBoot`]), preserves all open tab rows,
-    ///   `holders/` sockets, and `scrollback/` directories untouched.
-    /// - When $b_{\text{curr}} \ne b_{\text{stored}}$ or `meta.boot_id` is absent ([`BootTransition::NewBoot`]),
-    ///   purges all entries inside `holders/` and `scrollback/` **before** atomically deleting all prior-boot
-    ///   rows from `tabs` and updating `meta.boot_id = current_boot_id`, preserving every persisted workspace
-    ///   with zero open tabs and unmodified workspace timestamps.
-    pub fn reconcile_boot(
-        &mut self,
-        paths: &AtcdPaths,
-        current_boot_id: &BootId,
-    ) -> Result<BootReconciliationReport, DaemonError> {
-        paths.ensure_state_dirs()?;
-        let parent_lock = lock_verified_state_parent(&paths.daemon_dir, &paths.state_db_path)?;
-        let report = self.reconcile_boot_with_held_lock(paths, current_boot_id)?;
-        drop(parent_lock);
-        Ok(report)
     }
 
     fn reconcile_boot_with_held_lock(
@@ -678,6 +665,8 @@ impl StateStore {
     }
 
     /// Monotonically advances `updated_at_utc` of `workspace_id` without altering immutable path columns.
+    // TODO(Phase 3): wired by workspace watcher and git_summary updates.
+    #[allow(dead_code)]
     pub fn touch_workspace_updated_at(
         &mut self,
         workspace_id: WorkspaceId,
@@ -725,6 +714,8 @@ impl StateStore {
     }
 
     /// Fetches one persisted workspace by its immutable [`CanonicalWorkspacePath`].
+    // TODO(Phase 3): wired by MatchWorkspacePaths already-opened classification.
+    #[allow(dead_code)]
     pub fn find_workspace_by_canonical_path(
         &self,
         canonical_path: &CanonicalWorkspacePath,
@@ -747,11 +738,13 @@ impl StateStore {
     }
 
     /// Lists all persisted workspaces ordered deterministically by `(created_at_utc ASC, id ASC)`.
+    #[cfg(test)]
     pub fn list_workspaces(&self) -> Result<Vec<PersistedWorkspace>, DaemonError> {
         list_workspaces_in_conn(&self.conn)
     }
 
     /// Counts open tabs ($n_{\text{tabs}}(W)$) currently belonging to `workspace_id`.
+    #[cfg(test)]
     pub fn count_workspace_tabs(&self, workspace_id: WorkspaceId) -> Result<usize, DaemonError> {
         let raw: i64 = self
             .conn
@@ -893,6 +886,8 @@ impl StateStore {
 
     /// Inserts a fresh `Agent` tab (`title = "New agent"`, `ActivityStatus::Idle`, `prompt_count = 0`)
     /// and bumps its parent workspace's `updated_at_utc` and `meta.last_event_seq`.
+    // TODO(Phase 4): wired by CreateAgentTab and acp-holder supervisor.
+    #[allow(dead_code)]
     pub fn insert_agent_tab(
         &mut self,
         tab_id: TabId,
@@ -1077,6 +1072,8 @@ impl StateStore {
 
     /// Persists an `Agent` tab's updated header, session identifier, prompt count, and activity status,
     /// enforcing identical progression invariants to `atc_protocol::apply_event`.
+    // TODO(Phase 4): wired by acp-holder supervisor event reducer.
+    #[allow(dead_code)]
     pub fn update_agent_tab(
         &mut self,
         tab_id: TabId,
@@ -1264,6 +1261,7 @@ impl StateStore {
     }
 
     /// Reconstructs and validates the current [`DaemonSnapshot`] from SQLite inside one consistent read transaction.
+    #[cfg(test)]
     pub fn load_daemon_snapshot(
         &mut self,
         configured_harnesses: &[HarnessKind],
@@ -1377,6 +1375,7 @@ fn initialize_connection(conn: &mut Connection, require_wal: bool) -> Result<(),
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_db_parent_path(db_path: &Path) -> Result<&Path, DaemonError> {
     if !db_path.is_absolute() {
         return Err(DaemonError::InvalidConfig {
@@ -1758,6 +1757,7 @@ fn get_tab_in_conn(conn: &Connection, tab_id: TabId) -> Result<Option<PersistedT
     raw.map(RawTabRow::into_persisted).transpose()
 }
 
+#[allow(dead_code)]
 const fn encode_harness_kind(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::Agy => "agy",
@@ -1776,6 +1776,7 @@ fn decode_harness_kind(raw: &str) -> Result<HarnessKind, DaemonError> {
     }
 }
 
+#[allow(dead_code)]
 const fn encode_activity_status(status: ActivityStatus) -> &'static str {
     match status {
         ActivityStatus::Idle => "idle",
@@ -1798,6 +1799,7 @@ fn decode_activity_status(raw: &str) -> Result<ActivityStatus, DaemonError> {
     }
 }
 
+#[allow(dead_code)]
 fn u64_to_sqlite_i64(field: &'static str, value: u64) -> Result<i64, DaemonError> {
     i64::try_from(value).map_err(|_| DaemonError::CorruptPersistedState {
         context: field,

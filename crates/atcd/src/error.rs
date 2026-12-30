@@ -224,6 +224,7 @@ pub enum DaemonError {
     )]
     ScrollbackReadContention { dir: PathBuf, attempts: usize },
 
+    #[cfg(test)]
     #[error(
         "PTY input stalled under backpressure after accepting {sent_bytes} byte(s) with {remaining_bytes} byte(s) unsent: {detail}"
     )]
@@ -233,6 +234,7 @@ pub enum DaemonError {
         detail: String,
     },
 
+    #[cfg(test)]
     #[error(
         "PTY input side is closed ({accepted_bytes} byte(s) accepted before closure, {undelivered_bytes} byte(s) undelivered)"
     )]

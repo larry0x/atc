@@ -2,6 +2,7 @@ use {
     crate::error::DaemonError,
     nix::{
         errno::Errno,
+        fcntl::{FcntlArg, FdFlag, fcntl},
         poll::{PollFd, PollFlags, PollTimeout, poll},
     },
     std::{
@@ -146,8 +147,25 @@ pub struct NonblockingFramedConn {
 }
 
 impl NonblockingFramedConn {
-    /// Configures `O_NONBLOCK` on `stream` and initializes bounded outbound buffering.
+    /// Configures `O_NONBLOCK` and `FD_CLOEXEC` on `stream` and initializes bounded outbound buffering.
     pub fn new(stream: UnixStream, max_out_buf_bytes: usize) -> Result<Self, DaemonError> {
+        Self::from_parts(
+            stream,
+            FrameDecoder::new(),
+            VecDeque::new(),
+            max_out_buf_bytes,
+        )
+    }
+
+    /// Reconstructs a [`NonblockingFramedConn`] from previously decomposed `(stream, decoder, out_buf)` parts,
+    /// preserving any unread incoming wire bytes in `decoder` and any unsent frame tail in `out_buf`.
+    pub fn from_parts(
+        stream: UnixStream,
+        decoder: FrameDecoder,
+        out_buf: VecDeque<u8>,
+        max_out_buf_bytes: usize,
+    ) -> Result<Self, DaemonError> {
+        set_unix_stream_cloexec(&stream)?;
         stream
             .set_nonblocking(true)
             .map_err(|source| DaemonError::Io {
@@ -156,8 +174,8 @@ impl NonblockingFramedConn {
             })?;
         Ok(Self {
             stream,
-            decoder: FrameDecoder::new(),
-            out_buf: VecDeque::new(),
+            decoder,
+            out_buf,
             max_out_buf_bytes,
             read_closed: false,
             write_broken: false,
@@ -168,10 +186,6 @@ impl NonblockingFramedConn {
 
     pub fn as_fd(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
-    }
-
-    pub fn out_buf_len(&self) -> usize {
-        self.out_buf.len()
     }
 
     pub fn has_pending_writes(&self) -> bool {
@@ -192,10 +206,6 @@ impl NonblockingFramedConn {
 
     pub fn has_protocol_error(&self) -> bool {
         self.protocol_error
-    }
-
-    pub fn is_healthy(&self) -> bool {
-        !self.read_closed && !self.write_broken && !self.protocol_error
     }
 
     pub fn mark_write_broken(&mut self) {
@@ -343,6 +353,7 @@ impl NonblockingFramedConn {
 
     /// Non-blockingly checks whether the OS socket currently reports `POLLOUT` (or hangup/error so
     /// a subsequent `write` immediately surfaces the broken pipe).
+    #[cfg(test)]
     pub fn is_writable_now(&self) -> Result<bool, DaemonError> {
         loop {
             let mut pfd = [PollFd::new(self.stream.as_fd(), PollFlags::POLLOUT)];
@@ -406,6 +417,19 @@ impl NonblockingFramedConn {
     pub fn into_parts(self) -> (UnixStream, FrameDecoder, VecDeque<u8>) {
         (self.stream, self.decoder, self.out_buf)
     }
+}
+
+fn set_unix_stream_cloexec(stream: &UnixStream) -> Result<(), DaemonError> {
+    let raw = fcntl(stream, FcntlArg::F_GETFD).map_err(|source| DaemonError::Nix {
+        context: "reading holder IPC UnixStream descriptor flags",
+        source,
+    })?;
+    let next = FdFlag::from_bits_retain(raw) | FdFlag::FD_CLOEXEC;
+    fcntl(stream, FcntlArg::F_SETFD(next)).map_err(|source| DaemonError::Nix {
+        context: "setting FD_CLOEXEC on holder IPC UnixStream",
+        source,
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
