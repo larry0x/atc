@@ -1,4 +1,4 @@
-use thiserror::Error;
+use {core::fmt, std::sync::Arc, thiserror::Error};
 
 /// Top-level error returned by `atc-protocol` validation, framing, and reduction operations.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -20,6 +20,9 @@ pub enum ProtocolError {
 
     #[error("invalid workspace-relative file path: {0}")]
     InvalidRelFilePath(#[source] PathValidationError),
+
+    #[error("wire frame error: {0}")]
+    Frame(#[from] FrameError),
 }
 
 /// Validation failure for [`crate::MachineName`].
@@ -83,6 +86,74 @@ pub enum TimestampError {
     OutOfRange { unix_millis: i64 },
 }
 
+/// Multiplexed wire framing and payload decoding failure.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum FrameError {
+    #[error("frame payload length {declared_len} bytes exceeds maximum {max_len} bytes")]
+    PayloadTooLarge { declared_len: usize, max_len: usize },
+
+    #[error("unknown wire frame kind tag 0x{raw_tag:02x}")]
+    UnknownFrameKind { raw_tag: u8 },
+
+    #[error("frame kind 0x{raw_tag:02x} is invalid for this stream direction")]
+    UnexpectedFrameDirection { raw_tag: u8 },
+
+    #[error(
+        "binary frame kind 0x{raw_tag:02x} requires at least {expected_min} payload bytes, got {actual}"
+    )]
+    TruncatedBinaryPayload {
+        raw_tag: u8,
+        expected_min: usize,
+        actual: usize,
+    },
+
+    #[error("binary frame kind 0x{raw_tag:02x} requires {expected} payload bytes, got {actual}")]
+    InvalidBinaryPayloadLength {
+        raw_tag: u8,
+        expected: usize,
+        actual: usize,
+    },
+
+    #[error("frame decoder is poisoned after an earlier framing violation")]
+    DecoderPoisoned,
+
+    #[error("invalid JSON control payload: {0}")]
+    InvalidControlJson(#[from] JsonCodecError),
+}
+
+/// Cloneable, equality-comparable wrapper around [`serde_json::Error`] preserving `Error::source`.
+#[derive(Clone, Debug)]
+pub struct JsonCodecError(Arc<serde_json::Error>);
+
+impl PartialEq for JsonCodecError {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.line() == other.0.line()
+            && self.0.column() == other.0.column()
+            && self.0.classify() == other.0.classify()
+            && self.0.to_string() == other.0.to_string()
+    }
+}
+
+impl Eq for JsonCodecError {}
+
+impl fmt::Display for JsonCodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl core::error::Error for JsonCodecError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+impl From<serde_json::Error> for JsonCodecError {
+    fn from(err: serde_json::Error) -> Self {
+        Self(Arc::new(err))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, core::error::Error};
@@ -90,6 +161,13 @@ mod tests {
     #[test]
     fn all_protocol_error_variants_preserve_underlying_source() {
         let uuid_err = uuid::Uuid::parse_str("invalid").expect_err("expected invalid UUID");
+        let json_err = serde_json::from_str::<u32>("not-json").expect_err("expected invalid JSON");
+        let codec_err = JsonCodecError::from(json_err);
+        assert!(codec_err.source().is_some());
+
+        let frame_err = FrameError::from(codec_err);
+        assert!(frame_err.source().is_some());
+
         let errors = [
             ProtocolError::InvalidMachineName(MachineNameError::Empty),
             ProtocolError::InvalidUuid(uuid_err),
@@ -97,6 +175,7 @@ mod tests {
             ProtocolError::InvalidSha256(Sha256ParseError::InvalidLength { actual: 0 }),
             ProtocolError::InvalidHomeSubPath(PathValidationError::ParentTraversal),
             ProtocolError::InvalidRelFilePath(PathValidationError::Empty),
+            ProtocolError::Frame(frame_err),
         ];
 
         for err in &errors {
