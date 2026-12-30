@@ -1,5 +1,5 @@
 [package]
-name              = "protocol"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
+name    = "atc-protocol"
+version = { workspace = true }
+edition = { workspace = true }
+publish = { workspace = true }
