@@ -8,7 +8,10 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-serde      = { version = "1.0", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1.0", default-features = false, features = ["std"] }
-thiserror  = { version = "2.0", default-features = false }
-uuid       = { version = "1.30", default-features = false, features = ["serde"] }
+atc-protocol = { path = "crates/protocol" }
+nix          = { version = "0.32", default-features = false, features = ["hostname", "net", "socket", "user"] }
+serde        = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json   = { version = "1.0", default-features = false, features = ["std"] }
+thiserror    = { version = "2.0", default-features = false }
+toml         = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+uuid         = { version = "1.30", default-features = false, features = ["serde"] }
