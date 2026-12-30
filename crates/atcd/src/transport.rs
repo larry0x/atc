@@ -185,6 +185,9 @@ pub fn accept_verified_tcp_peer(
 ///
 /// - Refuses to bind if `socket_path`'s parent directory is a symlink, is owned by a different UID,
 ///   or permits group/other access (`(mode & 0o077) != 0`).
+/// - Acquires an exclusive advisory lock (`flock`) on the verified parent directory across the
+///   liveness probe, stale-socket removal, `bind`, and mode-`0600` permission assignment so
+///   concurrent callers cannot unlink a newly bound live socket.
 /// - If `socket_path` already exists as a live listening socket, fails with [`DaemonError::SocketAlreadyInUse`]
 ///   without unlinking the active daemon's socket.
 /// - If `socket_path` exists as a stale (`ConnectionRefused`) socket inode from an earlier crash,
@@ -237,6 +240,50 @@ pub fn bind_private_unix_listener(socket_path: &Path) -> Result<UnixListener, Da
             expected_uid,
             actual_uid,
             actual_mode,
+        });
+    }
+
+    // Hold an exclusive advisory lock on `parent_dir`'s open file description across the entire
+    // stale-socket probe, removal, bind, and permission update so concurrent starters serialize.
+    let parent_dir_file = fs::File::open(parent_dir).map_err(|source| DaemonError::PathIo {
+        context: "opening Unix socket parent directory for synchronization",
+        path: parent_dir.to_path_buf(),
+        source,
+    })?;
+    parent_dir_file
+        .lock()
+        .map_err(|source| DaemonError::PathIo {
+            context: "locking Unix socket parent directory",
+            path: parent_dir.to_path_buf(),
+            source,
+        })?;
+
+    let locked_meta = parent_dir_file
+        .metadata()
+        .map_err(|source| DaemonError::PathIo {
+            context: "verifying locked Unix socket parent directory",
+            path: parent_dir.to_path_buf(),
+            source,
+        })?;
+    if !locked_meta.file_type().is_dir() {
+        return Err(DaemonError::StatePathNotDirectory {
+            path: parent_dir.to_path_buf(),
+        });
+    }
+    if locked_meta.dev() != parent_meta.dev() || locked_meta.ino() != parent_meta.ino() {
+        return Err(DaemonError::SymlinkStatePath {
+            path: parent_dir.to_path_buf(),
+        });
+    }
+    let locked_uid = locked_meta.uid();
+    let locked_mode = locked_meta.mode() & 0o777;
+    if locked_uid != expected_uid || (locked_mode & 0o077) != 0 {
+        return Err(DaemonError::InsecureSocketParentDir {
+            socket_path: socket_path.to_path_buf(),
+            parent_dir: parent_dir.to_path_buf(),
+            expected_uid,
+            actual_uid: locked_uid,
+            actual_mode: locked_mode,
         });
     }
 
@@ -303,6 +350,7 @@ pub fn bind_private_unix_listener(socket_path: &Path) -> Result<UnixListener, Da
         });
     }
 
+    drop(parent_dir_file);
     Ok(listener)
 }
 
@@ -533,6 +581,81 @@ mod tests {
         let rebound = bind_private_unix_listener(&paths.unix_socket_path)?;
         drop(rebound);
 
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_binds_against_stale_socket_elect_single_live_listener()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::sync::{Arc, Barrier};
+
+        const CONTENDERS: usize = 8;
+
+        let root = std::path::PathBuf::from(format!("/tmp/atc-uc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        // Leave a stale (`ConnectionRefused`) socket inode on disk before the race starts.
+        let initial = bind_private_unix_listener(&paths.unix_socket_path)?;
+        drop(initial);
+        assert!(paths.unix_socket_path.exists());
+
+        let barrier = Arc::new(Barrier::new(CONTENDERS));
+        let mut handles = Vec::with_capacity(CONTENDERS);
+        for _ in 0..CONTENDERS {
+            let barrier = Arc::clone(&barrier);
+            let sock_path = paths.unix_socket_path.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                bind_private_unix_listener(&sock_path)
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut already_in_use = 0_usize;
+        for handle in handles {
+            match handle.join().expect("contender thread should not panic") {
+                Ok(listener) => winners.push(listener),
+                Err(DaemonError::SocketAlreadyInUse { .. }) => {
+                    already_in_use += 1;
+                },
+                Err(unexpected) => {
+                    panic!("unexpected error from concurrent bind: {unexpected}");
+                },
+            }
+        }
+
+        assert_eq!(winners.len(), 1, "exactly one concurrent starter may bind");
+        assert_eq!(already_in_use, CONTENDERS - 1);
+
+        let winner = &winners[0];
+        let mut client = UnixStream::connect(&paths.unix_socket_path)?;
+        client.write_all(b"alive")?;
+        drop(client);
+
+        // Drain any closed 0-byte liveness-probe connections and verify our `"alive"` payload
+        // arrives on `winner`, proving `winner`'s socket was never unlinked by another contender.
+        let mut saw_payload = false;
+        for _ in 0..CONTENDERS {
+            let mut stream = accept_verified_unix_peer(winner)?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf)?;
+            if !buf.is_empty() {
+                assert_eq!(buf, b"alive");
+                saw_payload = true;
+                break;
+            }
+        }
+        assert!(
+            saw_payload,
+            "winning UnixListener must still receive traffic at socket_path"
+        );
+
+        drop(winners);
         fs::remove_dir_all(&root)?;
         Ok(())
     }
