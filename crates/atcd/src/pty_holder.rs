@@ -1787,6 +1787,29 @@ mod tests {
         spawn_test_pty_holder_with_options(spec, true)
     }
 
+    #[cfg(target_os = "linux")]
+    fn wait_for_process_stopped(pid: Pid) {
+        let stat_path = format!("/proc/{}/stat", pid.as_raw());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(stat_text) = fs::read_to_string(&stat_path)
+                && let Some(rparen) = stat_text.rfind(')')
+                && stat_text[rparen + 1..]
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|s| s == "T" || s == "t")
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn wait_for_process_stopped(_pid: Pid) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
     fn spawn_test_pty_holder_with_options(
         spec: &PtyHolderLaunchSpec,
         attach_ctty: bool,
@@ -2272,9 +2295,12 @@ mod tests {
         }
         assert!(out_1.contains("READY_BACKPRESSURE"));
 
-        // Pause `pty-holder` (`SIGSTOP`) while credit window is still `1` MiB.
+        // Pause `pty-holder` (`SIGSTOP`) and wait until the kernel scheduler confirms it has
+        // stopped so no concurrent in-flight `read(2)` on another CPU core drains socket bytes
+        // during the non-blocking / timeout backpressure assertions below.
         kill(raw_pid_1, Signal::SIGSTOP)?;
         let guard = ResumeOnDrop(raw_pid_1);
+        wait_for_process_stopped(raw_pid_1);
 
         let started_nb = Instant::now();
         let chunk = vec![b'p'; 65_536];
