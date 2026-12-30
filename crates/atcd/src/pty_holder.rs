@@ -22,7 +22,10 @@ use {
         poll::{PollFd, PollFlags, PollTimeout, poll},
         pty::{OpenptyResult, openpty},
         sys::signal::{Signal, killpg},
-        unistd::{Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getsid, setsid, tcgetpgrp},
+        unistd::{
+            Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getpgid, getsid, setsid,
+            tcgetpgrp,
+        },
     },
     rustix::{process::ioctl_tiocsctty, termios::tcsetwinsize},
     serde::{Deserialize, Serialize},
@@ -602,32 +605,53 @@ impl InitializedHolder {
 
         loop {
             self.poll_once(immediate_next_poll)?;
-            self.accept_incoming_coordinators();
+
+            let (shutdown_before_accept, mut coord_budget_exhausted) =
+                self.process_coordinator_io()?;
+            if shutdown_before_accept {
+                return self.perform_graceful_shutdown();
+            }
+
+            if !coord_budget_exhausted {
+                let (shutdown_on_accept, accept_budget_exhausted) =
+                    self.accept_incoming_coordinators()?;
+                if shutdown_on_accept {
+                    return self.perform_graceful_shutdown();
+                }
+                coord_budget_exhausted = accept_budget_exhausted;
+            }
+
             let pty_budget_exhausted =
                 self.drain_pty_output(&mut pty_read_buf, MAX_PTY_READ_CHUNKS_PER_TURN)?;
             self.flush_pty_input();
 
-            let (shutdown_requested, coord_budget_exhausted) = self.process_coordinator_io()?;
-            immediate_next_poll = pty_budget_exhausted || coord_budget_exhausted;
-
-            if shutdown_requested {
-                let grace = Duration::from_millis(self.spec.shutdown_grace_ms);
-                let code = self.shutdown_child_process_group(grace);
-                cleanup_bound_socket_if_same_inode(
-                    &self.spec.holder_socket_path,
-                    self.bound_socket_identity,
-                );
-                if let Some(coord) = &mut self.coordinator {
-                    let _ = send_event_to_coordinator(coord, &HolderEvent::ChildExited {
-                        exit_code: code,
-                    });
+            if !coord_budget_exhausted && self.coordinator.is_some() {
+                let (shutdown_after_pty, post_budget_exhausted) = self.process_coordinator_io()?;
+                if shutdown_after_pty {
+                    return self.perform_graceful_shutdown();
                 }
-                self.coordinator = None;
-                return Ok(());
+                coord_budget_exhausted = post_budget_exhausted;
             }
 
+            immediate_next_poll = pty_budget_exhausted || coord_budget_exhausted;
             self.check_spontaneous_child_exit(&mut pty_read_buf)?;
         }
+    }
+
+    fn perform_graceful_shutdown(&mut self) -> Result<(), DaemonError> {
+        let grace = Duration::from_millis(self.spec.shutdown_grace_ms);
+        let code = self.shutdown_child_process_group(grace);
+        cleanup_bound_socket_if_same_inode(
+            &self.spec.holder_socket_path,
+            self.bound_socket_identity,
+        );
+        if let Some(coord) = &mut self.coordinator
+            && !coord.is_write_broken()
+        {
+            let _ = send_event_to_coordinator(coord, &HolderEvent::ChildExited { exit_code: code });
+        }
+        self.coordinator = None;
+        Ok(())
     }
 
     fn poll_once(&self, immediate: bool) -> Result<(), DaemonError> {
@@ -664,8 +688,15 @@ impl InitializedHolder {
         }
     }
 
-    fn accept_incoming_coordinators(&mut self) {
+    fn accept_incoming_coordinators(&mut self) -> Result<(bool, bool), DaemonError> {
         loop {
+            if self.coordinator.is_some() {
+                let (shutdown_requested, budget_exhausted) = self.process_coordinator_io()?;
+                if shutdown_requested || budget_exhausted {
+                    return Ok((shutdown_requested, budget_exhausted));
+                }
+            }
+
             match accept_verified_unix_peer(&self.listener) {
                 Ok(stream) => {
                     let Ok(mut conn) =
@@ -687,9 +718,10 @@ impl InitializedHolder {
                         input_queue_capacity: self.input_flow.capacity_u32(),
                         input_queue_available,
                     };
-                    if send_event_to_coordinator(&mut conn, &HolderEvent::Hello(hello)) {
-                        self.coordinator = Some(conn);
-                    }
+                    // Retain `conn` even if writing `Hello` hits `EPIPE` so any fire-and-forget
+                    // command (such as `Shutdown`) sent before disconnect is drained first.
+                    let _ = send_event_to_coordinator(&mut conn, &HolderEvent::Hello(hello));
+                    self.coordinator = Some(conn);
                 },
                 Err(DaemonError::Io { source, .. }) if source.kind() == ErrorKind::WouldBlock => {
                     break;
@@ -697,6 +729,7 @@ impl InitializedHolder {
                 Err(_) => break,
             }
         }
+        self.process_coordinator_io()
     }
 
     fn drain_pty_output(
@@ -721,24 +754,21 @@ impl InitializedHolder {
                         let (stream_offset, _) = self.ring_log.append(chunk)?;
                         let title_updates = self.title_scanner.push(chunk);
 
-                        if let Some(coord) = &mut self.coordinator {
-                            let mut keep = send_event_to_coordinator(coord, &HolderEvent::Output {
+                        // Never discard `self.coordinator` on write errors here: keep its read
+                        // half alive until `process_coordinator_io` drains all queued commands.
+                        if let Some(coord) = &mut self.coordinator
+                            && !coord.is_write_broken()
+                            && send_event_to_coordinator(coord, &HolderEvent::Output {
                                 stream_offset,
                                 data: chunk.to_vec(),
-                            });
-                            if keep {
-                                for title in title_updates {
-                                    if !send_event_to_coordinator(
-                                        coord,
-                                        &HolderEvent::TitleChanged { title },
-                                    ) {
-                                        keep = false;
-                                        break;
-                                    }
+                            })
+                        {
+                            for title in title_updates {
+                                if !send_event_to_coordinator(coord, &HolderEvent::TitleChanged {
+                                    title,
+                                }) {
+                                    break;
                                 }
-                            }
-                            if !keep {
-                                self.coordinator = None;
                             }
                         }
 
@@ -845,9 +875,18 @@ impl InitializedHolder {
         }
 
         self.flush_flow_events_to_coordinator(&mut coord);
-        let _ = coord.flush_nonblocking();
+        if !coord.is_write_broken() {
+            let _ = coord.flush_nonblocking();
+        }
 
-        if coord.is_healthy() {
+        // Keep the connection's read half alive across read-budget turns even after `EPIPE` on the
+        // write half until `read_closed` (EOF) or `protocol_error` is reached; for stalled peers
+        // that overflowed the 4-MiB outbound event cap, keep draining while `budget_exhausted` is
+        // true and close once all queued incoming commands have been read.
+        let retain_coord = !coord.has_protocol_error()
+            && !coord.is_read_closed()
+            && (!coord.has_outbound_overflow() || budget_exhausted);
+        if retain_coord {
             self.coordinator = Some(coord);
         }
         Ok((shutdown_requested, budget_exhausted))
@@ -937,10 +976,12 @@ impl InitializedHolder {
 
     fn emit_child_exited(&mut self, exit_code: i32) {
         if let Some(mut coord) = self.coordinator.take() {
-            self.flush_flow_events_to_coordinator(&mut coord);
-            if send_event_to_coordinator(&mut coord, &HolderEvent::ChildExited { exit_code })
-                && coord.is_healthy()
-            {
+            if !coord.is_write_broken() {
+                self.flush_flow_events_to_coordinator(&mut coord);
+                let _ =
+                    send_event_to_coordinator(&mut coord, &HolderEvent::ChildExited { exit_code });
+            }
+            if !coord.has_protocol_error() && !coord.is_read_closed() {
                 self.coordinator = Some(coord);
             }
         }
@@ -957,8 +998,7 @@ impl InitializedHolder {
         {
             out.push(fg_pgid);
         }
-        #[cfg(target_os = "linux")]
-        collect_linux_session_pgids(self.shell_pgid, out);
+        collect_session_process_groups(self.shell_pgid, out);
     }
 
     fn shutdown_child_process_group(&mut self, grace_timeout: Duration) -> i32 {
@@ -974,10 +1014,14 @@ impl InitializedHolder {
         let sighup_deadline = Instant::now() + grace_timeout;
         loop {
             self.try_reap_direct_child();
-            #[cfg(target_os = "linux")]
-            collect_linux_session_pgids(self.shell_pgid, &mut target_pgids);
             if self.child_exit_code.is_some() && all_process_groups_exited(&target_pgids) {
-                return self.child_exit_code.unwrap_or(0);
+                let prev_len = target_pgids.len();
+                collect_session_process_groups(self.shell_pgid, &mut target_pgids);
+                if target_pgids.len() == prev_len && all_process_groups_exited(&target_pgids) {
+                    return self.child_exit_code.unwrap_or(0);
+                }
+                signal_process_groups(&target_pgids[prev_len..], Signal::SIGHUP);
+                signal_process_groups(&target_pgids[prev_len..], Signal::SIGCONT);
             }
             if Instant::now() >= sighup_deadline {
                 break;
@@ -985,22 +1029,32 @@ impl InitializedHolder {
             std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
         }
 
-        #[cfg(target_os = "linux")]
-        collect_linux_session_pgids(self.shell_pgid, &mut target_pgids);
+        collect_session_process_groups(self.shell_pgid, &mut target_pgids);
         signal_process_groups(&target_pgids, Signal::SIGTERM);
         signal_process_groups(&target_pgids, Signal::SIGCONT);
         let sigterm_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
         while Instant::now() < sigterm_deadline {
             self.try_reap_direct_child();
             if self.child_exit_code.is_some() && all_process_groups_exited(&target_pgids) {
-                return self.child_exit_code.unwrap_or(-15);
+                let prev_len = target_pgids.len();
+                collect_session_process_groups(self.shell_pgid, &mut target_pgids);
+                if target_pgids.len() == prev_len && all_process_groups_exited(&target_pgids) {
+                    return self.child_exit_code.unwrap_or(-15);
+                }
+                signal_process_groups(&target_pgids[prev_len..], Signal::SIGTERM);
+                signal_process_groups(&target_pgids[prev_len..], Signal::SIGCONT);
             }
             std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
         }
 
-        #[cfg(target_os = "linux")]
-        collect_linux_session_pgids(self.shell_pgid, &mut target_pgids);
-        signal_process_groups(&target_pgids, Signal::SIGKILL);
+        loop {
+            let prev_len = target_pgids.len();
+            collect_session_process_groups(self.shell_pgid, &mut target_pgids);
+            signal_process_groups(&target_pgids, Signal::SIGKILL);
+            if target_pgids.len() == prev_len {
+                break;
+            }
+        }
         if self.child_exit_code.is_none()
             && let Ok(status) = self.child.wait()
         {
@@ -1009,6 +1063,8 @@ impl InitializedHolder {
 
         let sigkill_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
         while Instant::now() < sigkill_deadline && !all_process_groups_exited(&target_pgids) {
+            collect_session_process_groups(self.shell_pgid, &mut target_pgids);
+            signal_process_groups(&target_pgids, Signal::SIGKILL);
             std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
         }
 
@@ -1035,13 +1091,13 @@ impl Drop for InitializedHolder {
 
 fn send_event_to_coordinator(coord: &mut NonblockingFramedConn, event: &HolderEvent) -> bool {
     let Ok((tag, payload)) = encode_holder_event_parts(event) else {
-        coord.mark_write_broken();
+        coord.mark_outbound_overflow();
         return false;
     };
     match coord.enqueue_frame(tag, &payload) {
         Ok(true) => coord.flush_nonblocking().is_ok(),
         Ok(false) | Err(_) => {
-            coord.mark_write_broken();
+            coord.mark_outbound_overflow();
             false
         },
     }
@@ -1087,7 +1143,7 @@ fn signal_process_groups(pgids: &[Pid], signal: Signal) {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_session_pgids(session_id: Pid, out: &mut Vec<Pid>) {
+fn collect_session_process_groups(session_id: Pid, out: &mut Vec<Pid>) {
     let target_sid = session_id.as_raw();
     let Ok(entries) = fs::read_dir("/proc") else {
         return;
@@ -1120,6 +1176,31 @@ fn collect_linux_session_pgids(session_id: Pid, out: &mut Vec<Pid>) {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+const MACOS_PID_MAX: i32 = 99_999;
+
+#[cfg(target_os = "macos")]
+fn collect_session_process_groups(session_id: Pid, out: &mut Vec<Pid>) {
+    // macOS XNU (`bsd/sys/proc_internal.h`) bounds user PIDs to `1..=PID_MAX` (`99_999`), while
+    // `/bin/ps` is a setuid-root executable blocked inside macOS Seatbelt sandboxes. Probing
+    // `getsid(2)` + `getpgid(2)` discovers all foreground and background job-control groups in
+    // `session_id` under `#![forbid(unsafe_code)]`.
+    for raw_pid in 1..=MACOS_PID_MAX {
+        let pid = Pid::from_raw(raw_pid);
+        if getsid(Some(pid)) == Ok(session_id)
+            && let Ok(pgid) = getpgid(Some(pid))
+            && pgid.as_raw() > 0
+            && !out.contains(&pgid)
+            && getsid(Some(pid)) == Ok(session_id)
+        {
+            out.push(pgid);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn collect_session_process_groups(_session_id: Pid, _out: &mut Vec<Pid>) {}
 
 fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
@@ -1258,13 +1339,21 @@ impl PtyHolderClient {
     /// and transmits as large a prefix of `bytes` as currently fits in both `pty-holder`'s credit
     /// window and the non-blocking Unix domain socket send buffer.
     pub fn try_send_input(&mut self, bytes: &[u8]) -> Result<usize, DaemonError> {
+        self.try_send_input_from_offset(bytes, 0)
+    }
+
+    fn try_send_input_from_offset(
+        &mut self,
+        bytes: &[u8],
+        prior_sent: usize,
+    ) -> Result<usize, DaemonError> {
         self.drain_ready_events_nonblocking()?;
         self.flush_conn_out_buf()?;
 
         if self.input_flow.is_closed() && !bytes.is_empty() {
             let latched = self.input_flow.take_closed_undelivered().unwrap_or(0);
             return Err(DaemonError::PtyInputClosed {
-                accepted_bytes: 0,
+                accepted_bytes: prior_sent.saturating_sub(latched),
                 undelivered_bytes: latched.saturating_add(bytes.len()),
             });
         }
@@ -1290,11 +1379,10 @@ impl PtyHolderClient {
             self.flush_conn_out_buf()?;
 
             if let Some(latched) = self.input_flow.take_closed_undelivered() {
-                let accepted_bytes = sent.saturating_sub(latched);
-                let undelivered_bytes = latched.saturating_add(bytes.len() - sent);
+                let total_sent = prior_sent.saturating_add(sent);
                 return Err(DaemonError::PtyInputClosed {
-                    accepted_bytes,
-                    undelivered_bytes,
+                    accepted_bytes: total_sent.saturating_sub(latched),
+                    undelivered_bytes: latched.saturating_add(bytes.len() - sent),
                 });
             }
             if self.conn.is_read_closed()
@@ -1315,8 +1403,9 @@ impl PtyHolderClient {
                 Ok(n) if self.conn.can_enqueue_payload(n) => n,
                 Ok(_) => break,
                 Err(latched) => {
+                    let total_sent = prior_sent.saturating_add(sent);
                     return Err(DaemonError::PtyInputClosed {
-                        accepted_bytes: sent.saturating_sub(latched),
+                        accepted_bytes: total_sent.saturating_sub(latched),
                         undelivered_bytes: latched.saturating_add(req),
                     });
                 },
@@ -1333,8 +1422,9 @@ impl PtyHolderClient {
 
         self.drain_ready_events_nonblocking()?;
         if let Some(latched) = self.input_flow.take_closed_undelivered() {
+            let total_sent = prior_sent.saturating_add(sent);
             return Err(DaemonError::PtyInputClosed {
-                accepted_bytes: sent.saturating_sub(latched),
+                accepted_bytes: total_sent.saturating_sub(latched),
                 undelivered_bytes: latched.saturating_add(bytes.len() - sent),
             });
         }
@@ -1353,7 +1443,7 @@ impl PtyHolderClient {
         let deadline = self.io_timeout.map(|d| Instant::now() + d);
         let mut sent_total = 0_usize;
         while sent_total < bytes.len() {
-            let accepted = self.try_send_input(&bytes[sent_total..])?;
+            let accepted = self.try_send_input_from_offset(&bytes[sent_total..], sent_total)?;
             sent_total += accepted;
             if sent_total == bytes.len() {
                 self.flush_input_tail_until_deadline(deadline, sent_total)?;
@@ -2409,6 +2499,345 @@ mod tests {
         assert!(holder_child.wait()?.success());
         assert!(!holder_sock.exists());
 
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_from_disconnecting_client_succeeds_across_read_budgets_during_output_flood()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use crate::holder_ipc::encode_raw_frame;
+
+        let root = PathBuf::from(format!("/tmp/atc-rph6-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x08; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+
+        // Child floods stdout continuously without reading stdin so `drain_pty_output` hits
+        // `EPIPE` immediately when the client disconnects after queuing `> 64` socket read chunks.
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir: paths.tab_scrollback_dir(tab_id),
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "while :; do printf 'FLOOD_LINE_0123456789ABCDEF_0123456789ABCDEF\\n'; done"
+                        .to_owned(),
+                ],
+            },
+            max_segment_payload_len: 65_536,
+            shutdown_grace_ms: 100,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client, _) = PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+
+        // Wait until stdout flood is actively streaming.
+        let mut saw_flood = false;
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline && !saw_flood {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()?
+                && String::from_utf8_lossy(&data).contains("FLOOD_LINE")
+            {
+                saw_flood = true;
+            }
+        }
+        assert!(saw_flood);
+
+        // Decompose into raw stream, shut down the client's read half first (forcing immediate
+        // `EPIPE` on holder writes), then transmit `120,000` `Resize` frames (`1,080,000` wire
+        // bytes > `MAX_COORD_READ_CHUNKS_PER_TURN * 16 KiB` = `1,048,576` bytes) followed by
+        // `Shutdown`, and drop the socket immediately without reading.
+        let parts = client.into_parts();
+        let mut raw_stream = parts.stream;
+        raw_stream.set_nonblocking(false)?;
+        let _ = raw_stream.shutdown(std::net::Shutdown::Read);
+
+        let (resize_tag, resize_payload) =
+            encode_holder_command_parts(&HolderCommand::Resize(TerminalWindowSize::default()));
+        let resize_frame = encode_raw_frame(resize_tag, &resize_payload)?;
+        let (shutdown_tag, shutdown_payload) =
+            encode_holder_command_parts(&HolderCommand::Shutdown);
+        let shutdown_frame = encode_raw_frame(shutdown_tag, &shutdown_payload)?;
+
+        let mut burst = Vec::with_capacity(resize_frame.len() * 120_000 + shutdown_frame.len());
+        for _ in 0..120_000 {
+            burst.extend_from_slice(&resize_frame);
+        }
+        burst.extend_from_slice(&shutdown_frame);
+        raw_stream.write_all(&burst)?;
+        drop(raw_stream);
+
+        let exit_deadline = Instant::now() + Duration::from_secs(10);
+        let mut holder_exited = false;
+        while Instant::now() < exit_deadline {
+            if let Some(status) = holder_child.try_wait()? {
+                assert!(status.success());
+                holder_exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !holder_exited {
+            let _ = holder_child.kill();
+            let _ = holder_child.wait();
+        }
+        assert!(
+            holder_exited,
+            "pty-holder must drain multi-budget queued Shutdown even after write EPIPE"
+        );
+        assert!(!holder_sock.exists());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_terminates_sighup_ignoring_background_process_group()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-rph7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x09; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+
+        // Use POSIX job-control shell (`/bin/sh -m`) so a background job (`... &`) is placed in
+        // its own process group (`bg_pgid != shell_pgid`) while `tcgetpgrp` remains `shell_pgid`.
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir: paths.tab_scrollback_dir(tab_id),
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-m".to_owned()],
+            },
+            max_segment_payload_len: 4096,
+            shutdown_grace_ms: 150,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client, hello) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+        let shell_pgid = Pid::from_raw(i32::try_from(hello.shell_pid)?);
+
+        client.send_input(
+            b"/bin/sh -c 'trap \"\" HUP; printf \"\\nBG_JOB=%s:READY\\n\" \"$$\"; while :; do sleep 1; done' &\n",
+        )?;
+
+        let mut output = String::new();
+        let mut bg_pid: Option<Pid> = None;
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline && bg_pid.is_none() {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                output.push_str(&String::from_utf8_lossy(&data));
+                for line in output.lines() {
+                    if let Some(idx) = line.find("BG_JOB=")
+                        && let Some((digits, _)) =
+                            line[idx + "BG_JOB=".len()..].split_once(":READY")
+                        && !digits.is_empty()
+                        && digits.chars().all(|ch| ch.is_ascii_digit())
+                        && let Ok(parsed) = digits.parse::<i32>()
+                    {
+                        bg_pid = Some(Pid::from_raw(parsed));
+                    }
+                }
+            }
+        }
+        let bg_pid = bg_pid.expect("background job PID should be printed");
+        let bg_pgid = getpgid(Some(bg_pid))?;
+        assert_ne!(bg_pgid, shell_pgid);
+        assert!(is_process_group_alive(bg_pgid));
+
+        client.send_shutdown()?;
+        while client.read_next_event()?.is_some() {}
+        drop(client);
+
+        assert!(holder_child.wait()?.success());
+        assert_eq!(kill(bg_pid, None), Err(Errno::ESRCH));
+        assert!(
+            !is_process_group_alive(bg_pgid),
+            "SIGHUP-ignoring background job process group in child session must be terminated"
+        );
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn send_input_reports_full_request_delivery_counts_when_pty_closes_after_first_window()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use crate::holder_ipc::encode_raw_frame;
+
+        // 1. Deterministic framed-socket test exercising `try_send_input_from_offset` directly
+        //    with `prior_sent > 0` when `PtyInputClosed` arrives after an earlier window succeeded.
+        let root = PathBuf::from(format!("/tmp/atc-rph8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let mock_sock = paths.holders_dir.join("mock-flow.sock");
+        let listener = bind_private_unix_listener(&mock_sock)?;
+        listener.set_nonblocking(false)?;
+
+        std::thread::scope(|scope| -> Result<(), Box<dyn core::error::Error>> {
+            let server = scope.spawn(|| -> Result<(), DaemonError> {
+                let (mut peer, _) = listener.accept().map_err(|source| DaemonError::Io {
+                    context: "accepting mock holder peer",
+                    source,
+                })?;
+                let hello = HolderHello {
+                    tab_id: TabId::from_bytes([0x0b; 16]),
+                    holder_pid: 100,
+                    shell_pid: 101,
+                    ring_start_offset: 0,
+                    ring_end_offset: 0,
+                    current_title: DEFAULT_TERMINAL_TAB_TITLE.to_owned(),
+                    child_exit_code: None,
+                    pty_input_closed: false,
+                    input_queue_capacity: 8_192,
+                    input_queue_available: 4_096,
+                };
+                let (h_tag, h_payload) = encode_holder_event_parts(&HolderEvent::Hello(hello))?;
+                peer.write_all(&encode_raw_frame(h_tag, &h_payload)?)
+                    .map_err(|source| DaemonError::Io {
+                        context: "writing mock HolderHello",
+                        source,
+                    })?;
+
+                // Read iteration 1's 4,096-byte Input frame (5-byte header + 4,096-byte payload).
+                let mut first_frame = vec![0_u8; 5 + 4_096];
+                peer.read_exact(&mut first_frame)
+                    .map_err(|source| DaemonError::Io {
+                        context: "reading iteration-1 Input frame",
+                        source,
+                    })?;
+
+                // Queue `PtyInputClosed { undelivered_bytes: 1_000 }` before iteration 2 calls
+                // `try_send_input_from_offset(&bytes[4096..], 4096)`.
+                let (c_tag, c_payload) = encode_holder_event_parts(&HolderEvent::PtyInputClosed {
+                    undelivered_bytes: 1_000,
+                })?;
+                peer.write_all(&encode_raw_frame(c_tag, &c_payload)?)
+                    .map_err(|source| DaemonError::Io {
+                        context: "writing mock PtyInputClosed",
+                        source,
+                    })?;
+                Ok(())
+            });
+
+            let (mut mock_client, _) =
+                PtyHolderClient::connect(&mock_sock, Some(Duration::from_secs(5)))?;
+            let full_req = vec![b'X'; 12_288];
+            let first_sent = mock_client.try_send_input_from_offset(&full_req, 0)?;
+            assert_eq!(first_sent, 4_096);
+
+            let mut pfd = [PollFd::new(mock_client.conn.as_fd(), PollFlags::POLLIN)];
+            let _ = poll(&mut pfd, PollTimeout::from(1_000_u16));
+
+            match mock_client.try_send_input_from_offset(&full_req[first_sent..], first_sent) {
+                Err(DaemonError::PtyInputClosed {
+                    accepted_bytes,
+                    undelivered_bytes,
+                }) => {
+                    assert_eq!(accepted_bytes, 3_096);
+                    assert_eq!(undelivered_bytes, 9_192);
+                    assert_eq!(accepted_bytes + undelivered_bytes, full_req.len());
+                },
+                other => panic!("expected PtyInputClosed with accepted=3096, got {other:?}"),
+            }
+            server.join().expect("mock server thread panicked")?;
+            Ok(())
+        })?;
+        let _ = fs::remove_file(&mock_sock);
+
+        // 2. Live multi-process 3-MB paste test (`3,000,000` bytes > `1,100,000` consumed +
+        //    `1,048,576` holder queue capacity) where the child consumes `1,100,000` bytes and
+        //    then closes all TTY descriptors while `> 850,000` paste bytes still remain unsent.
+        let tab_id = TabId::from_bytes([0x0a; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir: paths.tab_scrollback_dir(tab_id),
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "stty -icanon -echo min 1 time 0; \
+                     printf 'READY_PARTIAL_PASTE\\n'; \
+                     head -c 1100000 >/dev/null; \
+                     exec </dev/null >/dev/null 2>/dev/null; \
+                     sleep 60"
+                        .to_owned(),
+                ],
+            },
+            max_segment_payload_len: 65_536,
+            shutdown_grace_ms: 100,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder_with_options(&spec, false)?;
+        let (mut client, _) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(10)))?;
+
+        let mut out = String::new();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready_deadline && !out.contains("READY_PARTIAL_PASTE") {
+            if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
+                out.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(out.contains("READY_PARTIAL_PASTE"));
+
+        let total_paste_len = 3_000_000_usize;
+        let paste = vec![b'A'; total_paste_len];
+        match client.send_input(&paste) {
+            Err(DaemonError::PtyInputClosed {
+                accepted_bytes,
+                undelivered_bytes,
+            }) => {
+                assert!(
+                    accepted_bytes >= 1_100_000,
+                    "expected accepted_bytes ({accepted_bytes}) >= 1,100,000 consumed by child"
+                );
+                assert_eq!(
+                    accepted_bytes + undelivered_bytes,
+                    total_paste_len,
+                    "accepted_bytes ({accepted_bytes}) + undelivered_bytes ({undelivered_bytes}) must equal whole paste length ({total_paste_len})"
+                );
+            },
+            other => {
+                panic!("expected PtyInputClosed for 3-MB paste interrupted mid-way, got {other:?}")
+            },
+        }
+
+        client.send_shutdown()?;
+        while client.read_next_event()?.is_some() {}
+        drop(client);
+
+        assert!(holder_child.wait()?.success());
         fs::remove_dir_all(&root)?;
         Ok(())
     }

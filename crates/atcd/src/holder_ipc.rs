@@ -141,6 +141,7 @@ pub struct NonblockingFramedConn {
     max_out_buf_bytes: usize,
     read_closed: bool,
     write_broken: bool,
+    outbound_overflow: bool,
     protocol_error: bool,
 }
 
@@ -160,6 +161,7 @@ impl NonblockingFramedConn {
             max_out_buf_bytes,
             read_closed: false,
             write_broken: false,
+            outbound_overflow: false,
             protocol_error: false,
         })
     }
@@ -184,6 +186,10 @@ impl NonblockingFramedConn {
         self.write_broken
     }
 
+    pub fn has_outbound_overflow(&self) -> bool {
+        self.outbound_overflow
+    }
+
     pub fn has_protocol_error(&self) -> bool {
         self.protocol_error
     }
@@ -193,6 +199,12 @@ impl NonblockingFramedConn {
     }
 
     pub fn mark_write_broken(&mut self) {
+        self.write_broken = true;
+        self.out_buf.clear();
+    }
+
+    pub fn mark_outbound_overflow(&mut self) {
+        self.outbound_overflow = true;
         self.write_broken = true;
         self.out_buf.clear();
     }

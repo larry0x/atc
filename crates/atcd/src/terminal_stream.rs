@@ -8,18 +8,25 @@ pub const EXITED_REPLAY_RESET_SUFFIX: &[u8] = b"\x1b[?1049l\x1b[0m";
 pub const MAX_TERMINAL_TITLE_CHARS: usize = 256;
 
 const MAX_CSI_SEQ_BUF_LEN: usize = 128;
-const MAX_OSC_QUERY_BUF_LEN: usize = 256;
+const MAX_OSC_QUERY_BUF_LEN: usize = 4_096;
 const MAX_OSC_TITLE_RAW_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SanitizerState {
     Ground,
     AfterEsc,
+    AfterEscIntermediate,
     InCsi,
     InOversizedCsi,
     InOscParam,
     InOscQueryCandidate,
     InOscQueryCandidateEsc,
+    InIgnoredOsc,
+    InIgnoredOscEsc,
+    InOscPassthrough,
+    InOscPassthroughEsc,
+    InStString,
+    InStStringEsc,
 }
 
 /// Pure streaming terminal replay sanitizer (`docs/spec.md` Section `3.3`).
@@ -64,17 +71,42 @@ impl ReplaySanitizer {
     /// running or appending `\x1b[?1049l\x1b[0m` when `child_exited` is `true`.
     pub fn finish(mut self, child_exited: bool, out: &mut Vec<u8>) {
         if child_exited {
-            if self.state == SanitizerState::InOversizedCsi {
-                // Cancel any already-flushed oversized CSI prefix before emitting the reset suffix.
-                out.push(0x18);
+            match self.state {
+                SanitizerState::InOversizedCsi => {
+                    // Cancel any already-flushed oversized CSI prefix before emitting the reset suffix.
+                    out.push(0x18);
+                },
+                SanitizerState::InOscPassthrough
+                | SanitizerState::InOscPassthroughEsc
+                | SanitizerState::InStString
+                | SanitizerState::InStStringEsc => {
+                    // Close any already-flushed control string with 7-bit ST before the reset suffix.
+                    out.extend_from_slice(b"\x1b\\");
+                },
+                _ => {},
             }
             // Discard any incomplete unterminated escape prefix at EOF so it cannot swallow the
             // alternate-screen exit and SGR reset sequence below.
             self.seq_buf.clear();
             out.extend_from_slice(EXITED_REPLAY_RESET_SUFFIX);
-        } else if !self.seq_buf.is_empty() && !is_partial_osc_color_query(&self.seq_buf) {
-            out.extend_from_slice(&self.seq_buf);
-            self.seq_buf.clear();
+        } else {
+            match self.state {
+                SanitizerState::InOscQueryCandidateEsc => {
+                    if !is_partial_osc_color_query(&self.seq_buf) {
+                        out.extend_from_slice(&self.seq_buf);
+                        out.push(0x1b);
+                    }
+                    self.seq_buf.clear();
+                },
+                SanitizerState::InOscPassthroughEsc | SanitizerState::InStStringEsc => {
+                    out.push(0x1b);
+                },
+                _ if !self.seq_buf.is_empty() && !is_partial_osc_color_query(&self.seq_buf) => {
+                    out.extend_from_slice(&self.seq_buf);
+                    self.seq_buf.clear();
+                },
+                _ => {},
+            }
         }
     }
 
@@ -99,10 +131,21 @@ impl ReplaySanitizer {
                     self.seq_buf.push(b']');
                     self.state = SanitizerState::InOscParam;
                 },
+                // ST-terminated DEC/ECMA-48 control strings (`DCS`, `SOS`, `PM`, `APC`).
+                b'P' | b'X' | b'^' | b'_' => {
+                    out.extend_from_slice(&self.seq_buf);
+                    out.push(byte);
+                    self.seq_buf.clear();
+                    self.state = SanitizerState::InStString;
+                },
                 // VT100 `DECID` (`ESC Z`), obsolete 2-byte alias for primary Device Attributes (`DA1`).
                 b'Z' => {
                     self.seq_buf.clear();
                     self.state = SanitizerState::Ground;
+                },
+                0x20..=0x2f => {
+                    self.seq_buf.push(byte);
+                    self.state = SanitizerState::AfterEscIntermediate;
                 },
                 // Per DEC VT500 / `vte`, ordinary C0 controls execute immediately without leaving `Escape`,
                 // and `DEL` (`0x7f`) is ignored without leaving `Escape`.
@@ -116,7 +159,8 @@ impl ReplaySanitizer {
                     self.state = SanitizerState::Ground;
                 },
                 0x1b => {
-                    out.extend_from_slice(&self.seq_buf);
+                    // A new `ESC` cancels the unfinished `ESC` in DEC VT500; discard the previous
+                    // `ESC` so stripping a subsequent query cannot leave a dangling `ESC` in `out`.
                     self.seq_buf.clear();
                     self.seq_buf.push(0x1b);
                 },
@@ -128,16 +172,46 @@ impl ReplaySanitizer {
                 },
             },
 
+            SanitizerState::AfterEscIntermediate => match byte {
+                0x20..=0x2f => {
+                    if self.seq_buf.len() < MAX_CSI_SEQ_BUF_LEN {
+                        self.seq_buf.push(byte);
+                    }
+                },
+                b if is_vt_executable_c0(b) => {
+                    out.push(b);
+                },
+                0x7f => {},
+                0x18 | 0x1a => {
+                    self.seq_buf.clear();
+                    out.push(byte);
+                    self.state = SanitizerState::Ground;
+                },
+                0x1b => {
+                    // Discard the cancelled `ESC <intermediate>` prefix before starting the new `ESC`.
+                    self.seq_buf.clear();
+                    self.seq_buf.push(0x1b);
+                    self.state = SanitizerState::AfterEsc;
+                },
+                other => {
+                    out.extend_from_slice(&self.seq_buf);
+                    out.push(other);
+                    self.seq_buf.clear();
+                    self.state = SanitizerState::Ground;
+                },
+            },
+
             SanitizerState::InCsi => {
                 if byte == 0x1b {
-                    out.extend_from_slice(&self.seq_buf);
+                    // In DEC VT500 / `vte`, `ESC` aborts any unfinished CSI sequence with no effect;
+                    // discard `seq_buf` so stripping a subsequent query cannot splice the unfinished
+                    // CSI prefix onto bytes following the query (e.g. `\x1b[6\x1b[cn` -> `n`).
                     self.seq_buf.clear();
                     self.seq_buf.push(0x1b);
                     self.state = SanitizerState::AfterEsc;
                 } else if byte == 0x18 || byte == 0x1a {
-                    out.extend_from_slice(&self.seq_buf);
-                    out.push(byte);
                     self.seq_buf.clear();
+                    out.push(byte);
                     self.state = SanitizerState::Ground;
                 } else if is_vt_executable_c0(byte) {
                     // Terminal parsers (`vte` / `alacritty_terminal`) execute ordinary C0 controls
@@ -199,10 +273,14 @@ impl ReplaySanitizer {
 
             SanitizerState::InOscParam => {
                 if byte == 0x1b {
-                    out.extend_from_slice(&self.seq_buf);
+                    // Discard the aborted unfinished OSC parameter prefix so stripping a following
+                    // query cannot splice `\x1b]1` onto `0;?\x07`.
                     self.seq_buf.clear();
                     self.seq_buf.push(0x1b);
                     self.state = SanitizerState::AfterEsc;
+                } else if matches!(byte, 0x07 | 0x18 | 0x1a) {
+                    self.seq_buf.clear();
+                    self.state = SanitizerState::Ground;
                 } else if byte == b';' {
                     self.seq_buf.push(b';');
                     let code = &self.seq_buf[2..self.seq_buf.len() - 1];
@@ -210,10 +288,11 @@ impl ReplaySanitizer {
                         self.state = SanitizerState::InOscQueryCandidate;
                     } else {
                         // Non-10/11 OSC (such as OSC 0/2 title, OSC 8 hyperlink, OSC 52 clipboard):
-                        // flush immediately and stream payload bytes in `Ground` with zero buffering.
+                        // flush header immediately and stream payload in `InOscPassthrough` so an
+                        // `ESC`-aborted OSC is still closed cleanly if the next sequence is stripped.
                         out.extend_from_slice(&self.seq_buf);
                         self.seq_buf.clear();
-                        self.state = SanitizerState::Ground;
+                        self.state = SanitizerState::InOscPassthrough;
                     }
                 } else if byte.is_ascii_digit() && self.seq_buf.len() < 6 {
                     self.seq_buf.push(byte);
@@ -221,7 +300,7 @@ impl ReplaySanitizer {
                     out.extend_from_slice(&self.seq_buf);
                     out.push(byte);
                     self.seq_buf.clear();
-                    self.state = SanitizerState::Ground;
+                    self.state = SanitizerState::InOscPassthrough;
                 }
             },
 
@@ -238,21 +317,17 @@ impl ReplaySanitizer {
                     self.state = SanitizerState::InOscQueryCandidateEsc;
                 },
                 0x18 | 0x1a => {
-                    if !is_osc_color_query_buf(&self.seq_buf) {
-                        out.extend_from_slice(&self.seq_buf);
-                    }
-                    out.push(byte);
                     self.seq_buf.clear();
+                    out.push(byte);
                     self.state = SanitizerState::Ground;
                 },
                 other => {
                     self.seq_buf.push(other);
                     if self.seq_buf.len() > MAX_OSC_QUERY_BUF_LEN {
-                        if !is_osc_color_query_buf(&self.seq_buf) {
-                            out.extend_from_slice(&self.seq_buf);
-                        }
+                        // Drop oversized (> 4 KiB) OSC 10/11 sequences cleanly until their OSC
+                        // terminator so trailing `;?` arguments past the buffer cap cannot escape.
                         self.seq_buf.clear();
-                        self.state = SanitizerState::Ground;
+                        self.state = SanitizerState::InIgnoredOsc;
                     }
                 },
             },
@@ -269,7 +344,86 @@ impl ReplaySanitizer {
                 other => {
                     if !is_osc_color_query_buf(&self.seq_buf) {
                         out.extend_from_slice(&self.seq_buf);
+                        out.extend_from_slice(b"\x1b\\");
                     }
+                    self.seq_buf.clear();
+                    self.seq_buf.push(0x1b);
+                    self.state = SanitizerState::AfterEsc;
+                    self.step(other, out);
+                },
+            },
+
+            SanitizerState::InIgnoredOsc => match byte {
+                0x07 | 0x18 | 0x1a => {
+                    self.state = SanitizerState::Ground;
+                },
+                0x1b => {
+                    self.state = SanitizerState::InIgnoredOscEsc;
+                },
+                _ => {},
+            },
+
+            SanitizerState::InIgnoredOscEsc => match byte {
+                b'\\' => {
+                    self.state = SanitizerState::Ground;
+                },
+                other => {
+                    self.seq_buf.clear();
+                    self.seq_buf.push(0x1b);
+                    self.state = SanitizerState::AfterEsc;
+                    self.step(other, out);
+                },
+            },
+
+            SanitizerState::InOscPassthrough => match byte {
+                0x07 | 0x18 | 0x1a => {
+                    out.push(byte);
+                    self.state = SanitizerState::Ground;
+                },
+                0x1b => {
+                    self.state = SanitizerState::InOscPassthroughEsc;
+                },
+                other => {
+                    out.push(other);
+                },
+            },
+
+            SanitizerState::InOscPassthroughEsc => match byte {
+                b'\\' => {
+                    out.extend_from_slice(b"\x1b\\");
+                    self.state = SanitizerState::Ground;
+                },
+                other => {
+                    // Close the open OSC in `out` with 7-bit ST so stripping a following query
+                    // cannot leave the OSC string open in the downstream parser.
+                    out.extend_from_slice(b"\x1b\\");
+                    self.seq_buf.clear();
+                    self.seq_buf.push(0x1b);
+                    self.state = SanitizerState::AfterEsc;
+                    self.step(other, out);
+                },
+            },
+
+            SanitizerState::InStString => match byte {
+                0x18 | 0x1a => {
+                    out.push(byte);
+                    self.state = SanitizerState::Ground;
+                },
+                0x1b => {
+                    self.state = SanitizerState::InStStringEsc;
+                },
+                other => {
+                    out.push(other);
+                },
+            },
+
+            SanitizerState::InStStringEsc => match byte {
+                b'\\' => {
+                    out.extend_from_slice(b"\x1b\\");
+                    self.state = SanitizerState::Ground;
+                },
+                other => {
+                    out.extend_from_slice(b"\x1b\\");
                     self.seq_buf.clear();
                     self.seq_buf.push(0x1b);
                     self.state = SanitizerState::AfterEsc;
@@ -620,6 +774,45 @@ mod tests {
         let sanitized_oversized = sanitize_replay_bytes(&oversized_query, false);
         assert!(!sanitized_oversized.ends_with(b"6nOK"));
         assert!(sanitized_oversized.ends_with(b"\x18OK"));
+    }
+
+    #[test]
+    fn replay_sanitizer_never_splices_unfinished_escapes_or_open_strings_into_new_queries() {
+        // Unfinished CSI cancelled by `ESC` followed by a stripped query must not synthesize `\x1b[6n`.
+        assert_eq!(sanitize_replay_bytes(b"\x1b[6\x1b[cn", false), b"n");
+        assert_eq!(sanitize_replay_bytes(b"\x1b[?5\x1bZn", false), b"n");
+
+        // Consecutive `ESC` bytes or `ESC <intermediate>` before a stripped query must not leave a dangling `ESC`.
+        assert_eq!(sanitize_replay_bytes(b"\x1b\x1b[c[6n", false), b"[6n");
+        assert_eq!(sanitize_replay_bytes(b"\x1b\x1bZ[6n", false), b"[6n");
+        assert_eq!(sanitize_replay_bytes(b"\x1b(\x1b[c0", false), b"0");
+        assert_eq!(sanitize_replay_bytes(b"\x1b(Bhello", false), b"\x1b(Bhello");
+
+        // Unfinished OSC parameter or candidate aborted by a stripped query must not synthesize `OSC 10/11` queries.
+        assert_eq!(
+            sanitize_replay_bytes(b"\x1b]1\x1b[c0;?\x07", false),
+            b"0;?\x07"
+        );
+        assert_eq!(
+            sanitize_replay_bytes(b"\x1b]10;\x1b[c?\x07", false),
+            b"\x1b]10;\x1b\\?\x07"
+        );
+
+        // Non-query OSC or DCS terminated by an `ESC` that begins a stripped query must remain closed via `ST`.
+        assert_eq!(
+            sanitize_replay_bytes(b"\x1b]0;my title\x1b[cVisible", false),
+            b"\x1b]0;my title\x1b\\Visible"
+        );
+        assert_eq!(
+            sanitize_replay_bytes(b"\x1bPtmux-payload\x1b[cVisible", false),
+            b"\x1bPtmux-payload\x1b\\Visible"
+        );
+
+        // Oversized (> 4 KiB) OSC 10 smuggling a trailing `;?` query is dropped cleanly through its terminator.
+        let mut oversized_osc = b"\x1b]10;".to_vec();
+        oversized_osc.extend(b"#112233;".repeat(600));
+        oversized_osc.extend_from_slice(b"?\x07After");
+        assert_eq!(sanitize_replay_bytes(&oversized_osc, false), b"After");
     }
 
     #[test]
