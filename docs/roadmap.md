@@ -4,9 +4,7 @@ This document tracks the incremental implementation of **ATC (Agent Traffic Cont
 
 Implementation proceeds in small, reviewable PRs against `main`, each passing `just ci` (Continuous Integration), _assuming [spec.md](./spec.md) remains the authoritative behavioral specification and `design/atc.fig` remains the authoritative UI (User Interface) design specification_.
 
-## Phases
-
-### Phase 1 — `atc-protocol` (`crates/protocol`)
+## Phase 1 — `atc-protocol` (`crates/protocol`)
 
 Shared wire data structures, validated domain newtypes, multiplexed framing codec, and pure deterministic snapshot reducers, with zero filesystem, database, subprocess, network socket, asynchronous runtime, or GPUI (Graphics Processing Unit-accelerated User Interface) dependencies.
 
@@ -23,30 +21,30 @@ Shared wire data structures, validated domain newtypes, multiplexed framing code
   - Implement the pure rolled-up workspace `ActivityStatus` computation (returning `Idle` when zero non-`Idle` Agent tabs belong to the workspace, and otherwise returning the `ActivityStatus` of the non-`Idle` Agent tab with maximal `status_updated_seq`), the pure `AgentTabSnapshot` update reducer (`Idle` to `Working` to `Done` transitions and `"New agent"` title fallback rules), and pure client-side sorting comparators for the `Spaces` and `Agents` sections of the left-hand sidebar.
   - Add exhaustive transition and ordering unit tests derived from Sections `3.4`, `5.3`, and `5.4.3` of [spec.md](./spec.md).
 
-### Phase 2 — `atcd` (`crates/atcd`) Core and Terminals
+## Phase 2 — `atcd` (`crates/atcd`) Core and Terminals
 
 - [ ] XDG (Cross-Desktop Group) `$XDG_CONFIG_HOME/atc` and `$XDG_STATE_HOME/atc` directory and configuration loader, Tailscale IP (Internet Protocol) bind validator and Unix domain socket peer-credential verification, SQLite WAL (Write-Ahead Logging) persistence with OS (Operating System) `boot_id` empty-workspace reboot reset and `ON DELETE RESTRICT` foreign-key protection against deleting workspaces that have open tabs, detached `atcd pty-holder` with two-segment `RingLog`, replay escape-sequence sanitizer, OSC (Operating System Command) `0` and `2` window-title tracking, and headless daemon-restart and reboot integration tests.
 
-### Phase 3 — `atcd` (`crates/atcd`) Workspace Paths, Files, and Git Diffs
+## Phase 3 — `atcd` (`crates/atcd`) Workspace Paths, Files, and Git Diffs
 
 - [ ] `MatchWorkspacePaths` (`~/<sub_prefix>*` folder completion), missing-folder automatic creation and duplicate canonical-path rejection in `CreateWorkspace`, `ReadWorkspaceTree` (marking `.gitignore`-matched entries without hiding them), `ReadFile` and `WriteFile` (atomic `expected_sha256` conflict detection and guarded overwrite), `ReadGitChanges` and `ReadGitDiff` (`M`, `A`, `D`, and `R` flags, staged index versus `HEAD` and unstaged working tree versus index, and `8`-mebibyte and binary guards), offline local `WorkspaceGitSummary` ahead/behind commit counts, and debounced `notify` filesystem watcher events.
 
-### Phase 4 — `atcd` (`crates/atcd`) Pure ACP Supervisor
+## Phase 4 — `atcd` (`crates/atcd`) Pure ACP Supervisor
 
 - [ ] Detached `atcd acp-holder` for `agy acp` and `opencode acp` over standard input and standard output, `initialize` and `session/new`, verbatim `session/prompt`, `session/update` reducer, automatic `session/request_permission` approval, and `session/cancel`, verified against deterministic mock ACP subprocesses.
 
-### Phase 5 — `atc` (`crates/atc`) Design System and Client Bridge
+## Phase 5 — `atc` (`crates/atc`) Design System and Client Bridge
 
 - [ ] Compile-time design tokens (`"light"`, `"dimmed"`, and `"dark"` themes; `typeSm`, `typeMd`, and `typeLg` typography scale; spacing and elevation tokens) and reusable GPUI component modules implementing `design/atc.fig`, `atc --catalog` visual gallery window, and multi-machine background socket worker with exponential-backoff reconnection maintaining live `DaemonSnapshot` replicas per configured tailnet machine.
 
-### Phase 6 — `atc` (`crates/atc`) Main Window, Sidebar, Terminal Tabs, and Agent Chat Tabs
+## Phase 6 — `atc` (`crates/atc`) Main Window, Sidebar, Terminal Tabs, and Agent Chat Tabs
 
 - [ ] Window shell with manual split/merged tab-strip toggle, flat multi-machine `Spaces` and `Agents` lists in the left-hand sidebar with single-button cycling sort controls and `[machine]` / `[workspace]` badges, `alacritty_terminal` GPU (Graphics Processing Unit) cell renderer, and native ACP chat timeline (with expandable thought and tool-call rows and idle/working composer variants) conforming to `design/atc.fig`.
 
-### Phase 7 — `atc` (`crates/atc`) Workspace Code Editor and Git Diff Pane
+## Phase 7 — `atc` (`crates/atc`) Workspace Code Editor and Git Diff Pane
 
 - [ ] File tree and staged/unstaged changed-files column with independent `Code`/`Diff` directory-column mode toggler, coexisting client-local `File` and `Diff` tabs, `ropey` UTF-8 text editor with dirty-buffer dismissal confirmation and save-conflict overwrite bar, read-only non-editable file placeholder, and unified diff viewer conforming to `design/atc.fig`.
 
-### Phase 8 — Nix Packaging and Service Modules
+## Phase 8 — Nix Packaging and Service Modules
 
 - [ ] `packages.{atc,atcd}` derivations in `flake.nix` (including a macOS `.app` bundle for `atc` and headless-clean Nix closure verification for `atcd`), together with NixOS (`systemd` user service), `nix-darwin` (`launchd` user agent), and `home-manager` declarative configuration generator modules.
