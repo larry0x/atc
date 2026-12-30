@@ -55,6 +55,7 @@ pub const MAX_HOLDER_FRAME_PAYLOAD_LEN: usize = 1_048_576;
 const MAX_COORDINATOR_OUTBOUND_QUEUE_BYTES: usize = 2 * 1_048_576;
 const MAX_PTY_INPUT_QUEUE_BYTES: usize = 1_048_576;
 const PTY_READ_CHUNK_LEN: usize = 32_768;
+const MAX_PTY_READ_CHUNKS_PER_TURN: usize = 8;
 
 const CMD_TAG_INPUT: u8 = 0x01;
 const CMD_TAG_RESIZE: u8 = 0x02;
@@ -908,11 +909,13 @@ impl InitializedHolder {
     fn run_event_loop(&mut self) -> Result<(), DaemonError> {
         let mut pty_read_buf = vec![0_u8; PTY_READ_CHUNK_LEN];
         let mut sock_read_buf = vec![0_u8; 16_384];
+        let mut pty_budget_exhausted = false;
 
         loop {
-            self.poll_once()?;
+            self.poll_once(pty_budget_exhausted)?;
             self.accept_incoming_coordinators();
-            self.drain_pty_output(&mut pty_read_buf)?;
+            pty_budget_exhausted =
+                self.drain_pty_output(&mut pty_read_buf, MAX_PTY_READ_CHUNKS_PER_TURN)?;
             self.flush_pty_input();
 
             if self.process_coordinator_io(&mut sock_read_buf)? {
@@ -936,7 +939,7 @@ impl InitializedHolder {
         }
     }
 
-    fn poll_once(&self) -> Result<(), DaemonError> {
+    fn poll_once(&self, immediate: bool) -> Result<(), DaemonError> {
         let mut poll_fds = Vec::with_capacity(3);
         poll_fds.push(PollFd::new(self.listener.as_fd(), PollFlags::POLLIN));
 
@@ -956,7 +959,12 @@ impl InitializedHolder {
             poll_fds.push(PollFd::new(coord.stream.as_fd(), flags));
         }
 
-        match poll(&mut poll_fds, PollTimeout::from(EVENT_LOOP_POLL_TIMEOUT_MS)) {
+        let timeout = if immediate {
+            PollTimeout::ZERO
+        } else {
+            PollTimeout::from(EVENT_LOOP_POLL_TIMEOUT_MS)
+        };
+        match poll(&mut poll_fds, timeout) {
             Ok(_) | Err(Errno::EINTR) => Ok(()),
             Err(source) => Err(DaemonError::Nix {
                 context: "polling pty-holder descriptors",
@@ -998,17 +1006,28 @@ impl InitializedHolder {
         }
     }
 
-    fn drain_pty_output(&mut self, read_buf: &mut [u8]) -> Result<(), DaemonError> {
+    /// Reads at most `max_chunks` slices from `pty_master` in one event-loop turn so continuous
+    /// high-volume output never starves control commands (`Input`, `Resize`, `Shutdown`) or reattachment.
+    ///
+    /// Returns `Ok(true)` when `max_chunks` was reached without hitting `EAGAIN` or `EOF`.
+    fn drain_pty_output(
+        &mut self,
+        read_buf: &mut [u8],
+        max_chunks: usize,
+    ) -> Result<bool, DaemonError> {
         let mut hit_eof = false;
+        let mut chunks_read = 0_usize;
+        let mut budget_exhausted = false;
 
         if let Some(master) = &self.pty_master {
-            loop {
+            while chunks_read < max_chunks {
                 match nix::unistd::read(master, read_buf) {
                     Ok(0) => {
                         hit_eof = true;
                         break;
                     },
                     Ok(n) => {
+                        chunks_read += 1;
                         let chunk = &read_buf[..n];
                         let (stream_offset, _) = self.ring_log.append(chunk)?;
                         let title_updates = self.title_scanner.push(chunk);
@@ -1038,6 +1057,10 @@ impl InitializedHolder {
                                 self.coordinator = None;
                             }
                         }
+
+                        if chunks_read == max_chunks {
+                            budget_exhausted = true;
+                        }
                     },
                     Err(Errno::EAGAIN) => break,
                     Err(Errno::EINTR) => continue,
@@ -1058,8 +1081,9 @@ impl InitializedHolder {
             self.pty_master = None;
             self.pty_input_buf.clear();
             self.record_child_exit_if_needed();
+            return Ok(false);
         }
-        Ok(())
+        Ok(budget_exhausted)
     }
 
     fn flush_pty_input(&mut self) {
@@ -1183,8 +1207,9 @@ impl InitializedHolder {
         }
 
         if let Ok(Some(status)) = self.child.try_wait() {
-            // Drain any remaining buffered PTY output before closing `pty_master` and reporting exit!
-            self.drain_pty_output(read_buf)?;
+            // Drain buffered PTY output (bounded so a surviving background writer cannot monopolize
+            // this turn) before closing `pty_master` and reporting exit.
+            let _ = self.drain_pty_output(read_buf, MAX_PTY_READ_CHUNKS_PER_TURN * 4)?;
             // If a background grandchild still holds the subsidiary fd open, keep `pty_master` open
             // unless `poll` reported `POLLHUP` on `pty_master`.
             if let Some(master) = &self.pty_master {
@@ -2062,6 +2087,77 @@ mod tests {
         // Foreground job process group MUST be dead immediately upon shutdown completion!
         assert_eq!(kill(fg_pid, None), Err(Errno::ESRCH));
         assert_eq!(killpg(fg_pgid, None), Err(Errno::ESRCH));
+        assert!(!holder_sock.exists());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_pty_output_flood_does_not_starve_reconnect_or_shutdown()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-ph5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        let tab_id = TabId::from_bytes([0x05; 16]);
+        let holder_sock = paths.holder_socket_path(tab_id);
+        let scrollback_dir = paths.tab_scrollback_dir(tab_id);
+
+        let spec = PtyHolderLaunchSpec {
+            tab_id,
+            workspace_dir: ws_dir,
+            holder_socket_path: holder_sock.clone(),
+            scrollback_dir,
+            initial_size: TerminalWindowSize::default(),
+            shell: HolderShellCommand::Custom {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "while :; do printf 'FLOOD_CHUNK_0123456789ABCDEF_0123456789ABCDEF\\n'; done"
+                        .to_owned(),
+                ],
+            },
+            max_segment_payload_len: 65_536,
+            shutdown_grace_ms: 100,
+        };
+
+        let (_, mut holder_child) = spawn_test_pty_holder(&spec)?;
+        let (mut client1, _) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+
+        // Observe active flood output on `client1`, then disconnect while flood runs unabated.
+        let mut saw_flood = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_flood {
+            if let Some(HolderEvent::Output { data, .. }) = client1.read_next_event()?
+                && String::from_utf8_lossy(&data).contains("FLOOD_CHUNK")
+            {
+                saw_flood = true;
+            }
+        }
+        assert!(saw_flood);
+        drop(client1);
+
+        // Reconnect `client2`, issue `Resize` and `Shutdown` amidst continuous output, and assert prompt exit.
+        let (mut client2, _) =
+            PtyHolderClient::connect(&holder_sock, Some(Duration::from_secs(5)))?;
+        client2.send_resize(TerminalWindowSize {
+            cols: 100,
+            rows: 32,
+            pixel_w: 1000,
+            pixel_h: 640,
+        })?;
+        client2.send_shutdown()?;
+        while client2.read_next_event()?.is_some() {}
+        drop(client2);
+
+        let holder_exit = holder_child.wait()?;
+        assert!(holder_exit.success());
         assert!(!holder_sock.exists());
 
         fs::remove_dir_all(&root)?;
