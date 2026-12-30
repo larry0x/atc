@@ -22,10 +22,7 @@ use {
         poll::{PollFd, PollFlags, PollTimeout, poll},
         pty::{OpenptyResult, openpty},
         sys::signal::{Signal, killpg},
-        unistd::{
-            Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getpgid, getsid, setsid,
-            tcgetpgrp,
-        },
+        unistd::{Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getsid, setsid, tcgetpgrp},
     },
     rustix::{process::ioctl_tiocsctty, termios::tcsetwinsize},
     serde::{Deserialize, Serialize},
@@ -1189,7 +1186,7 @@ fn collect_session_process_groups(session_id: Pid, out: &mut Vec<Pid>) {
     for raw_pid in 1..=MACOS_PID_MAX {
         let pid = Pid::from_raw(raw_pid);
         if getsid(Some(pid)) == Ok(session_id)
-            && let Ok(pgid) = getpgid(Some(pid))
+            && let Ok(pgid) = nix::unistd::getpgid(Some(pid))
             && pgid.as_raw() > 0
             && !out.contains(&pgid)
             && getsid(Some(pid)) == Ok(session_id)
