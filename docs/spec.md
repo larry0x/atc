@@ -285,6 +285,11 @@ Each client-to-daemon connection carries one bidirectional byte stream divided i
 | `ReorderWorkspaces` | `{ ordered_ids: Vec<WorkspaceId> }` | Updates `sort_order` across all workspaces on this daemon. | `Ack` + `Event::WorkspacesReordered` |
 | `CreateGitWorktree` | `{ workspace_id: WorkspaceId, branch: String, new_branch: bool, target_path: AbsDirPath }` | Verifies the workspace's folder is a Git repository, executes `git worktree add` (`-b <branch>` when `new_branch` is `true`) at `target_path`, and registers `target_path` as a new empty workspace ($n_{\text{tabs}} = 0$). | `WorkspaceRecord` + `Event::WorkspaceUpserted` |
 
+Each `WorkspaceRecord` includes `git_summary: Option<WorkspaceGitSummary>` (`None` when the workspace directory is not inside a Git working tree), containing `head_branch: Option<String>`, `ahead_of_default: Option<u32>`, and `behind_default: Option<u32>`:
+
+- Let $R_{\text{base}}$ denote the first existing local Git reference resolved offline in priority order: (1) the symbolic target of `refs/remotes/origin/HEAD`, (2) `refs/remotes/origin/main`, (3) `refs/remotes/origin/master`, (4) `refs/heads/main`, and (5) `refs/heads/master`.
+- When $R_{\text{base}}$ exists, let $n_{\text{ahead}} \in \mathbb{N}$ denote the count of commits reachable from `HEAD` and not reachable from $R_{\text{base}}$, and let $n_{\text{behind}} \in \mathbb{N}$ denote the count of commits reachable from $R_{\text{base}}$ and not reachable from `HEAD` (`git rev-list --left-right --count <R_base>...HEAD`). `atcd` evaluates $(n_{\text{ahead}}, n_{\text{behind}})$ strictly from local `.git/` metadata without invoking network `git fetch`, _assuming local remote-tracking references are updated whenever the user or an agent runs `git fetch`, `git pull`, or `git push`_.
+
 #### 5.4.2 Terminal Tab Operations
 
 | Request `Op` | Parameters | Validation & Behavior | Response / Emitted Event |
@@ -302,7 +307,7 @@ Each client-to-daemon connection carries one bidirectional byte stream divided i
 | `ListHarnesses` | `{}` | Checks configured `agy` and `opencode` executables and returns availability and resolved version strings. | `Vec<HarnessAvailability>` |
 | `ListRecentSessions` | `{ workspace_id, harness: HarnessKind }` | Queries recent harness-persisted sessions associated with the workspace's immutable `path` (see Section `6.3`). Used to populate the restore list in a newly opened Agent tab. | `Vec<RecentHarnessSession>` |
 | `CreateAgentTab` | `{ workspace_id, harness: HarnessKind, resume_session_id: Option<String> }` | Spawns `atcd acp-holder` for `harness` in the workspace's `path`, runs ACP `initialize` followed by `session/new` (if `resume_session_id` is `None`) or `session/load` (if `Some`), and records the open tab. | `TabRecord` + `Event::TabUpserted` |
-| `GetAgentTabState` | `{ tab_id }` | Returns the currently open Agent tab's buffered structured transcript entries, available ACP modes/models/config options, pending permission request (if any), and turn execution status (`Idle`, `Working`, `WaitingPermission`, `Exited`). | `AgentTabSnapshot` |
+| `GetAgentTabState` | `{ tab_id }` | Returns the currently open Agent tab's buffered structured transcript entries, available ACP modes/models/config options, pending permission request (if any), and activity status (`Idle`, `Working`, `Done`, `NeedsInput`). | `AgentTabSnapshot` |
 | `SendAgentPrompt` | `{ tab_id, blocks: Vec<PromptBlock> }` | Forwards `blocks` (text and optional image/resource blocks) **100% verbatim** as an ACP `session/prompt` request. Rejects if another prompt turn is currently active on `tab_id`. | `Ack` + streamed `Event::AgentUpdated` |
 | `CancelAgentTurn` | `{ tab_id }` | Sends ACP `session/cancel` notification for the active `sessionId`. | `Ack` + `Event::AgentUpdated` |
 | `RespondPermission` | `{ tab_id, request_id: String, option_id: String }` | Answers an open ACP `session/request_permission` request from the harness (first valid response wins across concurrent clients). | `Ack` + `Event::AgentUpdated` |
@@ -321,7 +326,7 @@ Let $F_{\text{max}} = 8{,}388{,}608$ (`8` mebibytes) denote the maximum file byt
 | `ReadGitChanges` | `{ workspace_id }` | If workspace folder is not inside a Git working tree, returns `is_git_repo: false`. Otherwise computes two independent lists matching VS Code (Visual Studio Code) Source Control semantics: (1) **`staged`**: index vs. `HEAD` (`A`, `M`, `D`, `R`), and (2) **`unstaged`**: working tree vs. index (`M`, `D`) plus non-ignored untracked files (`A`/`U`). | `GitChanges { is_git_repo: bool, head_branch: Option<String>, staged: Vec<GitChangeEntry>, unstaged: Vec<GitChangeEntry> }` |
 | `ReadGitDiff` | `{ workspace_id, section: DiffSection, rel_path: RelFilePath }` | For `DiffSection::Staged`: computes unified diff between `HEAD` blob and Git index blob for `rel_path`. For `DiffSection::Unstaged`: computes unified diff between Git index blob (or empty blob for untracked files) and current working-tree file on disk for `rel_path`. | `FileDiff { old_label, new_label, is_binary, hunks: Vec<DiffHunk> }` |
 
-Whenever `atcd`'s `notify` filesystem watcher observes a file creation, modification, deletion, or `.git/index` / `.git/HEAD` mutation inside an open workspace, `atcd` coalesces bursts (debounced over `100` milliseconds) and emits `Event::WorkspaceFilesChanged { workspace_id, changed_paths: Vec<RelFilePath>, git_changed: bool }`.
+Whenever `atcd`'s `notify` filesystem watcher observes a file creation, modification, deletion, or `.git/index` / `.git/HEAD` / `.git/refs/` / `.git/packed-refs` mutation inside an open workspace, `atcd` coalesces bursts (debounced over `100` milliseconds), emits `Event::WorkspaceFilesChanged { workspace_id, changed_paths: Vec<RelFilePath>, git_changed: bool }`, and—whenever `git_summary` changes—emits `Event::WorkspaceUpserted`.
 
 ## 6. Pure ACP Harness Integration
 
