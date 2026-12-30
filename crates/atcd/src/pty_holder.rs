@@ -1864,7 +1864,7 @@ mod tests {
         // Spawn a shell that traps/ignores `SIGHUP` (`trap '' HUP`) AND spawns a background child
         // in the same process group ignoring both `SIGHUP` and `SIGTERM`, printing its PID so we can
         // verify the entire process group is terminated after the grace window!
-        let script = "trap '' HUP TERM; (trap '' HUP TERM; while :; do sleep 1; done) & echo BG_PID=$!; wait";
+        let script = "trap '' HUP TERM; (trap '' HUP TERM; while :; do sleep 1; done) & printf '\\nBG_PID=%s:READY\\n' \"$!\"; wait";
         let spec = PtyHolderLaunchSpec {
             tab_id,
             workspace_dir: ws_dir,
@@ -1891,8 +1891,12 @@ mod tests {
             if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
                 output.push_str(&String::from_utf8_lossy(&data));
                 for line in output.lines() {
-                    if let Some(rest) = line.trim().strip_prefix("BG_PID=")
-                        && let Ok(parsed) = rest.trim().parse::<i32>()
+                    if let Some(idx) = line.find("BG_PID=")
+                        && let Some((digits, _)) =
+                            line[idx + "BG_PID=".len()..].split_once(":READY")
+                        && !digits.is_empty()
+                        && digits.chars().all(|ch| ch.is_ascii_digit())
+                        && let Ok(parsed) = digits.parse::<i32>()
                     {
                         bg_pid = Some(Pid::from_raw(parsed));
                     }
@@ -2050,8 +2054,10 @@ mod tests {
 
         // Run a foreground job in its own process group (`fg_pgid != shell_pgid`) that ignores `HUP` and `TERM`,
         // while the parent `sh -m` (`shell_pgid`) does NOT ignore `HUP`.
+        // Note: emit a leading `\n` and scan via `find("FG_JOB=")` because shells such as `dash -m`
+        // may print their `$ ` prompt onto the same line immediately before `FG_JOB=<pid>`.
         client.send_input(
-            b"/bin/sh -c 'trap \"\" HUP TERM; printf \"FG_JOB=%s\\n\" \"$$\"; while :; do sleep 1; done'\n",
+            b"/bin/sh -c 'trap \"\" HUP TERM; printf \"\\nFG_JOB=%s:READY\\n\" \"$$\"; while :; do sleep 1; done'\n",
         )?;
 
         let mut output = String::new();
@@ -2061,8 +2067,12 @@ mod tests {
             if let Some(HolderEvent::Output { data, .. }) = client.read_next_event()? {
                 output.push_str(&String::from_utf8_lossy(&data));
                 for line in output.lines() {
-                    if let Some(rest) = line.trim().strip_prefix("FG_JOB=")
-                        && let Ok(parsed) = rest.trim().parse::<i32>()
+                    if let Some(idx) = line.find("FG_JOB=")
+                        && let Some((digits, _)) =
+                            line[idx + "FG_JOB=".len()..].split_once(":READY")
+                        && !digits.is_empty()
+                        && digits.chars().all(|ch| ch.is_ascii_digit())
+                        && let Ok(parsed) = digits.parse::<i32>()
                     {
                         fg_pid = Some(Pid::from_raw(parsed));
                     }
