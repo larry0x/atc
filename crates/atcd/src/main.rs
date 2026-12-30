@@ -6,6 +6,7 @@
 //! Headless session daemon (`atcd`) binary crate.
 
 mod boot_id;
+mod cli;
 mod config;
 mod error;
 mod paths;
@@ -15,23 +16,25 @@ mod store;
 mod terminal_stream;
 mod transport;
 
+use clap::Parser;
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("pty-holder") => {
-            if let Err(err) = pty_holder::run_cli_from_args(&args[2..]) {
+    let parsed = cli::AtcdCli::parse();
+    match parsed.into_command() {
+        cli::AtcdCommand::Serve => {
+            // FIXME(PR 2.4): wire `atcd serve` coordinator entrypoint.
+        },
+        cli::AtcdCommand::PtyHolder(args) => {
+            if let Err(err) = pty_holder::run_pty_holder_from_spec_json(&args.spec_json) {
                 eprintln!("atcd pty-holder error: {err}");
                 std::process::exit(1);
             }
         },
-        Some("pty-child-exec") => {
-            if let Err(err) = pty_holder::run_child_exec_cli_from_args(&args[2..]) {
+        cli::AtcdCommand::PtyChildExec(args) => {
+            if let Err(err) = pty_holder::run_pty_child_exec_from_json(&args.spec_json) {
                 eprintln!("atcd pty-child-exec error: {err}");
                 std::process::exit(127);
             }
-        },
-        _ => {
-            // FIXME(PR 2.4): wire `atcd serve` coordinator entrypoint.
         },
     }
 }

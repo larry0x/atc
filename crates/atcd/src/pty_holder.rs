@@ -575,16 +575,7 @@ fn spawn_prepared_holder_command(
 ///
 /// Establishes a dedicated POSIX session (`setsid()`), attaches standard input (the subsidiary PTY)
 /// as that session's controlling terminal (`TIOCSCTTY`), and `exec`s the login shell in-place.
-pub fn run_child_exec_cli_from_args(args: &[String]) -> Result<(), DaemonError> {
-    if args.len() != 2 || args[0] != SPEC_JSON_FLAG {
-        return Err(DaemonError::InvalidConfig {
-            reason: format!("expected usage: atcd pty-child-exec {SPEC_JSON_FLAG} <json>"),
-        });
-    }
-    run_pty_child_exec_from_json(&args[1])
-}
-
-fn run_pty_child_exec_from_json(spec_json: &str) -> Result<(), DaemonError> {
+pub fn run_pty_child_exec_from_json(spec_json: &str) -> Result<(), DaemonError> {
     let exec_spec: PtyChildExecSpec =
         serde_json::from_str(spec_json).map_err(|source| DaemonError::Json {
             context: "parsing PtyChildExecSpec JSON",
@@ -618,15 +609,10 @@ fn run_pty_child_exec_from_json(spec_json: &str) -> Result<(), DaemonError> {
     })
 }
 
-/// Entrypoint invoked by `atcd pty-holder --spec-json <JSON>`.
-pub fn run_cli_from_args(args: &[String]) -> Result<(), DaemonError> {
-    if args.len() != 2 || args[0] != SPEC_JSON_FLAG {
-        return Err(DaemonError::InvalidConfig {
-            reason: format!("expected usage: atcd pty-holder {SPEC_JSON_FLAG} <json>"),
-        });
-    }
+/// Parses `--spec-json` and executes the detached `pty-holder` lifecycle.
+pub fn run_pty_holder_from_spec_json(spec_json: &str) -> Result<(), DaemonError> {
     let spec: PtyHolderLaunchSpec =
-        serde_json::from_str(&args[1]).map_err(|source| DaemonError::Json {
+        serde_json::from_str(spec_json).map_err(|source| DaemonError::Json {
             context: "parsing pty-holder --spec-json argument",
             source,
         })?;
