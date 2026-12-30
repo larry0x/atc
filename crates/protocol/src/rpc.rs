@@ -194,7 +194,9 @@ pub enum ResponseBody {
     TerminalAttached {
         ring_offset: u64,
     },
-    Harnesses(Vec<HarnessAvailability>),
+    Harnesses {
+        harnesses: Vec<HarnessAvailability>,
+    },
     AgentTabState(AgentTabSnapshot),
     WorkspaceTree(WorkspaceTree),
     FileRead(FileReadResult),
@@ -235,10 +237,13 @@ pub enum DaemonEvent {
 mod tests {
     use {
         super::*,
-        crate::records::{
-            ActivityStatus, AgentTabMeta, AgentTimelineEntry, DiffHunk, DiffLine, DiffLineKind,
-            ExactPathStatus, GitChangeEntry, GitChangeFlag, MatchedDirEntry, NonEditableReason,
-            TabDetails, ToolCallStatus, TreeEntry, TreeEntryKind, WorkspaceGitSummary,
+        crate::{
+            frame::{FrameDecoder, ServerFrame},
+            records::{
+                ActivityStatus, AgentTabMeta, AgentTimelineEntry, DiffHunk, DiffLine, DiffLineKind,
+                ExactPathStatus, GitChangeEntry, GitChangeFlag, MatchedDirEntry, NonEditableReason,
+                TabDetails, ToolCallStatus, TreeEntry, TreeEntryKind, WorkspaceGitSummary,
+            },
         },
     };
 
@@ -401,6 +406,10 @@ mod tests {
             },
             ServerControl::Response {
                 id: RequestId::new(1),
+                result: Ok(ResponseBody::Ack),
+            },
+            ServerControl::Response {
+                id: RequestId::new(2),
                 result: Ok(ResponseBody::Snapshot {
                     seq: SeqNo::new(5),
                     snapshot: DaemonSnapshot {
@@ -411,7 +420,7 @@ mod tests {
                 }),
             },
             ServerControl::Response {
-                id: RequestId::new(2),
+                id: RequestId::new(3),
                 result: Ok(ResponseBody::WorkspacePathMatches(WorkspacePathMatches {
                     normalized_sub_path: sub_path,
                     exact_status: ExactPathStatus::AlreadyOpened,
@@ -422,7 +431,36 @@ mod tests {
                 })),
             },
             ServerControl::Response {
-                id: RequestId::new(3),
+                id: RequestId::new(4),
+                result: Ok(ResponseBody::Workspace(ws_record.clone())),
+            },
+            ServerControl::Response {
+                id: RequestId::new(5),
+                result: Ok(ResponseBody::Tab(agent_tab.clone())),
+            },
+            ServerControl::Response {
+                id: RequestId::new(6),
+                result: Ok(ResponseBody::TerminalAttached { ring_offset: 1_024 }),
+            },
+            ServerControl::Response {
+                id: RequestId::new(7),
+                result: Ok(ResponseBody::Harnesses {
+                    harnesses: Vec::new(),
+                }),
+            },
+            ServerControl::Response {
+                id: RequestId::new(8),
+                result: Ok(ResponseBody::Harnesses {
+                    harnesses: vec![HarnessAvailability {
+                        harness: HarnessKind::Agy,
+                        configured: true,
+                        resolved_executable: Some("/usr/local/bin/agy".to_owned()),
+                        version: Some("0.1.0".to_owned()),
+                    }],
+                }),
+            },
+            ServerControl::Response {
+                id: RequestId::new(9),
                 result: Ok(ResponseBody::AgentTabState(AgentTabSnapshot {
                     tab_id,
                     title: "Inspect spec".to_owned(),
@@ -548,10 +586,18 @@ mod tests {
             },
         ];
 
+        let mut decoder = FrameDecoder::new();
         for msg in messages {
             let json = serde_json::to_string(&msg)?;
             let round_tripped: ServerControl = serde_json::from_str(&json)?;
             assert_eq!(round_tripped, msg);
+
+            let wire = ServerFrame::Control(msg.clone()).encode_to_vec()?;
+            decoder.extend_from_slice(&wire);
+            assert_eq!(
+                decoder.decode_server_frame()?,
+                Some(ServerFrame::Control(msg))
+            );
         }
 
         // Verify invalid nested paths inside RPC JSON payloads are rejected during deserialization.
