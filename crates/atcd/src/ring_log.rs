@@ -25,7 +25,7 @@ pub const MAX_TAB_SCROLLBACK_DISK_BYTES: u64 = 2 * MAX_SEGMENT_FILE_LEN;
 
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
-const CONCURRENT_READ_RETRIES: usize = 4;
+const CONCURRENT_READ_RETRIES: usize = 16;
 
 /// Identifies one of the two alternating segment files (`a.log` or `b.log`) inside `scrollback/<tab_id>/`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,24 +411,18 @@ impl RingLog {
         let path_a = dir.join(SegmentSlot::A.file_name());
         let path_b = dir.join(SegmentSlot::B.file_name());
 
-        for _ in 0..CONCURRENT_READ_RETRIES {
-            let snap_a = read_segment_readonly(&path_a)?;
-            let snap_b = read_segment_readonly(&path_b)?;
+        let slot_path = |slot: SegmentSlot| match slot {
+            SegmentSlot::A => &path_a,
+            SegmentSlot::B => &path_b,
+        };
 
-            // Re-read the 24-byte headers to detect any concurrent rotation during our read.
-            let verify_a = read_segment_header_only(&path_a)?;
-            let verify_b = read_segment_header_only(&path_b)?;
-            if snap_a.as_ref().map(|s| s.header) == verify_a
-                && snap_b.as_ref().map(|s| s.header) == verify_b
-            {
-                return Ok(assemble_retained_window(snap_a, snap_b, max_end_offset));
-            }
-        }
-
-        // Final read pass if writer rotated repeatedly across all retry attempts.
-        let snap_a = read_segment_readonly(&path_a)?;
-        let snap_b = read_segment_readonly(&path_b)?;
-        Ok(assemble_retained_window(snap_a, snap_b, max_end_offset))
+        collect_verified_retained_window(
+            dir,
+            CONCURRENT_READ_RETRIES,
+            max_end_offset,
+            |slot| read_segment_readonly(slot_path(slot)),
+            |slot| read_segment_header_only(slot_path(slot)),
+        )
     }
 
     /// Computes total on-disk bytes currently consumed by `a.log` and `b.log` inside `dir` ($B_{\text{tab}}$).
@@ -483,6 +477,67 @@ impl ReadSegmentData {
     fn end_offset(&self) -> u64 {
         self.header.base_offset + (self.payload.len() as u64)
     }
+}
+
+fn collect_verified_retained_window<ReadSeg, ReadHdr>(
+    dir: &Path,
+    max_retries: usize,
+    max_end_offset: Option<u64>,
+    mut read_seg: ReadSeg,
+    mut read_hdr: ReadHdr,
+) -> Result<RetainedScrollback, DaemonError>
+where
+    ReadSeg: FnMut(SegmentSlot) -> Result<Option<ReadSegmentData>, DaemonError>,
+    ReadHdr: FnMut(SegmentSlot) -> Result<Option<SegmentHeader>, DaemonError>,
+{
+    let mut best_verified_single: Option<ReadSegmentData> = None;
+
+    for _ in 0..max_retries {
+        let pre_a = read_hdr(SegmentSlot::A)?;
+        let pre_b = read_hdr(SegmentSlot::B)?;
+
+        let snap_a = read_seg(SegmentSlot::A)?;
+        let snap_b = read_seg(SegmentSlot::B)?;
+
+        let post_a = read_hdr(SegmentSlot::A)?;
+        let post_b = read_hdr(SegmentSlot::B)?;
+
+        let snap_hdr_a = snap_a.as_ref().map(|s| s.header);
+        let snap_hdr_b = snap_b.as_ref().map(|s| s.header);
+
+        let a_verified = pre_a == snap_hdr_a && snap_hdr_a == post_a;
+        let b_verified = pre_b == snap_hdr_b && snap_hdr_b == post_b;
+
+        if a_verified && b_verified {
+            return Ok(assemble_retained_window(snap_a, snap_b, max_end_offset));
+        }
+
+        if a_verified
+            && let Some(seg_a) = snap_a
+            && best_verified_single
+                .as_ref()
+                .is_none_or(|prev| seg_a.header.generation >= prev.header.generation)
+        {
+            best_verified_single = Some(seg_a);
+        }
+        if b_verified
+            && let Some(seg_b) = snap_b
+            && best_verified_single
+                .as_ref()
+                .is_none_or(|prev| seg_b.header.generation >= prev.header.generation)
+        {
+            best_verified_single = Some(seg_b);
+        }
+    }
+
+    if let Some(single) = best_verified_single {
+        return Ok(assemble_retained_window(Some(single), None, max_end_offset));
+    }
+
+    Err(DaemonError::ScrollbackReadContention {
+        dir: dir.to_path_buf(),
+        attempts: max_retries,
+    })
 }
 
 fn assemble_retained_window(
@@ -1168,6 +1223,135 @@ mod tests {
         ));
 
         fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_read_never_returns_unverified_mixed_generations() -> Result<(), DaemonError> {
+        let dummy_dir = Path::new("/tmp/atc-ring-contention");
+
+        // 1. Two initial torn attempts followed by a stable third attempt returns the full 2-segment window.
+        let mut attempt_hdr_calls = 0_usize;
+        let stabilized = collect_verified_retained_window(
+            dummy_dir,
+            4,
+            None,
+            |slot| match slot {
+                SegmentSlot::A => Ok(Some(ReadSegmentData {
+                    header: SegmentHeader {
+                        generation: 1,
+                        base_offset: 0,
+                    },
+                    payload: b"older-".to_vec(),
+                })),
+                SegmentSlot::B => Ok(Some(ReadSegmentData {
+                    header: SegmentHeader {
+                        generation: 2,
+                        base_offset: 6,
+                    },
+                    payload: b"newer".to_vec(),
+                })),
+            },
+            |slot| {
+                attempt_hdr_calls += 1;
+                // Attempts 1 and 2 (`calls 1..=8`) simulate `SegmentSlot::A` rotating mid-read (`post_a` gen=3).
+                let attempt_idx = (attempt_hdr_calls - 1) / 4;
+                let phase_in_attempt = (attempt_hdr_calls - 1) % 4;
+                match slot {
+                    SegmentSlot::A if attempt_idx < 2 && phase_in_attempt == 2 => {
+                        Ok(Some(SegmentHeader {
+                            generation: 3,
+                            base_offset: 12,
+                        }))
+                    },
+                    SegmentSlot::A => Ok(Some(SegmentHeader {
+                        generation: 1,
+                        base_offset: 0,
+                    })),
+                    SegmentSlot::B => Ok(Some(SegmentHeader {
+                        generation: 2,
+                        base_offset: 6,
+                    })),
+                }
+            },
+        )?;
+        assert_eq!(stabilized.start_offset, 0);
+        assert_eq!(stabilized.end_offset, 11);
+        assert_eq!(stabilized.bytes, b"older-newer");
+
+        // 2. If `SegmentSlot::A` tears on every attempt while `SegmentSlot::B` is verified,
+        //    falls back to the verified single-segment `B` window (never mixing torn `A` bytes!).
+        let mut call_idx = 0_usize;
+        let single_fallback = collect_verified_retained_window(
+            dummy_dir,
+            3,
+            None,
+            |slot| match slot {
+                SegmentSlot::A => Ok(Some(ReadSegmentData {
+                    header: SegmentHeader {
+                        generation: 1,
+                        base_offset: 0,
+                    },
+                    payload: b"TORN-MIXED".to_vec(),
+                })),
+                SegmentSlot::B => Ok(Some(ReadSegmentData {
+                    header: SegmentHeader {
+                        generation: 2,
+                        base_offset: 10,
+                    },
+                    payload: b"VERIFIED-B".to_vec(),
+                })),
+            },
+            |slot| {
+                call_idx += 1;
+                let phase = (call_idx - 1) % 4;
+                match slot {
+                    SegmentSlot::A if phase == 2 => Ok(Some(SegmentHeader {
+                        generation: 99,
+                        base_offset: 990,
+                    })),
+                    SegmentSlot::A => Ok(Some(SegmentHeader {
+                        generation: 1,
+                        base_offset: 0,
+                    })),
+                    SegmentSlot::B => Ok(Some(SegmentHeader {
+                        generation: 2,
+                        base_offset: 10,
+                    })),
+                }
+            },
+        )?;
+        assert_eq!(single_fallback.start_offset, 10);
+        assert_eq!(single_fallback.end_offset, 20);
+        assert_eq!(single_fallback.bytes, b"VERIFIED-B");
+
+        // 3. If both segments tear on every single attempt, fails closed with `ScrollbackReadContention`.
+        let mut tear_calls = 0_u64;
+        let contention = collect_verified_retained_window(
+            dummy_dir,
+            4,
+            None,
+            |_slot| {
+                Ok(Some(ReadSegmentData {
+                    header: SegmentHeader {
+                        generation: 1,
+                        base_offset: 0,
+                    },
+                    payload: b"torn".to_vec(),
+                }))
+            },
+            |_slot| {
+                tear_calls += 1;
+                Ok(Some(SegmentHeader {
+                    generation: 100 + tear_calls,
+                    base_offset: tear_calls * 64,
+                }))
+            },
+        );
+        assert!(matches!(
+            contention,
+            Err(DaemonError::ScrollbackReadContention { attempts: 4, .. })
+        ));
         Ok(())
     }
 }

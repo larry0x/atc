@@ -217,4 +217,10 @@ pub enum DaemonError {
         tab_id: atc_protocol::TabId,
         detail: String,
     },
+
+    #[error(
+        "unable to read a consistent RingLog scrollback window at '{}' after {attempts} concurrent rotation retries",
+        dir.display()
+    )]
+    ScrollbackReadContention { dir: PathBuf, attempts: usize },
 }
