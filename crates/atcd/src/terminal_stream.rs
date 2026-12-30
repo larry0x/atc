@@ -16,6 +16,7 @@ enum SanitizerState {
     Ground,
     AfterEsc,
     InCsi,
+    InOversizedCsi,
     InOscParam,
     InOscQueryCandidate,
     InOscQueryCandidateEsc,
@@ -63,6 +64,10 @@ impl ReplaySanitizer {
     /// running or appending `\x1b[?1049l\x1b[0m` when `child_exited` is `true`.
     pub fn finish(mut self, child_exited: bool, out: &mut Vec<u8>) {
         if child_exited {
+            if self.state == SanitizerState::InOversizedCsi {
+                // Cancel any already-flushed oversized CSI prefix before emitting the reset suffix.
+                out.push(0x18);
+            }
             // Discard any incomplete unterminated escape prefix at EOF so it cannot swallow the
             // alternate-screen exit and SGR reset sequence below.
             self.seq_buf.clear();
@@ -99,6 +104,17 @@ impl ReplaySanitizer {
                     self.seq_buf.clear();
                     self.state = SanitizerState::Ground;
                 },
+                // Per DEC VT500 / `vte`, ordinary C0 controls execute immediately without leaving `Escape`,
+                // and `DEL` (`0x7f`) is ignored without leaving `Escape`.
+                b if is_vt_executable_c0(b) => {
+                    out.push(b);
+                },
+                0x7f => {},
+                0x18 | 0x1a => {
+                    self.seq_buf.clear();
+                    out.push(byte);
+                    self.state = SanitizerState::Ground;
+                },
                 0x1b => {
                     out.extend_from_slice(&self.seq_buf);
                     self.seq_buf.clear();
@@ -118,12 +134,23 @@ impl ReplaySanitizer {
                     self.seq_buf.clear();
                     self.seq_buf.push(0x1b);
                     self.state = SanitizerState::AfterEsc;
+                } else if byte == 0x18 || byte == 0x1a {
+                    out.extend_from_slice(&self.seq_buf);
+                    out.push(byte);
+                    self.seq_buf.clear();
+                    self.state = SanitizerState::Ground;
+                } else if is_vt_executable_c0(byte) {
+                    // Terminal parsers (`vte` / `alacritty_terminal`) execute ordinary C0 controls
+                    // (such as `BEL` `0x07`, `BS`, `CR`, `LF`) in-place without ending the CSI sequence.
+                    out.push(byte);
+                } else if byte == 0x7f {
+                    // `DEL` (`0x7f`) is ignored inside CSI without ending the CSI sequence.
                 } else if (0x20..=0x3f).contains(&byte) {
                     self.seq_buf.push(byte);
                     if self.seq_buf.len() > MAX_CSI_SEQ_BUF_LEN {
                         out.extend_from_slice(&self.seq_buf);
                         self.seq_buf.clear();
-                        self.state = SanitizerState::Ground;
+                        self.state = SanitizerState::InOversizedCsi;
                     }
                 } else if (0x40..=0x7e).contains(&byte) {
                     self.seq_buf.push(byte);
@@ -136,6 +163,36 @@ impl ReplaySanitizer {
                     out.extend_from_slice(&self.seq_buf);
                     out.push(byte);
                     self.seq_buf.clear();
+                    self.state = SanitizerState::Ground;
+                }
+            },
+
+            SanitizerState::InOversizedCsi => {
+                if byte == 0x1b {
+                    // Cancel the already-flushed oversized CSI prefix in the downstream parser before
+                    // starting the new escape sequence.
+                    out.push(0x18);
+                    self.seq_buf.clear();
+                    self.seq_buf.push(0x1b);
+                    self.state = SanitizerState::AfterEsc;
+                } else if byte == 0x18 || byte == 0x1a {
+                    out.push(byte);
+                    self.state = SanitizerState::Ground;
+                } else if is_vt_executable_c0(byte) || (0x20..=0x3f).contains(&byte) {
+                    out.push(byte);
+                } else if byte == 0x7f {
+                    // Ignored inside CSI.
+                } else if (0x40..=0x7e).contains(&byte) {
+                    if matches!(byte, b'c' | b'n') {
+                        // Replace query final byte with `CAN` (`0x18`) so the oversized CSI is cancelled
+                        // cleanly without triggering a Device Attributes or DSR/CPR reply.
+                        out.push(0x18);
+                    } else {
+                        out.push(byte);
+                    }
+                    self.state = SanitizerState::Ground;
+                } else {
+                    out.push(byte);
                     self.state = SanitizerState::Ground;
                 }
             },
@@ -232,6 +289,10 @@ pub fn sanitize_replay_bytes(raw: &[u8], child_exited: bool) -> Vec<u8> {
     out
 }
 
+const fn is_vt_executable_c0(byte: u8) -> bool {
+    matches!(byte, 0x00..=0x17 | 0x19 | 0x1c..=0x1f)
+}
+
 fn is_csi_terminal_query(seq: &[u8]) -> bool {
     if seq.len() < 3 || &seq[..2] != b"\x1b[" {
         return false;
@@ -241,7 +302,8 @@ fn is_csi_terminal_query(seq: &[u8]) -> bool {
 
     match final_byte {
         // Device Attributes: `DA1` (`CSI Ps c`), `DA2` (`CSI > Ps c`), `DA3` (`CSI = Ps c`)
-        // where `Ps` is omitted or `0` (preserving `CSI ? ... c` cursor style sequences).
+        // where the primary parameter `Ps` is omitted or `0` (preserving `CSI ? ... c` cursor styles
+        // and `DA2` responses like `CSI > 1 ; 10 ; 0 c`).
         b'c' => {
             let params = if let Some(rest) = body.strip_prefix(b">") {
                 rest
@@ -253,21 +315,28 @@ fn is_csi_terminal_query(seq: &[u8]) -> bool {
                 body
             };
 
-            params.iter().all(|b| b.is_ascii_digit())
-                && (params.is_empty() || params.iter().all(|&b| b == b'0'))
+            if !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+                return false;
+            }
+            let first_param = params.split(|&b| b == b';').next().unwrap_or(&[]);
+            first_param.is_empty() || first_param.iter().all(|&b| b == b'0')
         },
 
         // Device Status Report (`CSI 5 n` / `CSI ? 5 n`) and Cursor Position Report (`CSI 6 n` / `CSI ? 6 n`).
         b'n' => {
             let params = body.strip_prefix(b"?").unwrap_or(body);
-            if params.is_empty() || params.len() > 4 || !params.iter().all(|b| b.is_ascii_digit()) {
+            if params.is_empty() || !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
                 return false;
             }
-            let mut val = 0_u32;
-            for &digit in params {
-                val = val * 10 + u32::from(digit - b'0');
+            let first_param = params.split(|&b| b == b';').next().unwrap_or(&[]);
+            if first_param.is_empty() {
+                return false;
             }
-            matches!(val, 5 | 6)
+            let trimmed_zeros = match first_param.iter().position(|&b| b != b'0') {
+                Some(idx) => &first_param[idx..],
+                None => b"0",
+            };
+            matches!(trimmed_zeros, b"5" | b"6")
         },
 
         _ => false,
@@ -535,6 +604,22 @@ mod tests {
         let mut expected_exited = expected_live.to_vec();
         expected_exited.extend_from_slice(EXITED_REPLAY_RESET_SUFFIX);
         assert_eq!(sanitized_exited, expected_exited);
+
+        // 4. Embedded C0 controls (`BEL` `0x07`, `CR` `0x0d`) and `DEL` (`0x7f`) inside Escape or CSI
+        //    execute in-place without letting `ESC [ 6 BEL n` or `ESC BEL [ > 0 DEL c` pass through!
+        let embedded_c0 = b"A\x1b[6\x07nB\x1b\x07[>0\x7fcC\x1b[3\r2mD";
+        assert_eq!(
+            sanitize_replay_bytes(embedded_c0, false),
+            b"A\x07B\x07C\r\x1b[32mD"
+        );
+
+        // 5. Oversized CSI query (`> 128` parameter bytes ending in `n` or `c`) is cancelled with `CAN` (`0x18`).
+        let mut oversized_query = b"\x1b[".to_vec();
+        oversized_query.extend(core::iter::repeat_n(b'0', 200));
+        oversized_query.extend_from_slice(b"6nOK");
+        let sanitized_oversized = sanitize_replay_bytes(&oversized_query, false);
+        assert!(!sanitized_oversized.ends_with(b"6nOK"));
+        assert!(sanitized_oversized.ends_with(b"\x18OK"));
     }
 
     #[test]
