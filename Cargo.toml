@@ -6,3 +6,9 @@ members  = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[workspace.dependencies]
+serde      = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+thiserror  = { version = "2.0", default-features = false }
+uuid       = { version = "1.30", default-features = false, features = ["serde"] }
