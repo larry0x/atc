@@ -1079,4 +1079,281 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn validate_snapshot_rejects_duplicates_orphans_and_bad_agent_states()
+    -> Result<(), ProtocolError> {
+        let ws1 = make_workspace(1, "workspace/atc", 0, 0)?;
+        let ws1_dup_id = make_workspace(1, "workspace/other", 10, 10)?;
+        let ws2_dup_path = make_workspace(2, "workspace/atc", 10, 10)?;
+
+        assert_eq!(
+            validate_snapshot(&DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws1.clone(), ws1_dup_id],
+                tabs: Vec::new(),
+            }),
+            Err(ProtocolError::Reducer(ReducerError::DuplicateWorkspaceId {
+                workspace_id: ws1.workspace_id,
+            }))
+        );
+
+        assert_eq!(
+            validate_snapshot(&DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws1.clone(), ws2_dup_path],
+                tabs: Vec::new(),
+            }),
+            Err(ProtocolError::Reducer(
+                ReducerError::DuplicateWorkspaceSubPath {
+                    sub_path: ws1.sub_path.clone(),
+                }
+            ))
+        );
+
+        let tab_a = make_idle_agent_tab(10, 1, HarnessKind::Agy, 20)?;
+        assert_eq!(
+            validate_snapshot(&DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws1.clone()],
+                tabs: vec![tab_a.clone(), tab_a],
+            }),
+            Err(ProtocolError::Reducer(ReducerError::DuplicateTabId {
+                tab_id: TabId::from_bytes([10; 16]),
+            }))
+        );
+
+        let orphan_tab = make_idle_agent_tab(11, 99, HarnessKind::Agy, 20)?;
+        assert_eq!(
+            validate_snapshot(&DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws1.clone()],
+                tabs: vec![orphan_tab],
+            }),
+            Err(ProtocolError::Reducer(ReducerError::WorkspaceNotFound {
+                workspace_id: WorkspaceId::from_bytes([99; 16]),
+            }))
+        );
+
+        let mut bad_working_zero_prompts = make_idle_agent_tab(12, 1, HarnessKind::Agy, 20)?;
+        if let TabDetails::Agent(meta) = &mut bad_working_zero_prompts.details {
+            meta.status = ActivityStatus::Working;
+        }
+        assert_eq!(
+            validate_snapshot(&DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws1.clone()],
+                tabs: vec![bad_working_zero_prompts],
+            }),
+            Err(ProtocolError::Reducer(ReducerError::InvalidActivityState {
+                tab_id: TabId::from_bytes([12; 16]),
+                prompt_count: 0,
+                status: ActivityStatus::Working,
+            }))
+        );
+
+        let mut bad_idle_custom_title = make_idle_agent_tab(13, 1, HarnessKind::Agy, 20)?;
+        bad_idle_custom_title.title = "Renamed before prompt".to_owned();
+        assert_eq!(
+            validate_snapshot(&DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws1],
+                tabs: vec![bad_idle_custom_title],
+            }),
+            Err(ProtocolError::Reducer(
+                ReducerError::InvalidIdleAgentTitle {
+                    tab_id: TabId::from_bytes([13; 16]),
+                }
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_tab_upserts_and_agent_updates_preserve_snapshot_and_sequence()
+    -> Result<(), ProtocolError> {
+        let ws1 = make_workspace(1, "workspace/atc", 0, 100)?;
+        let ws2 = make_workspace(2, "workspace/dotfiles", 0, 100)?;
+        let term_tab = TabRecord {
+            tab_id: TabId::from_bytes([10; 16]),
+            workspace_id: ws1.workspace_id,
+            title: "Terminal".to_owned(),
+            details: TabDetails::Terminal,
+            created_at_utc: ts(20)?,
+            updated_at_utc: ts(20)?,
+        };
+        let agent_tab = TabRecord {
+            tab_id: TabId::from_bytes([20; 16]),
+            workspace_id: ws1.workspace_id,
+            title: "Completed task".to_owned(),
+            details: TabDetails::Agent(AgentTabMeta {
+                harness: HarnessKind::Agy,
+                acp_session_id: Some("sess-20".to_owned()),
+                status: ActivityStatus::Done,
+                prompt_count: 2,
+                status_updated_seq: SeqNo::new(5),
+                status_updated_at_utc: ts(100)?,
+            }),
+            created_at_utc: ts(30)?,
+            updated_at_utc: ts(100)?,
+        };
+
+        let mut replica = SequencedSnapshot::try_new(SeqNo::new(5), DaemonSnapshot {
+            configured_harnesses: vec![HarnessKind::Agy, HarnessKind::Opencode],
+            workspaces: vec![ws1.clone(), ws2.clone()],
+            tabs: vec![term_tab.clone(), agent_tab.clone()],
+        })?;
+        let baseline = replica.clone();
+
+        // 1. Unknown workspace on `TabUpserted`.
+        let mut unknown_ws_tab = term_tab.clone();
+        unknown_ws_tab.tab_id = TabId::from_bytes([30; 16]);
+        unknown_ws_tab.workspace_id = WorkspaceId::from_bytes([99; 16]);
+
+        // 2. Changing an existing tab's `workspace_id`.
+        let mut moved_ws_tab = agent_tab.clone();
+        moved_ws_tab.workspace_id = ws2.workspace_id;
+
+        // 3. Changing an existing tab's `created_at_utc`.
+        let mut altered_created_tab = agent_tab.clone();
+        altered_created_tab.created_at_utc = ts(999)?;
+
+        // 4. Changing a `Terminal` tab into an `Agent` tab.
+        let mut term_to_agent = make_idle_agent_tab(10, 1, HarnessKind::Agy, 20)?;
+        term_to_agent.created_at_utc = term_tab.created_at_utc.clone();
+
+        // 5. Changing an `Agent` tab into a `Terminal` tab.
+        let mut agent_to_term = agent_tab.clone();
+        agent_to_term.details = TabDetails::Terminal;
+
+        // 6. Changing an `Agent` tab's `harness` (`Agy` -> `Opencode`).
+        let mut swapped_harness = agent_tab.clone();
+        if let TabDetails::Agent(meta) = &mut swapped_harness.details {
+            meta.harness = HarnessKind::Opencode;
+        }
+
+        // 7. Decreasing `prompt_count` (`2` -> `1`).
+        let mut decreased_prompts = agent_tab.clone();
+        if let TabDetails::Agent(meta) = &mut decreased_prompts.details {
+            meta.prompt_count = 1;
+        }
+
+        // 8. Regressing `status_updated_seq` (`5` -> `4`).
+        let mut regressed_status_seq = agent_tab.clone();
+        if let TabDetails::Agent(meta) = &mut regressed_status_seq.details {
+            meta.status_updated_seq = SeqNo::new(4);
+        }
+
+        // 9. Changing `status` (`Done` -> `Working`) without advancing `status_updated_seq` (`5`).
+        let mut unadvanced_status_seq = agent_tab.clone();
+        if let TabDetails::Agent(meta) = &mut unadvanced_status_seq.details {
+            meta.status = ActivityStatus::Working;
+        }
+
+        let invalid_events: Vec<(DaemonEvent, ReducerError)> = vec![
+            (
+                DaemonEvent::TabUpserted {
+                    tab: unknown_ws_tab,
+                },
+                ReducerError::WorkspaceNotFound {
+                    workspace_id: WorkspaceId::from_bytes([99; 16]),
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted { tab: moved_ws_tab },
+                ReducerError::ImmutableTabIdentityChanged {
+                    tab_id: agent_tab.tab_id,
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted {
+                    tab: altered_created_tab,
+                },
+                ReducerError::ImmutableTabIdentityChanged {
+                    tab_id: agent_tab.tab_id,
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted { tab: term_to_agent },
+                ReducerError::ImmutableTabIdentityChanged {
+                    tab_id: term_tab.tab_id,
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted { tab: agent_to_term },
+                ReducerError::ImmutableTabIdentityChanged {
+                    tab_id: agent_tab.tab_id,
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted {
+                    tab: swapped_harness,
+                },
+                ReducerError::ImmutableTabIdentityChanged {
+                    tab_id: agent_tab.tab_id,
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted {
+                    tab: decreased_prompts,
+                },
+                ReducerError::InvalidPromptCountProgression {
+                    tab_id: agent_tab.tab_id,
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted {
+                    tab: regressed_status_seq,
+                },
+                ReducerError::InvalidStatusSequenceProgression {
+                    tab_id: agent_tab.tab_id,
+                    previous: SeqNo::new(5),
+                    next: SeqNo::new(4),
+                },
+            ),
+            (
+                DaemonEvent::TabUpserted {
+                    tab: unadvanced_status_seq,
+                },
+                ReducerError::InvalidStatusSequenceProgression {
+                    tab_id: agent_tab.tab_id,
+                    previous: SeqNo::new(5),
+                    next: SeqNo::new(5),
+                },
+            ),
+            (
+                DaemonEvent::AgentUpdated {
+                    tab_id: term_tab.tab_id,
+                    updated_at_utc: ts(200)?,
+                    update: AgentUpdate::TurnFinished,
+                },
+                ReducerError::NotAnAgentTab {
+                    tab_id: term_tab.tab_id,
+                },
+            ),
+            (
+                DaemonEvent::AgentUpdated {
+                    tab_id: TabId::from_bytes([88; 16]),
+                    updated_at_utc: ts(200)?,
+                    update: AgentUpdate::TurnFinished,
+                },
+                ReducerError::TabNotFound {
+                    tab_id: TabId::from_bytes([88; 16]),
+                },
+            ),
+        ];
+
+        for (event, expected_err) in invalid_events {
+            assert_eq!(
+                replica.apply(SeqNo::new(6), &event),
+                Err(ProtocolError::Reducer(expected_err)),
+                "unexpected result for rejected event {event:?}"
+            );
+            assert_eq!(
+                replica, baseline,
+                "rejected event {event:?} mutated snapshot or sequence counter"
+            );
+        }
+        Ok(())
+    }
 }
