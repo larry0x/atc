@@ -1,4 +1,8 @@
-use clap::{Args, Parser, Subcommand};
+use {
+    crate::error::DaemonError,
+    clap::{Args, Parser, Subcommand},
+    std::process::ExitCode,
+};
 
 /// CLI flag carrying the serialized JSON launch specification passed to internal holder subcommands.
 pub const SPEC_JSON_FLAG: &str = "--spec-json";
@@ -41,24 +45,39 @@ pub struct SpecJsonArgs {
     pub spec_json: String,
 }
 
-/// Parses process arguments and dispatches the selected `atcd` subcommand.
-pub fn dispatch_cli_command() {
-    let parsed = AtcdCli::parse();
-    match parsed.into_command() {
+/// Executes a parsed [`AtcdCommand`], returning typed [`DaemonError`] on failure.
+pub fn run_cli_command(command: AtcdCommand) -> Result<(), DaemonError> {
+    match command {
         AtcdCommand::PtyChildExec(args) => {
-            if let Err(err) = crate::pty_holder::run_pty_child_exec_from_json(&args.spec_json) {
-                eprintln!("atcd pty-child-exec error: {err}");
-                std::process::exit(127);
-            }
+            crate::pty_holder::run_pty_child_exec_from_json(&args.spec_json)
         },
         AtcdCommand::PtyHolder(args) => {
-            if let Err(err) = crate::pty_holder::run_pty_holder_from_spec_json(&args.spec_json) {
-                eprintln!("atcd pty-holder error: {err}");
-                std::process::exit(1);
-            }
+            crate::pty_holder::run_pty_holder_from_spec_json(&args.spec_json)
         },
         AtcdCommand::Serve => {
             // TODO(PR 2.7): wire async `atcd serve` coordinator runtime.
+            Ok(())
+        },
+    }
+}
+
+/// Parses process arguments, executes the selected command, prints any failure via `Display`
+/// to `stderr`, and returns an [`ExitCode`] so destructors run cleanly.
+pub fn dispatch_cli_command() -> ExitCode {
+    dispatch_parsed_command(AtcdCli::parse().into_command())
+}
+
+fn dispatch_parsed_command(command: AtcdCommand) -> ExitCode {
+    let (label, failure_code) = match &command {
+        AtcdCommand::PtyChildExec(_) => ("pty-child-exec", ExitCode::from(127)),
+        AtcdCommand::PtyHolder(_) => ("pty-holder", ExitCode::FAILURE),
+        AtcdCommand::Serve => ("serve", ExitCode::FAILURE),
+    };
+    match run_cli_command(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("atcd {label} error: {err}");
+            failure_code
         },
     }
 }
@@ -114,5 +133,25 @@ mod tests {
         assert!(AtcdCli::try_parse_from(["atcd", "unknown-subcommand"]).is_err());
         assert!(AtcdCli::try_parse_from(["atcd", "pty-holder"]).is_err());
         assert!(AtcdCli::try_parse_from(["atcd", "pty-child-exec"]).is_err());
+    }
+
+    #[test]
+    fn dispatch_returns_typed_exit_codes_for_success_and_subcommand_errors() {
+        assert_eq!(
+            dispatch_parsed_command(AtcdCommand::Serve),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            dispatch_parsed_command(AtcdCommand::PtyChildExec(SpecJsonArgs {
+                spec_json: "not-json".to_owned(),
+            })),
+            ExitCode::from(127)
+        );
+        assert_eq!(
+            dispatch_parsed_command(AtcdCommand::PtyHolder(SpecJsonArgs {
+                spec_json: "not-json".to_owned(),
+            })),
+            ExitCode::FAILURE
+        );
     }
 }

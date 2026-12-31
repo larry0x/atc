@@ -8,6 +8,6 @@
     )
 )]
 
-fn main() {
-    atcd::cli::dispatch_cli_command();
+fn main() -> std::process::ExitCode {
+    atcd::cli::dispatch_cli_command()
 }
