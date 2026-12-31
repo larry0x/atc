@@ -15,6 +15,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod fd_util;
+pub mod holder_client;
 pub mod holder_ipc;
 pub mod paths;
 pub mod pty_flow;
