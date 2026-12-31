@@ -1,9 +1,10 @@
 use {
     atc_protocol::{
-        BootId, ClientControl, DaemonEvent, FrameDecoder, HarnessKind, HomeSubPath,
-        MAX_FRAME_PAYLOAD_LEN, MachineName, PROTOCOL_VERSION, RequestId, RequestOp, ResponseBody,
-        RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl, ServerFrame, TabId, WorkspaceId,
-        encode_client_control, encode_terminal_ack, encode_terminal_input,
+        BootId, ClientControl, DaemonEvent, ExactPathStatus, FrameDecoder, HarnessKind,
+        HomeSubPath, MAX_FRAME_PAYLOAD_LEN, MachineName, MatchedDirEntry, PROTOCOL_VERSION,
+        RequestId, RequestOp, ResponseBody, RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl,
+        ServerFrame, TabId, WorkspaceId, encode_client_control, encode_terminal_ack,
+        encode_terminal_input,
     },
     atcd::{
         config::{AtcdConfig, HarnessesConfig, ListenConfig, TcpListenTarget},
@@ -2816,6 +2817,262 @@ async fn shutdown_reclaims_sigstop_paused_pre_readiness_holder_and_releases_lock
     let replacement = DaemonServer::bind(paths, cfg, opts)?;
     drop(replacement);
 
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn match_workspace_paths_completes_folders_tracks_open_workspaces_and_never_mutates_disk()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("match-ws")?;
+    let home = root.join("home");
+    let outside = root.join("outside");
+    fs::create_dir_all(home.join("projects/alpha"))?;
+    fs::create_dir_all(home.join("projects/alpine"))?;
+    fs::create_dir_all(home.join("projects/beta"))?;
+    fs::create_dir_all(&outside)?;
+    fs::write(home.join("projects/readme.md"), b"doc")?;
+    symlink(
+        home.join("projects/alpha"),
+        home.join("projects/alpha_link"),
+    )?;
+    symlink(&outside, home.join("projects/al_escape"))?;
+    symlink(&outside, home.join("escape_root"))?;
+
+    let paths = AtcdPaths::from_roots(home.clone(), root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("match-box")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let opts = ServeOptions {
+        boot_id_override: Some(BootId::try_new("boot-match-test")?),
+        ..ServeOptions::default()
+    };
+
+    let server = DaemonServer::bind(paths, cfg, opts)?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = connect_unix(&sock_path).await?;
+    let (_, mut replica) = client.handshake_and_subscribe(RequestId::new(1)).await?;
+
+    // Open `projects/alpha` as a workspace.
+    let ws_id = create_workspace_via_client(
+        &mut client,
+        &mut replica,
+        RequestId::new(2),
+        "projects/alpha",
+    )
+    .await?;
+
+    // 1. Exact path on opened workspace and its in-home symlink alias both classify as `AlreadyOpened`.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::MatchWorkspacePaths {
+                sub_prefix: "projects/alpha".to_owned(),
+            },
+        })
+        .await?;
+    let resp_open = client
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing MatchWorkspacePaths response")?;
+    match resp_open {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::WorkspacePathMatches(matched)),
+        } if id == RequestId::new(3) => {
+            assert_eq!(matched.normalized_sub_path.as_str(), "projects/alpha");
+            assert_eq!(matched.exact_status, ExactPathStatus::AlreadyOpened);
+            assert_eq!(matched.matches, vec![MatchedDirEntry {
+                sub_path: HomeSubPath::try_new("projects/alpha_link")?,
+                already_opened: true,
+            }]);
+        },
+        other => return Err(format!("unexpected MatchWorkspacePaths response: {other:?}").into()),
+    }
+
+    // 2. Partial prefix returns `NewFolder`, omits escaping symlinks and files, marks open alias.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(4),
+            op: RequestOp::MatchWorkspacePaths {
+                sub_prefix: "projects/al".to_owned(),
+            },
+        })
+        .await?;
+    let resp_prefix = client
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing prefix MatchWorkspacePaths response")?;
+    match resp_prefix {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::WorkspacePathMatches(matched)),
+        } if id == RequestId::new(4) => {
+            assert_eq!(matched.normalized_sub_path.as_str(), "projects/al");
+            assert_eq!(matched.exact_status, ExactPathStatus::NewFolder);
+            assert_eq!(matched.matches, vec![
+                MatchedDirEntry {
+                    sub_path: HomeSubPath::try_new("projects/alpha")?,
+                    already_opened: true,
+                },
+                MatchedDirEntry {
+                    sub_path: HomeSubPath::try_new("projects/alpha_link")?,
+                    already_opened: true,
+                },
+                MatchedDirEntry {
+                    sub_path: HomeSubPath::try_new("projects/alpine")?,
+                    already_opened: false,
+                },
+            ]);
+        },
+        other => return Err(format!("unexpected prefix response: {other:?}").into()),
+    }
+
+    // 3. Regular file reports `NotADirectory`; missing nested folder reports `NewFolder` without creating it.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(5),
+            op: RequestOp::MatchWorkspacePaths {
+                sub_prefix: "projects/readme.md".to_owned(),
+            },
+        })
+        .await?;
+    let resp_file = client
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing file MatchWorkspacePaths response")?;
+    assert!(matches!(
+        resp_file,
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::WorkspacePathMatches(ref m)),
+        } if id == RequestId::new(5)
+            && m.exact_status == ExactPathStatus::NotADirectory
+            && m.matches.is_empty()
+    ));
+
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(6),
+            op: RequestOp::MatchWorkspacePaths {
+                sub_prefix: "never_created/sub".to_owned(),
+            },
+        })
+        .await?;
+    let resp_new = client
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing NewFolder response")?;
+    assert!(matches!(
+        resp_new,
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::WorkspacePathMatches(ref m)),
+        } if id == RequestId::new(6)
+            && m.exact_status == ExactPathStatus::NewFolder
+            && m.matches.is_empty()
+    ));
+    assert!(
+        !home.join("never_created").exists(),
+        "MatchWorkspacePaths must never create missing directories"
+    );
+
+    // 4. Invalid prefixes and escaping symlinks return `RpcErrorCode::InvalidPath`.
+    for (req_num, bad_prefix) in [
+        (7_u64, "../outside"),
+        (8_u64, "/etc"),
+        (9_u64, "escape_root/child"),
+    ] {
+        client
+            .send_control(&ClientControl::Request {
+                id: RequestId::new(req_num),
+                op: RequestOp::MatchWorkspacePaths {
+                    sub_prefix: bad_prefix.to_owned(),
+                },
+            })
+            .await?;
+        let resp_err = client
+            .next_control(Duration::from_secs(2))
+            .await?
+            .ok_or("missing InvalidPath response")?;
+        assert!(matches!(
+            resp_err,
+            ServerControl::Response {
+                id,
+                result: Err(ref err),
+            } if id == RequestId::new(req_num) && err.code == RpcErrorCode::InvalidPath
+        ));
+    }
+    assert!(!outside.join("child").exists());
+
+    // 5. Closing the workspace transitions `projects/alpha` back to `ExistingDirectory` and
+    //    succeeds cleanly even on a half-closed client connection.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(10),
+            op: RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+        })
+        .await?;
+    // Drain WorkspaceRemoved event + Ack response.
+    let _ = client.next_control(Duration::from_secs(2)).await?;
+    let _ = client.next_control(Duration::from_secs(2)).await?;
+
+    let mut half_closed = connect_unix(&sock_path).await?;
+    half_closed
+        .send_control(&ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: None,
+        })
+        .await?;
+    half_closed
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(11),
+            op: RequestOp::MatchWorkspacePaths {
+                sub_prefix: "projects/alpha_link".to_owned(),
+            },
+        })
+        .await?;
+    half_closed.shutdown_write().await?;
+
+    let _hello = half_closed
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing Hello on half-closed client")?;
+    let resp_after_close = half_closed
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing MatchWorkspacePaths response on half-closed client")?;
+    assert!(matches!(
+        resp_after_close,
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::WorkspacePathMatches(ref m)),
+        } if id == RequestId::new(11)
+            && m.exact_status == ExactPathStatus::ExistingDirectory
+    ));
+    assert_eq!(
+        half_closed.next_control(Duration::from_secs(2)).await?,
+        None
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
     fs::remove_dir_all(&root)?;
     Ok(())
 }
