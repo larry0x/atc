@@ -10,6 +10,12 @@ pub const MAX_TERMINAL_TITLE_CHARS: usize = 256;
 const MAX_CSI_SEQ_BUF_LEN: usize = 128;
 const MAX_OSC_QUERY_BUF_LEN: usize = 4_096;
 
+/// Upper bound on bytes [`ReplaySanitizer`] can emit in a single step plus finalization
+/// (at most one buffered `MAX_OSC_QUERY_BUF_LEN` sequence, its terminator/re-dispatched byte,
+/// and [`EXITED_REPLAY_RESET_SUFFIX`]).
+pub const MAX_REPLAY_SANITIZER_BURST_BYTES: usize =
+    MAX_OSC_QUERY_BUF_LEN + 4 + EXITED_REPLAY_RESET_SUFFIX.len();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SanitizerState {
     Ground,

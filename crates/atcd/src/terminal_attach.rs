@@ -278,9 +278,10 @@ impl TerminalSubscription {
     ///   without consuming bytes; otherwise stops advancing raw bytes as soon as `queued_bytes`
     ///   reaches `in_memory_queue_cap_bytes` (leaving remaining raw bytes in [`SpillState::Ready`]
     ///   for the next refill). Live-region refill strictly keeps `queued_len() <= in_memory_queue_cap_bytes`;
-    ///   historical refill stops immediately once `queued_len() >= in_memory_queue_cap_bytes`
-    ///   (a single buffered multi-byte non-query escape sequence released by [`ReplaySanitizer`]
-    ///   at its terminator may transiently overshoot very small caps by at most that one sequence).
+    ///   historical refill stops immediately once `queued_len() >= in_memory_queue_cap_bytes`, so
+    ///   `queued_len() <= in_memory_queue_cap_bytes + MAX_REPLAY_SANITIZER_BURST_BYTES` holds
+    ///   unconditionally (moving already-buffered escape bytes out of `ReplaySanitizer` without
+    ///   increasing net memory or risking deadlock on small caps).
     /// - Bytes with raw offset $o < o_{\text{san}}$ are sanitized through [`ReplaySanitizer`].
     /// - Crossing $o_{\text{san}}$ finalizes [`ReplaySanitizer`] (appending
     ///   [`EXITED_REPLAY_RESET_SUFFIX`] if `child_exited_at_attach` is `true`).
@@ -902,10 +903,18 @@ mod tests {
                         let start = usize::try_from(off).expect("fits usize");
                         let available_on_disk = historical.len() + live_pushed;
                         // Deliberately pass the full available disk slice (often exceeding
-                        // `queue_cap`) to verify `ingest_ring_slice` enforces the queue cap.
+                        // `queue_cap`) to verify `ingest_ring_slice` enforces the queue cap:
+                        // strictly `<= queue_cap` for live refill and strictly
+                        // `<= queue_cap + MAX_REPLAY_SANITIZER_BURST_BYTES` during historical refill.
                         sub.ingest_ring_slice(off, &disk_ring[start..available_on_disk]);
                         if off >= o_san {
                             prop_assert!(sub.queued_len() <= queue_cap);
+                        } else {
+                            prop_assert!(
+                                sub.queued_len()
+                                    <= queue_cap
+                                        + crate::terminal_stream::MAX_REPLAY_SANITIZER_BURST_BYTES
+                            );
                         }
                     }
                 } else if let Some(dl) = sub.next_backoff_deadline() {
