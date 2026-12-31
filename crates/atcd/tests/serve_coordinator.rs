@@ -2716,3 +2716,106 @@ async fn close_terminal_tab_remains_retryable_after_sqlite_delete_failure()
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn shutdown_reclaims_sigstop_paused_pre_readiness_holder_and_releases_lock()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("pre-ready-stop")?;
+    let home = root.join("home");
+    fs::create_dir_all(&home)?;
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+
+    let pid_file = root.join("pre-ready.pid");
+    let paused_holder = root.join("paused-pre-ready.sh");
+    // Emits its PID to `pid_file` and never prints a readiness JSON line to stdout.
+    write_executable_script(
+        &paused_holder,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\nwhile :; do sleep 1; done\n",
+            pid_file.display()
+        ),
+    )?;
+
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("pre-ready-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let mut opts = terminal_serve_options("boot-pre-ready", &[])?;
+    opts.atcd_executable_override = Some(paused_holder);
+    // Deliberately long readiness timeout so shutdown must cancel immediately without waiting.
+    opts.terminal_readiness_timeout = Duration::from_secs(30);
+
+    let server = DaemonServer::bind(paths.clone(), cfg.clone(), opts.clone())?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = connect_unix(&sock_path).await?;
+    let (_, mut replica) = client.handshake_and_subscribe(RequestId::new(1)).await?;
+    let ws_id =
+        create_workspace_via_client(&mut client, &mut replica, RequestId::new(2), "pre-ready-ws")
+            .await?;
+
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::CreateTerminalTab {
+                workspace_id: ws_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 640,
+                pixel_h: 480,
+            },
+        })
+        .await?;
+
+    let dl = Instant::now() + Duration::from_secs(3);
+    let pre_ready_pid: i32 = loop {
+        if let Ok(raw) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for pre-readiness holder PID"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Pause the pre-readiness child with SIGSTOP and NEVER resume it from the test.
+    kill(Pid::from_raw(pre_ready_pid), Signal::SIGSTOP)?;
+    assert!(wait_until_pid_stopped(pre_ready_pid, Duration::from_secs(2)).await);
+
+    // Daemon shutdown must cancel readiness waiting promptly, resume/terminate/reap the paused
+    // child, unlink `atcd.sock`, and release `atcd.lock` so a replacement daemon can bind.
+    let shutdown_started = Instant::now();
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(4), server_task).await???;
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(4),
+        "daemon shutdown hung on SIGSTOP-paused pre-readiness holder"
+    );
+    assert!(
+        wait_for_process_exit(pre_ready_pid, Duration::from_secs(3)).await,
+        "SIGSTOP-paused pre-readiness holder {pre_ready_pid} was not terminated on shutdown"
+    );
+    assert!(!sock_path.exists());
+
+    // Replacement daemon must acquire `atcd.lock` and bind `atcd.sock` cleanly right away.
+    let replacement = DaemonServer::bind(paths, cfg, opts)?;
+    drop(replacement);
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

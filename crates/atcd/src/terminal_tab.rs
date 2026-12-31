@@ -22,10 +22,10 @@ use {
         fs,
         io::ErrorKind,
         path::{Path, PathBuf},
-        process::Child,
         time::Instant,
     },
     tokio::{
+        process::Child,
         sync::{mpsc, oneshot},
         task::JoinSet,
     },
@@ -74,7 +74,7 @@ pub enum TerminalTabPhase {
     /// Detached `pty-holder` spawn and initial handshake are in flight; no SQLite row exists yet.
     Creating(CreatingTerminalTab),
     /// Tab is persisted in SQLite, visible in `DaemonSnapshot`, and supervised asynchronously.
-    Active(ActiveTerminalTab),
+    Active(Box<ActiveTerminalTab>),
     /// `CloseTerminalTab` teardown (`SIGCONT`, `Shutdown`, fallback escalation, artifact removal)
     /// is in flight; SQLite row remains until teardown completes.
     Closing(ClosingTerminalTab),
@@ -1310,9 +1310,14 @@ pub async fn terminate_holder_and_cleanup(
         }
     }
 
-    // Step 3: Wait briefly for holder exit/reaping; escalate SIGCONT+SIGTERM -> SIGKILL if needed.
-    let mut holder_exited =
-        wait_for_holder_exit(holder_pid, &mut spawned_child, Duration::from_millis(200)).await;
+    // Step 3: Wait briefly for holder exit/reaping when `Shutdown` succeeded; otherwise escalate
+    // SIGCONT+SIGTERM -> SIGKILL immediately so an abandoned pre-readiness process cannot finish
+    // launching a child shell during an idle wait window.
+    let mut holder_exited = if clean_shutdown_completed {
+        wait_for_holder_exit(holder_pid, &mut spawned_child, Duration::from_millis(200)).await
+    } else {
+        wait_for_holder_exit(holder_pid, &mut spawned_child, Duration::ZERO).await
+    };
 
     if !holder_exited {
         clean_shutdown_completed = false;
@@ -1329,7 +1334,7 @@ pub async fn terminate_holder_and_cleanup(
         if let Some(hpid) = holder_pid {
             send_signal_ignore_esrch(hpid, Signal::SIGKILL);
         } else if let Some(child) = &mut spawned_child
-            && let Err(err) = child.kill()
+            && let Err(err) = child.start_kill()
         {
             tracing::debug!(tab_id = %tab_id, %err, "fallback kill on spawned pty-holder failed");
         }
@@ -1358,21 +1363,15 @@ pub async fn terminate_holder_and_cleanup(
     }
 
     // Step 5: Reap direct child handle if still attached and remove on-disk artifacts.
-    if let Some(mut child) = spawned_child.take()
-        && let Err(err) = tokio::task::spawn_blocking(move || match child.try_wait() {
+    if let Some(mut child) = spawned_child.take() {
+        match child.try_wait() {
             Ok(Some(_)) => {},
             _ => {
-                if let Err(kill_err) = child.kill() {
-                    tracing::debug!(%kill_err, "final SIGKILL on spawned pty-holder failed");
-                }
-                if let Err(wait_err) = child.wait() {
-                    tracing::debug!(%wait_err, "final wait on spawned pty-holder failed");
+                if let Err(kill_err) = child.kill().await {
+                    tracing::debug!(tab_id = %tab_id, %kill_err, "final SIGKILL+wait on spawned pty-holder failed");
                 }
             },
-        })
-        .await
-    {
-        tracing::debug!(tab_id = %tab_id, %err, "final reap task for spawned pty-holder failed");
+        }
     }
 
     remove_file_if_not_symlink(&holder_socket_path);

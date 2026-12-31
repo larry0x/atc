@@ -40,10 +40,19 @@ use {
         process::{Child, Command, Stdio},
         time::Instant,
     },
+    tokio::{
+        io::{AsyncBufReadExt, BufReader as TokioBufReader},
+        process::{Child as TokioChild, Command as TokioCommand},
+        sync::watch,
+    },
 };
 
 /// Default `2`-second grace window after `SIGHUP` before escalating to `SIGTERM` / `SIGKILL` (`docs/spec.md` Section `3.4`).
 pub const DEFAULT_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default upper bound waiting for a newly spawned `atcd pty-holder` subprocess to emit its
+/// startup readiness JSON line before cancelling and reclaiming the child process.
+pub const DEFAULT_HOLDER_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SIGTERM_ESCALATION_WAIT: Duration = Duration::from_millis(250);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -171,6 +180,220 @@ fn is_executable_regular_file(path: &Path) -> bool {
 pub struct SpawnedPtyHolder {
     pub holder_pid: HolderPid,
     pub child: Child,
+}
+
+/// Async handle returned by [`spawn_pty_holder_async`] pairing the validated [`HolderPid`],
+/// optional `shell_pid` reported in the readiness handshake, and [`tokio::process::Child`] handle.
+#[derive(Debug)]
+pub struct AsyncSpawnedPtyHolder {
+    pub holder_pid: HolderPid,
+    pub shell_pid: Option<u32>,
+    pub child: TokioChild,
+}
+
+/// Failure returned by [`spawn_pty_holder_async`] preserving ownership of any still-live spawned
+/// [`tokio::process::Child`] and its PID so the caller can resume, terminate, and reap it safely
+/// across readiness timeouts or daemon shutdown.
+#[derive(Debug)]
+pub struct AsyncHolderSpawnError {
+    pub error: DaemonError,
+    pub spawned_pid: Option<HolderPid>,
+    pub child: Option<TokioChild>,
+}
+
+/// Spawns a detached `atcd pty-holder` subprocess asynchronously via `tokio::process::Command`
+/// and awaits its startup readiness JSON line bounded by `readiness_timeout` and interruptible
+/// immediately when `shutdown_rx` signals `true`.
+///
+/// Never blocks a `spawn_blocking` thread on `read_line`: if the child is paused before emitting
+/// its readiness line, cancellation or timeout returns `Err(AsyncHolderSpawnError)` carrying
+/// ownership of `child` and `spawned_pid` so the caller can resume, terminate, and reap it cleanly.
+pub async fn spawn_pty_holder_async(
+    atcd_executable: &Path,
+    spec: &PtyHolderLaunchSpec,
+    readiness_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<AsyncSpawnedPtyHolder, Box<AsyncHolderSpawnError>> {
+    if *shutdown_rx.borrow() {
+        return Err(Box::new(AsyncHolderSpawnError {
+            error: DaemonError::HolderStartupFailed {
+                tab_id: spec.tab_id,
+                detail: "daemon is shutting down".to_owned(),
+            },
+            spawned_pid: None,
+            child: None,
+        }));
+    }
+
+    let spec_json = serde_json::to_string(spec).map_err(|source| {
+        Box::new(AsyncHolderSpawnError {
+            error: DaemonError::Json {
+                context: "serializing PtyHolderLaunchSpec",
+                source,
+            },
+            spawned_pid: None,
+            child: None,
+        })
+    })?;
+
+    let mut cmd = TokioCommand::new(atcd_executable);
+    cmd.args(["pty-holder", SPEC_JSON_FLAG, &spec_json])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().map_err(|source| {
+        Box::new(AsyncHolderSpawnError {
+            error: DaemonError::HolderStartupFailed {
+                tab_id: spec.tab_id,
+                detail: format!("failed to spawn pty-holder process: {source}"),
+            },
+            spawned_pid: None,
+            child: None,
+        })
+    })?;
+
+    let spawned_pid = child
+        .id()
+        .and_then(|raw| i32::try_from(raw).ok())
+        .and_then(|raw| HolderPid::try_new(raw).ok());
+
+    let Some(stdout) = child.stdout.take() else {
+        return Err(Box::new(AsyncHolderSpawnError {
+            error: DaemonError::HolderStartupFailed {
+                tab_id: spec.tab_id,
+                detail: "missing piped stdout on spawned pty-holder".to_owned(),
+            },
+            spawned_pid,
+            child: Some(child),
+        }));
+    };
+
+    let mut reader = TokioBufReader::new(stdout);
+    let deadline = tokio::time::Instant::now() + readiness_timeout;
+    let mut json_line: Option<String> = None;
+    let mut line_buf = String::new();
+
+    for _ in 0..16 {
+        line_buf.clear();
+        let read_step = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|&stopped| stopped) => {
+                drop(reader);
+                return Err(Box::new(AsyncHolderSpawnError {
+                    error: DaemonError::HolderStartupFailed {
+                        tab_id: spec.tab_id,
+                        detail: "daemon is shutting down".to_owned(),
+                    },
+                    spawned_pid,
+                    child: Some(child),
+                }));
+            }
+            res = tokio::time::timeout_at(deadline, reader.read_line(&mut line_buf)) => res,
+        };
+
+        match read_step {
+            Ok(Ok(0)) => break,
+            Ok(Ok(_)) => {
+                let trimmed = line_buf.trim();
+                if trimmed.starts_with('{') {
+                    json_line = Some(trimmed.to_owned());
+                    break;
+                }
+            },
+            Ok(Err(source)) => {
+                drop(reader);
+                return Err(Box::new(AsyncHolderSpawnError {
+                    error: DaemonError::HolderStartupFailed {
+                        tab_id: spec.tab_id,
+                        detail: format!("reading readiness pipe failed: {source}"),
+                    },
+                    spawned_pid,
+                    child: Some(child),
+                }));
+            },
+            Err(_) => {
+                drop(reader);
+                return Err(Box::new(AsyncHolderSpawnError {
+                    error: DaemonError::HolderStartupFailed {
+                        tab_id: spec.tab_id,
+                        detail: format!(
+                            "timed out waiting {} ms for pty-holder startup readiness handshake",
+                            readiness_timeout.as_millis()
+                        ),
+                    },
+                    spawned_pid,
+                    child: Some(child),
+                }));
+            },
+        }
+    }
+    drop(reader);
+
+    let Some(trimmed_json) = json_line else {
+        return Err(Box::new(AsyncHolderSpawnError {
+            error: DaemonError::HolderStartupFailed {
+                tab_id: spec.tab_id,
+                detail: "pty-holder exited before readiness handshake".to_owned(),
+            },
+            spawned_pid,
+            child: Some(child),
+        }));
+    };
+
+    let parsed: StartupReadinessLine = match serde_json::from_str(&trimmed_json) {
+        Ok(parsed) => parsed,
+        Err(source) => {
+            return Err(Box::new(AsyncHolderSpawnError {
+                error: DaemonError::HolderStartupFailed {
+                    tab_id: spec.tab_id,
+                    detail: format!("invalid readiness JSON '{trimmed_json}': {source}"),
+                },
+                spawned_pid,
+                child: Some(child),
+            }));
+        },
+    };
+
+    if !parsed.ok {
+        return Err(Box::new(AsyncHolderSpawnError {
+            error: DaemonError::HolderStartupFailed {
+                tab_id: spec.tab_id,
+                detail: parsed
+                    .error
+                    .unwrap_or_else(|| "unknown pty-holder startup error".to_owned()),
+            },
+            spawned_pid,
+            child: Some(child),
+        }));
+    }
+
+    let Some(raw_pid) = parsed.holder_pid else {
+        return Err(Box::new(AsyncHolderSpawnError {
+            error: DaemonError::HolderStartupFailed {
+                tab_id: spec.tab_id,
+                detail: "readiness handshake omitted holder_pid".to_owned(),
+            },
+            spawned_pid,
+            child: Some(child),
+        }));
+    };
+    let holder_pid = match HolderPid::try_new(raw_pid) {
+        Ok(pid) => pid,
+        Err(error) => {
+            return Err(Box::new(AsyncHolderSpawnError {
+                error,
+                spawned_pid,
+                child: Some(child),
+            }));
+        },
+    };
+
+    Ok(AsyncSpawnedPtyHolder {
+        holder_pid,
+        shell_pid: parsed.shell_pid,
+        child,
+    })
 }
 
 /// Spawns a detached `atcd pty-holder` subprocess using `atcd_executable` (`["pty-holder", "--spec-json", ...]`)
@@ -335,7 +558,12 @@ pub fn run_pty_holder_process(spec: PtyHolderLaunchSpec) -> Result<(), DaemonErr
                 shell_pid: Some(holder.shell_pid),
                 error: None,
             };
-            write_readiness_and_detach_stdio(&ready)?;
+            if let Err(err) = write_readiness_and_detach_stdio(&ready) {
+                if let Err(sd_err) = holder.perform_shutdown_with_grace(Duration::ZERO) {
+                    tracing::debug!(%sd_err, "pty-holder shutdown after readiness write error failed");
+                }
+                return Err(err);
+            }
             holder.run_event_loop()
         },
         Err(err) => {
@@ -637,6 +865,10 @@ impl InitializedHolder {
 
     fn perform_graceful_shutdown(&mut self) -> Result<(), DaemonError> {
         let grace = Duration::from_millis(self.spec.shutdown_grace_ms);
+        self.perform_shutdown_with_grace(grace)
+    }
+
+    fn perform_shutdown_with_grace(&mut self, grace: Duration) -> Result<(), DaemonError> {
         let code = self.shutdown_child_process_group(grace);
         cleanup_bound_socket_if_same_inode(
             &self.spec.holder_socket_path,

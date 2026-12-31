@@ -13,8 +13,9 @@ use {
         paths::AtcdPaths,
         pty_flow::HolderHello,
         pty_holder::{
+            AsyncSpawnedPtyHolder, DEFAULT_HOLDER_READINESS_TIMEOUT,
             DEFAULT_SHUTDOWN_GRACE_TIMEOUT, HolderShellCommand, PtyHolderLaunchSpec,
-            SpawnedPtyHolder, spawn_pty_holder,
+            spawn_pty_holder_async,
         },
         ring_log::{MAX_SEGMENT_PAYLOAD_LEN, RetainedScrollback, RingLog},
         rpc_dispatch::{
@@ -83,6 +84,7 @@ pub struct ServeOptions {
     pub atcd_executable_override: Option<PathBuf>,
     pub terminal_shell_override: Option<HolderShellCommand>,
     pub terminal_shutdown_grace: Duration,
+    pub terminal_readiness_timeout: Duration,
     pub terminal_max_segment_payload_len: usize,
     pub terminal_attach_config: TerminalAttachConfig,
     pub startup_reattach_timeout: Duration,
@@ -98,6 +100,7 @@ impl Default for ServeOptions {
             atcd_executable_override: None,
             terminal_shell_override: None,
             terminal_shutdown_grace: DEFAULT_SHUTDOWN_GRACE_TIMEOUT,
+            terminal_readiness_timeout: DEFAULT_HOLDER_READINESS_TIMEOUT,
             terminal_max_segment_payload_len: MAX_SEGMENT_PAYLOAD_LEN,
             terminal_attach_config: TerminalAttachConfig::default(),
             startup_reattach_timeout: STARTUP_REATTACH_DEADLINE,
@@ -174,7 +177,7 @@ struct CreateTabSpawnResult {
     tab_id: TabId,
     holder_socket_path: PathBuf,
     scrollback_dir: PathBuf,
-    outcome: Result<(SpawnedPtyHolder, HolderClient, HolderHello), RpcError>,
+    outcome: Result<(AsyncSpawnedPtyHolder, HolderClient, HolderHello), RpcError>,
 }
 
 /// Headless asynchronous `atcd serve` coordinator server.
@@ -668,7 +671,7 @@ impl DaemonServer {
                         None,
                         sup_tx,
                     );
-                    tabs.insert(tab_id, TerminalTabPhase::Active(active));
+                    tabs.insert(tab_id, TerminalTabPhase::Active(Box::new(active)));
                 },
                 StartupReattachOutcome::Deferred { tab } => {
                     let tab_id = tab.record.tab_id;
@@ -695,7 +698,7 @@ impl DaemonServer {
                         disk_end,
                         sup_tx,
                     );
-                    tabs.insert(tab_id, TerminalTabPhase::Active(active));
+                    tabs.insert(tab_id, TerminalTabPhase::Active(Box::new(active)));
                 },
             }
         }
@@ -1222,44 +1225,39 @@ impl DaemonServer {
                 );
 
                 let mut create_shutdown_rx = shutdown_rx.clone();
+                let readiness_timeout = self.options.terminal_readiness_timeout;
                 create_tab_tasks.spawn(async move {
                     let _permit = permit;
-                    if *create_shutdown_rx.borrow() {
-                        return CreateTabSpawnResult {
-                            tab_id,
-                            holder_socket_path,
-                            scrollback_dir,
-                            outcome: Err(RpcError::new(
-                                RpcErrorCode::IoError,
-                                "daemon is shutting down",
-                            )),
-                        };
-                    }
                     let spawn_socket = holder_socket_path.clone();
                     let spawn_scrollback = scrollback_dir.clone();
-                    let spawned = match tokio::task::spawn_blocking(move || {
-                        spawn_pty_holder(&atcd_executable, &spec)
-                    })
+                    let spawned = match spawn_pty_holder_async(
+                        &atcd_executable,
+                        &spec,
+                        readiness_timeout,
+                        &mut create_shutdown_rx,
+                    )
                     .await
                     {
-                        Ok(Ok(spawned)) => spawned,
-                        Ok(Err(err)) => {
+                        Ok(spawned) => spawned,
+                        Err(spawn_err) => {
+                            if spawn_err.spawned_pid.is_some() || spawn_err.child.is_some() {
+                                terminate_holder_and_cleanup(
+                                    tab_id,
+                                    spawn_socket,
+                                    spawn_scrollback,
+                                    spawn_err.spawned_pid,
+                                    None,
+                                    None,
+                                    spawn_err.child,
+                                    shutdown_grace,
+                                )
+                                .await;
+                            }
                             return CreateTabSpawnResult {
                                 tab_id,
                                 holder_socket_path,
                                 scrollback_dir,
-                                outcome: Err(map_daemon_error_to_rpc(&err)),
-                            };
-                        },
-                        Err(err) => {
-                            return CreateTabSpawnResult {
-                                tab_id,
-                                holder_socket_path,
-                                scrollback_dir,
-                                outcome: Err(RpcError::new(
-                                    RpcErrorCode::IoError,
-                                    &format!("pty-holder spawn task failed: {err}"),
-                                )),
+                                outcome: Err(map_daemon_error_to_rpc(&spawn_err.error)),
                             };
                         },
                     };
@@ -1270,7 +1268,7 @@ impl DaemonServer {
                             spawn_socket,
                             spawn_scrollback,
                             Some(spawned.holder_pid),
-                            None,
+                            spawned.shell_pid,
                             None,
                             Some(spawned.child),
                             shutdown_grace,
@@ -1345,7 +1343,7 @@ impl DaemonServer {
                                 spawn_socket,
                                 spawn_scrollback,
                                 Some(spawned.holder_pid),
-                                None,
+                                spawned.shell_pid,
                                 None,
                                 Some(spawned.child),
                                 shutdown_grace,
@@ -1628,12 +1626,12 @@ impl DaemonServer {
                                 coord_tx,
                                 ring_refill_tasks,
                             );
-                            tabs.insert(result.tab_id, TerminalTabPhase::Active(active));
+                            tabs.insert(result.tab_id, TerminalTabPhase::Active(Box::new(active)));
                             if !keep_client {
                                 disconnect_client(clients, tabs, client_id);
                             }
                         } else {
-                            tabs.insert(result.tab_id, TerminalTabPhase::Active(active));
+                            tabs.insert(result.tab_id, TerminalTabPhase::Active(Box::new(active)));
                         }
                     },
                     Err(rpc_err) => {
