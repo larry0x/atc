@@ -1376,3 +1376,192 @@ async fn daemon_serves_read_git_changes_and_read_git_diff_end_to_end()
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn read_git_diff_handles_diff_relative_staged_renames_symlinks_and_df_replacements()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("diff-edge-cases")?;
+    let git_env = GitEnv {
+        disable_system_config: true,
+        home: Some(root.join("fake_home")),
+        xdg_config_home: Some(root.join("fake_xdg")),
+        ..GitEnv::default()
+    };
+    let timeout = Duration::from_secs(5);
+
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("sub/replaced_dir"))?;
+    run_git_setup(&repo, &["init", "-b", "main"], &git_env)?;
+    // Enable `diff.relative = true` to verify `--no-relative` preserves repo-relative paths for
+    // staged renames inside subdirectory workspaces.
+    run_git_setup(&repo, &["config", "diff.relative", "true"], &git_env)?;
+
+    let rename_body = (1..=10)
+        .map(|i| format!("sub line {i} shared text for rename detection\n"))
+        .collect::<String>();
+    fs::write(repo.join("sub/old_name.rs"), &rename_body)?;
+    fs::write(repo.join("sub/old.txt"), "contents of old target\n")?;
+    fs::write(repo.join("sub/new.txt"), "contents of new target\n")?;
+    symlink("old.txt", repo.join("sub/tracked_link"))?;
+    fs::write(repo.join("sub/file_to_dir"), "original file content\n")?;
+    fs::write(
+        repo.join("sub/replaced_dir/child.txt"),
+        "child inside dir\n",
+    )?;
+    run_git_setup(&repo, &["add", "-A"], &git_env)?;
+    run_git_setup(&repo, &["commit", "-m", "initial"], &git_env)?;
+
+    // 1. Staged rename inside `sub/` with `diff.relative = true`.
+    run_git_setup(
+        &repo,
+        &["mv", "sub/old_name.rs", "sub/new_name.rs"],
+        &git_env,
+    )?;
+    let edited_rename = rename_body.replace(
+        "sub line 4 shared text for rename detection",
+        "sub line 4 edited in subdir",
+    );
+    fs::write(repo.join("sub/new_name.rs"), &edited_rename)?;
+    run_git_setup(&repo, &["add", "sub/new_name.rs"], &git_env)?;
+
+    // 2. Tracked contained symlink retargeted from `old.txt` -> `new.txt`.
+    fs::remove_file(repo.join("sub/tracked_link"))?;
+    symlink("new.txt", repo.join("sub/tracked_link"))?;
+
+    // 3. Tracked file replaced by a directory (`file_to_dir/`) and tracked directory replaced by a
+    //    regular file (`replaced_dir`).
+    fs::remove_file(repo.join("sub/file_to_dir"))?;
+    fs::create_dir_all(repo.join("sub/file_to_dir"))?;
+    fs::write(repo.join("sub/file_to_dir/nested.txt"), "nested\n")?;
+
+    fs::remove_dir_all(repo.join("sub/replaced_dir"))?;
+    fs::write(repo.join("sub/replaced_dir"), "now a regular file\n")?;
+
+    let sub_ws = canonical_ws(&repo.join("sub"))?;
+
+    // Verify staged rename diff under `diff.relative = true` diffs against `old_name.rs` rather
+    // than falling back to a full `/dev/null` addition.
+    let sub_rename_diff = read_git_diff(
+        &sub_ws,
+        DiffSection::Staged,
+        &RelFilePath::try_new("new_name.rs")?,
+        &git_env,
+        timeout,
+    )
+    .await
+    .map_err(|err| format!("subdir staged rename diff failed: {err:?}"))?;
+    assert_eq!(sub_rename_diff.old_label, "a/old_name.rs");
+    assert_eq!(sub_rename_diff.new_label, "b/new_name.rs");
+    assert!(!sub_rename_diff.is_binary);
+    assert_eq!(sub_rename_diff.hunks.len(), 1);
+    assert!(sub_rename_diff.hunks[0].lines.iter().any(|l| {
+        l.kind == DiffLineKind::Deletion
+            && l.content == "sub line 4 shared text for rename detection"
+    }));
+    assert!(sub_rename_diff.hunks[0].lines.iter().any(|l| {
+        l.kind == DiffLineKind::Addition && l.content == "sub line 4 edited in subdir"
+    }));
+
+    // Verify tracked contained symlink diff compares link target text (`old.txt` vs `new.txt`),
+    // NOT the file contents of `new.txt`.
+    let link_diff = read_git_diff(
+        &sub_ws,
+        DiffSection::Unstaged,
+        &RelFilePath::try_new("tracked_link")?,
+        &git_env,
+        timeout,
+    )
+    .await
+    .map_err(|err| format!("symlink diff failed: {err:?}"))?;
+    assert_eq!(link_diff.old_label, "a/tracked_link");
+    assert_eq!(link_diff.new_label, "b/tracked_link");
+    assert!(!link_diff.is_binary);
+    assert_eq!(link_diff.hunks.len(), 1);
+    assert!(
+        link_diff.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Deletion && l.content == "old.txt")
+    );
+    assert!(
+        link_diff.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Addition && l.content == "new.txt")
+    );
+
+    // Retarget to a dangling contained symlink: must compare target text (`old.txt` vs
+    // `missing_inside.txt`), NOT report a false deletion (`/dev/null`).
+    fs::remove_file(repo.join("sub/tracked_link"))?;
+    symlink("missing_inside.txt", repo.join("sub/tracked_link"))?;
+    let dangling_link_diff = read_git_diff(
+        &sub_ws,
+        DiffSection::Unstaged,
+        &RelFilePath::try_new("tracked_link")?,
+        &git_env,
+        timeout,
+    )
+    .await
+    .map_err(|err| format!("dangling symlink diff failed: {err:?}"))?;
+    assert_eq!(dangling_link_diff.old_label, "a/tracked_link");
+    assert_eq!(dangling_link_diff.new_label, "b/tracked_link");
+    assert!(
+        dangling_link_diff.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Deletion && l.content == "old.txt")
+    );
+    assert!(
+        dangling_link_diff.hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.kind == DiffLineKind::Addition && l.content == "missing_inside.txt")
+    );
+
+    // Verify tracked file replaced by directory opens as a deletion diff (`a/file_to_dir` -> `/dev/null`).
+    let file_to_dir_diff = read_git_diff(
+        &sub_ws,
+        DiffSection::Unstaged,
+        &RelFilePath::try_new("file_to_dir")?,
+        &git_env,
+        timeout,
+    )
+    .await
+    .map_err(|err| format!("file_to_dir replacement diff failed: {err:?}"))?;
+    assert_eq!(file_to_dir_diff.old_label, "a/file_to_dir");
+    assert_eq!(file_to_dir_diff.new_label, "/dev/null");
+    assert_eq!(file_to_dir_diff.hunks.len(), 1);
+    assert_eq!(
+        file_to_dir_diff.hunks[0].lines[0].kind,
+        DiffLineKind::Deletion
+    );
+    assert_eq!(
+        file_to_dir_diff.hunks[0].lines[0].content,
+        "original file content"
+    );
+
+    // Verify tracked directory replaced by regular file opens its child as a deletion diff.
+    let dir_to_file_diff = read_git_diff(
+        &sub_ws,
+        DiffSection::Unstaged,
+        &RelFilePath::try_new("replaced_dir/child.txt")?,
+        &git_env,
+        timeout,
+    )
+    .await
+    .map_err(|err| format!("dir_to_file replacement diff failed: {err:?}"))?;
+    assert_eq!(dir_to_file_diff.old_label, "a/replaced_dir/child.txt");
+    assert_eq!(dir_to_file_diff.new_label, "/dev/null");
+    assert_eq!(dir_to_file_diff.hunks.len(), 1);
+    assert_eq!(
+        dir_to_file_diff.hunks[0].lines[0].kind,
+        DiffLineKind::Deletion
+    );
+    assert_eq!(
+        dir_to_file_diff.hunks[0].lines[0].content,
+        "child inside dir"
+    );
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

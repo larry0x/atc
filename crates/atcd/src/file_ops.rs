@@ -21,7 +21,7 @@ use {
         io::{self, ErrorKind, Read, Write},
         os::{
             fd::{AsFd, BorrowedFd, OwnedFd},
-            unix::fs::PermissionsExt,
+            unix::{ffi::OsStrExt, fs::PermissionsExt},
         },
         path::{Component, Path, PathBuf},
         sync::{
@@ -281,12 +281,15 @@ pub fn read_workspace_file(
 /// `workspace_canon`, returning:
 /// - `Ok(None)` if `cancelled` becomes `true` before or during reading,
 /// - `Ok(Some(DiffBlob::Missing))` when `rel_path` (or an ancestor directory) does not exist on
-///   disk (for example, an unstaged working-tree deletion),
+///   disk, or was replaced by a directory/file mismatch (tracked file replaced by directory, or
+///   tracked directory replaced by a non-directory file),
 /// - `Ok(Some(DiffBlob::TooLarge { byte_len }))` when the file size exceeds
 ///   [`MAX_EDITABLE_FILE_LEN`] (`8` mebibytes), without buffering unbounded bytes,
-/// - `Ok(Some(DiffBlob::Bytes(bytes)))` for bounded contained regular files,
+/// - `Ok(Some(DiffBlob::Bytes(bytes)))` for bounded contained regular files **and** contained leaf
+///   symbolic links (returning the raw `readlink` target bytes matching Git's `120000` symlink
+///   blob representation, including dangling contained symlinks),
 /// - `Err(RpcError)` (notably [`RpcErrorCode::InvalidPath`]) for escaping symbolic links, symlink
-///   loops, directories, FIFOs, sockets, or devices.
+///   loops, FIFOs, sockets, or devices.
 pub fn read_workspace_file_diff_blob(
     workspace_canon: &CanonicalWorkspacePath,
     rel_path: &RelFilePath,
@@ -296,20 +299,181 @@ pub fn read_workspace_file_diff_blob(
         return Ok(None);
     }
 
-    let resolved = match resolve_contained_workspace_file(workspace_canon, rel_path) {
-        Ok(resolved) => resolved,
-        Err(err) if err.code == RpcErrorCode::NotFound => return Ok(Some(DiffBlob::Missing)),
-        Err(err) => return Err(err),
-    };
-
-    if resolved.byte_len > MAX_EDITABLE_FILE_LEN {
-        return Ok(Some(DiffBlob::TooLarge {
-            byte_len: resolved.byte_len,
-        }));
+    let root_canon = fs::canonicalize(workspace_canon.as_path())
+        .map_err(|err| map_io_error(&err, "resolving workspace root directory"))?;
+    if !root_canon.is_dir() {
+        return Err(RpcError::new(
+            RpcErrorCode::NotADirectory,
+            "workspace root is not a directory",
+        ));
     }
 
-    let mut file = File::from(resolved.file_fd);
-    let initial_cap = usize::try_from(resolved.byte_len).unwrap_or(0);
+    let root_fd = open(&root_canon, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| map_errno(err, "opening workspace root directory"))?;
+    let mut dir_stack: Vec<(String, OwnedFd)> = Vec::new();
+    let mut pending: VecDeque<PendingSegment> = rel_path
+        .segments()
+        .map(|seg| PendingSegment::Normal(seg.to_owned()))
+        .collect();
+    let mut symlink_hops: usize = 0;
+
+    while let Some(seg) = pending.pop_front() {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match seg {
+            PendingSegment::CurDir => continue,
+            PendingSegment::Parent => {
+                if dir_stack.pop().is_none() {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidPath,
+                        "symbolic link target escapes workspace root",
+                    ));
+                }
+                continue;
+            },
+            PendingSegment::Normal(name) => {
+                let is_leaf = pending.is_empty();
+                let current_fd: BorrowedFd<'_> = dir_stack
+                    .last()
+                    .map_or_else(|| root_fd.as_fd(), |(_, fd)| fd.as_fd());
+
+                if !is_leaf {
+                    match openat(current_fd, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty()) {
+                        Ok(child_fd) => {
+                            dir_stack.push((name, child_fd));
+                        },
+                        Err(Errno::ENOENT) => return Ok(Some(DiffBlob::Missing)),
+                        Err(Errno::ELOOP | Errno::ENOTDIR | Errno::EMLINK) => {
+                            match readlinkat(current_fd, name.as_str()) {
+                                Ok(raw_target) => {
+                                    symlink_hops += 1;
+                                    if symlink_hops > MAX_SYMLINK_HOPS {
+                                        return Err(RpcError::new(
+                                            RpcErrorCode::InvalidPath,
+                                            "symbolic link loop in workspace path",
+                                        ));
+                                    }
+                                    apply_symlink_target(
+                                        &root_canon,
+                                        &mut dir_stack,
+                                        &mut pending,
+                                        Path::new(&raw_target),
+                                    )?;
+                                },
+                                Err(Errno::EINVAL | Errno::ENOENT) => {
+                                    // Intermediate ancestor was deleted or replaced by a regular
+                                    // file (Git directory/file replacement deletion).
+                                    return Ok(Some(DiffBlob::Missing));
+                                },
+                                Err(err) => {
+                                    return Err(map_errno(
+                                        err,
+                                        "reading workspace directory symbolic link",
+                                    ));
+                                },
+                            }
+                        },
+                        Err(err) => {
+                            return Err(map_errno(err, "opening workspace directory segment"));
+                        },
+                    }
+                } else {
+                    match openat(
+                        current_fd,
+                        name.as_str(),
+                        FILE_OPEN_READ_FLAGS,
+                        Mode::empty(),
+                    ) {
+                        Ok(file_fd) => {
+                            return read_open_diff_file_fd(file_fd, cancelled);
+                        },
+                        Err(Errno::ENOENT | Errno::EISDIR) => {
+                            return Ok(Some(DiffBlob::Missing));
+                        },
+                        Err(Errno::ELOOP | Errno::EMLINK) => {
+                            // Leaf is a symbolic link: Git stores the raw `readlink` target text
+                            // as its `120000` blob, not the target file's bytes. Still verify the
+                            // link target stays strictly inside `workspace_canon` and is not a
+                            // symlink loop before returning its target bytes.
+                            let raw_target = match readlinkat(current_fd, name.as_str()) {
+                                Ok(target) => target,
+                                Err(Errno::ENOENT) => return Ok(Some(DiffBlob::Missing)),
+                                Err(err) => {
+                                    return Err(map_errno(
+                                        err,
+                                        "reading workspace file symbolic link",
+                                    ));
+                                },
+                            };
+                            let target_bytes = raw_target.as_os_str().as_bytes().to_vec();
+                            symlink_hops += 1;
+                            if symlink_hops > MAX_SYMLINK_HOPS {
+                                return Err(RpcError::new(
+                                    RpcErrorCode::InvalidPath,
+                                    "symbolic link loop in workspace path",
+                                ));
+                            }
+                            apply_symlink_target(
+                                &root_canon,
+                                &mut dir_stack,
+                                &mut pending,
+                                Path::new(&raw_target),
+                            )?;
+                            verify_remaining_segments_contained(
+                                &root_canon,
+                                &root_fd,
+                                dir_stack,
+                                pending,
+                                symlink_hops,
+                            )?;
+                            let byte_len = u64::try_from(target_bytes.len()).unwrap_or(u64::MAX);
+                            if byte_len > MAX_EDITABLE_FILE_LEN {
+                                return Ok(Some(DiffBlob::TooLarge { byte_len }));
+                            }
+                            return Ok(Some(DiffBlob::Bytes(target_bytes)));
+                        },
+                        Err(err) => {
+                            return Err(map_leaf_open_errno(err, "opening workspace file"));
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    Ok(Some(DiffBlob::Missing))
+}
+
+fn read_open_diff_file_fd(
+    file_fd: OwnedFd,
+    cancelled: &AtomicBool,
+) -> Result<Option<DiffBlob>, RpcError> {
+    let st = fstat(&file_fd).map_err(|err| map_errno(err, "inspecting workspace file metadata"))?;
+    let file_type = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+    if file_type == SFlag::S_IFDIR {
+        // Tracked file was replaced on disk by a directory (Git lists the file as deleted).
+        return Ok(Some(DiffBlob::Missing));
+    }
+    if file_type != SFlag::S_IFREG {
+        return Err(RpcError::new(
+            RpcErrorCode::InvalidPath,
+            "workspace path is not a regular file",
+        ));
+    }
+
+    let byte_len = u64::try_from(st.st_size).map_err(|_| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            "workspace file reported negative size",
+        )
+    })?;
+    if byte_len > MAX_EDITABLE_FILE_LEN {
+        return Ok(Some(DiffBlob::TooLarge { byte_len }));
+    }
+
+    let mut file = File::from(file_fd);
+    let initial_cap = usize::try_from(byte_len).unwrap_or(0);
     let mut bytes = Vec::with_capacity(initial_cap);
     let mut chunk = [0u8; STREAM_HASH_CHUNK_LEN];
     let max_read = usize::try_from(MAX_EDITABLE_FILE_LEN).unwrap_or(usize::MAX);
@@ -358,13 +522,20 @@ pub fn verify_workspace_path_no_escaping_symlink(
 
     let root_fd = open(&root_canon, DIR_OPEN_FLAGS, Mode::empty())
         .map_err(|err| map_errno(err, "opening workspace root directory"))?;
-    let mut dir_stack: Vec<(String, OwnedFd)> = Vec::new();
-    let mut pending: VecDeque<PendingSegment> = rel_path
+    let pending: VecDeque<PendingSegment> = rel_path
         .segments()
         .map(|seg| PendingSegment::Normal(seg.to_owned()))
         .collect();
-    let mut symlink_hops: usize = 0;
+    verify_remaining_segments_contained(&root_canon, &root_fd, Vec::new(), pending, 0)
+}
 
+fn verify_remaining_segments_contained(
+    root_canon: &Path,
+    root_fd: &OwnedFd,
+    mut dir_stack: Vec<(String, OwnedFd)>,
+    mut pending: VecDeque<PendingSegment>,
+    mut symlink_hops: usize,
+) -> Result<(), RpcError> {
     while let Some(seg) = pending.pop_front() {
         match seg {
             PendingSegment::CurDir => continue,
@@ -388,7 +559,12 @@ pub fn verify_workspace_path_no_escaping_symlink(
                         Ok(child_fd) => {
                             dir_stack.push((name, child_fd));
                         },
-                        Err(Errno::ENOENT) => return Ok(()),
+                        Err(Errno::ENOENT) => {
+                            return verify_dangling_tail_depth(
+                                dir_stack.len().saturating_add(1),
+                                &pending,
+                            );
+                        },
                         Err(Errno::ELOOP | Errno::ENOTDIR | Errno::EMLINK) => {
                             match readlinkat(current_fd, name.as_str()) {
                                 Ok(raw_target) => {
@@ -400,13 +576,19 @@ pub fn verify_workspace_path_no_escaping_symlink(
                                         ));
                                     }
                                     apply_symlink_target(
-                                        &root_canon,
+                                        root_canon,
                                         &mut dir_stack,
                                         &mut pending,
                                         Path::new(&raw_target),
                                     )?;
                                 },
-                                Err(Errno::EINVAL | Errno::ENOENT) => return Ok(()),
+                                Err(Errno::EINVAL) => return Ok(()),
+                                Err(Errno::ENOENT) => {
+                                    return verify_dangling_tail_depth(
+                                        dir_stack.len().saturating_add(1),
+                                        &pending,
+                                    );
+                                },
                                 Err(err) => {
                                     return Err(map_errno(
                                         err,
@@ -430,7 +612,7 @@ pub fn verify_workspace_path_no_escaping_symlink(
                                 ));
                             }
                             apply_symlink_target(
-                                &root_canon,
+                                root_canon,
                                 &mut dir_stack,
                                 &mut pending,
                                 Path::new(&raw_target),
@@ -446,6 +628,29 @@ pub fn verify_workspace_path_no_escaping_symlink(
         }
     }
 
+    Ok(())
+}
+
+/// Rejects dangling symbolic-link tails whose `..` segments would climb above the workspace root
+/// (for example `nonexistent/../../outside`).
+fn verify_dangling_tail_depth(
+    mut depth: usize,
+    pending: &VecDeque<PendingSegment>,
+) -> Result<(), RpcError> {
+    for seg in pending {
+        match seg {
+            PendingSegment::CurDir => {},
+            PendingSegment::Normal(_) => depth = depth.saturating_add(1),
+            PendingSegment::Parent => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::InvalidPath,
+                        "symbolic link target escapes workspace root",
+                    )
+                })?;
+            },
+        }
+    }
     Ok(())
 }
 

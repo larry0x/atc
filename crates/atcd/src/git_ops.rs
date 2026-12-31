@@ -849,9 +849,12 @@ async fn resolve_staged_diff_sides(
         &[
             "-c",
             "diff.renames=true",
+            "-c",
+            "diff.relative=false",
             "diff",
             "--cached",
             "-M",
+            "--no-relative",
             "--no-abbrev",
             "--raw",
             "-z",
