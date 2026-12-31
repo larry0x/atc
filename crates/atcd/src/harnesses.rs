@@ -67,7 +67,8 @@ pub fn list_harness_availability(harnesses: &HarnessesConfig) -> Vec<HarnessAvai
 
 /// Pure executable resolver matching POSIX `execvp` rules:
 /// - If `configured` contains `'/'`, resolves directly (joining relative paths onto `cwd`).
-/// - Otherwise searches each directory in `path_env` in order.
+/// - Otherwise searches each `':'`-separated entry in `path_env` in order, resolving empty `PATH`
+///   segments (`""`, leading `":"`, trailing `":"`, or `"::"`) and relative segments against `cwd`.
 pub fn resolve_executable_in_path(
     configured: &str,
     path_env: Option<&OsStr>,
@@ -90,10 +91,14 @@ pub fn resolve_executable_in_path(
 
     let path_os = path_env?;
     for dir in std::env::split_paths(path_os) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(configured);
+        let base_dir = if dir.as_os_str().is_empty() {
+            cwd?.to_path_buf()
+        } else if dir.is_relative() {
+            cwd?.join(dir)
+        } else {
+            dir
+        };
+        let candidate = base_dir.join(configured);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
@@ -274,6 +279,31 @@ mod tests {
                 Some(&path_env),
                 Some(Path::new("/work")),
                 allow
+            ),
+            Some(PathBuf::from("/work/local/bin/opencode"))
+        );
+
+        // POSIX empty `PATH` segments (`""`, `":/usr/bin"`, `"/usr/bin:"`, `"/usr/bin::/bin"`)
+        // and relative `PATH` segments (`"local/bin"`) resolve against `cwd`.
+        let allow_cwd_tool = |p: &Path| p == Path::new("/work/agy");
+        for raw_path in ["", ":/usr/bin", "/usr/bin:", "/usr/bin::/bin"] {
+            assert_eq!(
+                resolve_executable_in_path(
+                    "agy",
+                    Some(OsStr::new(raw_path)),
+                    Some(Path::new("/work")),
+                    allow_cwd_tool,
+                ),
+                Some(PathBuf::from("/work/agy")),
+                "failed POSIX empty PATH segment resolution for PATH={raw_path:?}"
+            );
+        }
+        assert_eq!(
+            resolve_executable_in_path(
+                "opencode",
+                Some(OsStr::new("local/bin:/usr/bin")),
+                Some(Path::new("/work")),
+                allow,
             ),
             Some(PathBuf::from("/work/local/bin/opencode"))
         );

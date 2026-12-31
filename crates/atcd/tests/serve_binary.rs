@@ -169,17 +169,20 @@ impl E2eClient {
         }
     }
 
-    fn wait_for_output_marker(
+    fn wait_for_extracted_marker(
         &mut self,
         tab_id: TabId,
-        marker: &[u8],
-    ) -> Result<(), Box<dyn core::error::Error>> {
+        prefix: &str,
+        suffix: &str,
+    ) -> Result<String, Box<dyn core::error::Error>> {
         let deadline = Instant::now() + IO_TIMEOUT;
-        while !self
-            .outputs
-            .get(&tab_id)
-            .is_some_and(|b| b.windows(marker.len()).any(|w| w == marker))
-        {
+        loop {
+            if let Some(buf) = self.outputs.get(&tab_id) {
+                let text = String::from_utf8_lossy(buf);
+                if let Some(val) = extract_between(&text, prefix, suffix) {
+                    return Ok(val.to_owned());
+                }
+            }
             if Instant::now() >= deadline {
                 let got = self
                     .outputs
@@ -187,8 +190,7 @@ impl E2eClient {
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_default();
                 return Err(format!(
-                    "timed out waiting for marker {:?}; received so far: {got:?}",
-                    String::from_utf8_lossy(marker)
+                    "timed out waiting for marker pair {prefix:?}..{suffix:?}; received so far: {got:?}"
                 )
                 .into());
             }
@@ -214,7 +216,6 @@ impl E2eClient {
                 other => return Err(format!("unexpected frame while streaming: {other:?}").into()),
             }
         }
-        Ok(())
     }
 }
 
@@ -371,23 +372,9 @@ fn real_atcd_binary_survives_sigkill_restart_streams_multi_client_and_recovers_s
         data: b"stty -echo\nk=SHPID_A; printf '\\n%s=%s:END\\n' \"$k\" \"$$\"\n(while [ ! -f .daemon-killed ]; do sleep 0.02; done; printf '\\033]2;survived-sigkill\\007\\nWHILE_DEAD_%s:END\\n' \"$$\" && touch .done) &\n".to_vec(),
     })?;
 
-    unix_client.wait_for_output_marker(tab_id, b"SHPID_A=")?;
-    tcp_client.wait_for_output_marker(tab_id, b"SHPID_A=")?;
-    // Ensure trailing `:END` after `SHPID_A=` is present on `unix_client`.
-    while extract_between(
-        &String::from_utf8_lossy(&unix_client.outputs[&tab_id]),
-        "SHPID_A=",
-        ":END",
-    )
-    .is_none()
-    {
-        unix_client.wait_for_output_marker(tab_id, b":END")?;
-    }
-
-    let first_out = String::from_utf8_lossy(&unix_client.outputs[&tab_id]);
-    let sh_pid_a = extract_between(&first_out, "SHPID_A=", ":END")
-        .expect("SHPID_A")
-        .to_owned();
+    let sh_pid_a = unix_client.wait_for_extracted_marker(tab_id, "SHPID_A=", ":END")?;
+    let tcp_pid_a = tcp_client.wait_for_extracted_marker(tab_id, "SHPID_A=", ":END")?;
+    assert_eq!(sh_pid_a, tcp_pid_a);
 
     for (s, ev) in tcp_client.events.drain(..) {
         tcp_replica.apply(s, &ev)?;
@@ -436,45 +423,13 @@ fn real_atcd_binary_survives_sigkill_restart_streams_multi_client_and_recovers_s
         tab_id,
         data: b"k=SHPID_B; printf '\\n%s=%s:END\\n' \"$k\" \"$$\"\n".to_vec(),
     })?;
-    reconnect_client.wait_for_output_marker(tab_id, b"SHPID_B=")?;
-    // Ensure the `:END` suffix after `SHPID_B=` has also arrived.
-    let deadline_b = Instant::now() + IO_TIMEOUT;
-    while extract_between(
-        &String::from_utf8_lossy(&reconnect_client.outputs[&tab_id]),
-        "SHPID_B=",
-        ":END",
-    )
-    .is_none()
-    {
-        assert!(
-            Instant::now() < deadline_b,
-            "timed out waiting for SHPID_B=:END"
-        );
-        if let ServerFrame::TerminalOutput {
-            tab_id: tid,
-            stream_offset,
-            data,
-        } = reconnect_client.recv()?
-        {
-            let end = stream_offset + (data.len() as u64);
-            reconnect_client
-                .outputs
-                .entry(tid)
-                .or_default()
-                .extend_from_slice(&data);
-            reconnect_client.send(&ClientFrame::TerminalAck {
-                tab_id: tid,
-                consumed_offset: end,
-            })?;
-        }
-    }
+    let sh_pid_b = reconnect_client.wait_for_extracted_marker(tab_id, "SHPID_B=", ":END")?;
 
     let full_text = String::from_utf8_lossy(&reconnect_client.outputs[&tab_id]);
     assert!(
         full_text.contains(&format!("WHILE_DEAD_{sh_pid_a}:END")),
         "missing offline scrollback in replay: {full_text}"
     );
-    let sh_pid_b = extract_between(&full_text, "SHPID_B=", ":END").expect("SHPID_B");
     assert_eq!(sh_pid_a, sh_pid_b);
 
     // Read `holder_pid` from `state.db` before stopping `daemon_2` so we can terminate the

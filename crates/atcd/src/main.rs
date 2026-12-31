@@ -3,6 +3,7 @@
 
 //! Headless session daemon (`atcd`) binary crate.
 
+mod async_pool;
 mod boot_id;
 mod cli;
 mod client_conn;

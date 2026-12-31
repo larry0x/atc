@@ -10,7 +10,7 @@ use {
     core::time::Duration,
     nix::fcntl::{FcntlArg, FdFlag, fcntl},
     std::{
-        collections::{BTreeMap, VecDeque},
+        collections::{BTreeMap, BTreeSet, VecDeque},
         io::{ErrorKind, Read, Write},
         net::TcpStream,
         os::{
@@ -105,13 +105,6 @@ pub enum HandshakePhase {
     Ready,
 }
 
-/// Outcome of reading and decoding incoming wire bytes on one [`ClientConnection`].
-#[derive(Debug)]
-pub struct ClientReadBatch {
-    pub frames: Vec<ClientFrame>,
-    pub budget_exhausted: bool,
-}
-
 /// Multiplexed non-blocking client connection speaking `atc-protocol` (`0x01`–`0x04`).
 ///
 /// Priority scheduling guarantees that `0x01` JSON control frames (`Hello`, `Response`, `Event`)
@@ -127,6 +120,7 @@ pub struct ClientConnection {
     out_buf: VecDeque<u8>,
     subscriptions: BTreeMap<TabId, TerminalSubscription>,
     rr_last_tab: Option<TabId>,
+    blocked_on_input_tabs: BTreeSet<TabId>,
     read_closed: bool,
     write_broken: bool,
     protocol_error: bool,
@@ -144,6 +138,7 @@ impl ClientConnection {
             out_buf: VecDeque::new(),
             subscriptions: BTreeMap::new(),
             rr_last_tab: None,
+            blocked_on_input_tabs: BTreeSet::new(),
             read_closed: false,
             write_broken: false,
             protocol_error: false,
@@ -171,13 +166,43 @@ impl ClientConnection {
         self.protocol_error = true;
     }
 
+    pub const fn has_protocol_error(&self) -> bool {
+        self.protocol_error
+    }
+
+    pub fn is_input_backpressured(&self) -> bool {
+        !self.blocked_on_input_tabs.is_empty()
+    }
+
+    pub fn add_input_backpressure(&mut self, tab_id: TabId) {
+        if !self.read_closed {
+            self.blocked_on_input_tabs.insert(tab_id);
+        }
+    }
+
+    pub fn remove_input_backpressure(&mut self, tab_id: TabId) -> bool {
+        self.blocked_on_input_tabs.remove(&tab_id)
+    }
+
+    /// Returns `true` when unconsumed bytes already sit in `decoder` while the client is not paused,
+    /// requiring an immediate decode pass without waiting for a fresh OS `POLLIN` readiness edge.
+    pub fn has_unpaused_buffered_input(&self) -> bool {
+        !self.protocol_error
+            && !self.write_broken
+            && !self.is_input_backpressured()
+            && self.decoder.buffered_len() > 0
+    }
+
     #[cfg(test)]
     pub const fn is_read_closed(&self) -> bool {
         self.read_closed
     }
 
     pub fn wants_pollin(&self) -> bool {
-        !self.read_closed && !self.protocol_error && !self.write_broken
+        !self.read_closed
+            && !self.protocol_error
+            && !self.write_broken
+            && !self.is_input_backpressured()
     }
 
     pub fn wants_pollout(&self) -> bool {
@@ -280,99 +305,71 @@ impl ClientConnection {
         }
     }
 
-    /// Reads up to `max_chunks` non-blocking socket slices and decodes up to `max_frames` [`ClientFrame`]s.
-    pub fn read_frames(&mut self, max_chunks: usize, max_frames: usize) -> ClientReadBatch {
-        let mut frames = Vec::new();
-        if self.protocol_error || max_frames == 0 {
-            return ClientReadBatch {
-                frames,
-                budget_exhausted: false,
-            };
+    /// Decodes the next single [`ClientFrame`] from `decoder`, reading at most `*remaining_read_chunks`
+    /// non-blocking `16`-KiB socket slices until either one complete frame is decoded, the socket
+    /// returns `WouldBlock` / `EOF`, or `*remaining_read_chunks` reaches `0`.
+    ///
+    /// Decoding one frame at a time ensures that when a `0x03` `TerminalInput` frame triggers
+    /// per-tab input backpressure, subsequent frames stay untouched in `decoder` and the OS socket
+    /// receive buffer with zero dropped bytes.
+    pub fn poll_next_frame(&mut self, remaining_read_chunks: &mut usize) -> Option<ClientFrame> {
+        if self.protocol_error || self.is_input_backpressured() {
+            return None;
         }
 
-        if !self.decode_buffered_frames(&mut frames, max_frames) {
-            return ClientReadBatch {
-                frames,
-                budget_exhausted: false,
-            };
-        }
-        if frames.len() >= max_frames {
-            return ClientReadBatch {
-                frames,
-                budget_exhausted: true,
-            };
+        match self.decoder.decode_client_frame() {
+            Ok(Some(frame)) => return Some(frame),
+            Ok(None) => {},
+            Err(_) => {
+                self.protocol_error = true;
+                return None;
+            },
         }
 
         let mut scratch = [0_u8; CLIENT_READ_SCRATCH_LEN];
-        let mut chunks_read = 0_usize;
-        let mut budget_exhausted = false;
-
-        while !self.read_closed && chunks_read < max_chunks && frames.len() < max_frames {
+        while !self.read_closed && *remaining_read_chunks > 0 {
             match self.transport.read(&mut scratch) {
                 Ok(0) => {
                     self.read_closed = true;
-                    // Discard active terminal streaming subscriptions upon peer write-half EOF
-                    // while retaining queued `0x01` control responses until flushed.
                     self.subscriptions.clear();
                     self.rr_last_tab = None;
+                    self.blocked_on_input_tabs.clear();
                     if self.decoder.buffered_len() > 0 {
-                        // Truncated partial frame at EOF is a framing error.
                         self.protocol_error = true;
                     } else {
                         self.half_close_deadline = Some(Instant::now() + HALF_CLOSE_FLUSH_TIMEOUT);
                     }
-                    break;
+                    return None;
                 },
                 Ok(n) => {
-                    chunks_read += 1;
+                    *remaining_read_chunks -= 1;
                     self.decoder.extend_from_slice(&scratch[..n]);
-                    if !self.decode_buffered_frames(&mut frames, max_frames) {
-                        return ClientReadBatch {
-                            frames,
-                            budget_exhausted: false,
-                        };
-                    }
-                    if self.decoder.buffered_len()
-                        > MAX_FRAME_PAYLOAD_LEN + FRAME_HEADER_LEN + CLIENT_READ_SCRATCH_LEN
-                    {
-                        self.protocol_error = true;
-                        return ClientReadBatch {
-                            frames,
-                            budget_exhausted: false,
-                        };
-                    }
-                    if chunks_read == max_chunks || frames.len() == max_frames {
-                        budget_exhausted = true;
+                    match self.decoder.decode_client_frame() {
+                        Ok(Some(frame)) => return Some(frame),
+                        Ok(None) => {
+                            if self.decoder.buffered_len()
+                                > MAX_FRAME_PAYLOAD_LEN + FRAME_HEADER_LEN + CLIENT_READ_SCRATCH_LEN
+                            {
+                                self.protocol_error = true;
+                                return None;
+                            }
+                        },
+                        Err(_) => {
+                            self.protocol_error = true;
+                            return None;
+                        },
                     }
                 },
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return None,
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
                     self.read_closed = true;
                     self.write_broken = true;
-                    break;
+                    return None;
                 },
             }
         }
-
-        ClientReadBatch {
-            frames,
-            budget_exhausted,
-        }
-    }
-
-    fn decode_buffered_frames(&mut self, out: &mut Vec<ClientFrame>, max_frames: usize) -> bool {
-        while out.len() < max_frames {
-            match self.decoder.decode_client_frame() {
-                Ok(Some(frame)) => out.push(frame),
-                Ok(None) => return true,
-                Err(_) => {
-                    self.protocol_error = true;
-                    return false;
-                },
-            }
-        }
-        true
+        None
     }
 
     /// Flushes high-priority `0x01` control frames followed by round-robin `0x02` terminal chunks
@@ -579,8 +576,10 @@ mod tests {
         client_sock.write_all(&hello_wire)?;
         client_sock.shutdown(std::net::Shutdown::Write)?;
 
-        let batch = conn.read_frames(8, 16);
-        assert_eq!(batch.frames.len(), 1);
+        let mut rem_chunks = 8_usize;
+        let first_decoded = conn.poll_next_frame(&mut rem_chunks);
+        assert!(first_decoded.is_some());
+        assert_eq!(conn.poll_next_frame(&mut rem_chunks), None);
         assert!(conn.is_read_closed());
         assert!(!conn.protocol_error);
         Ok(())
