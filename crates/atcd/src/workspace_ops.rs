@@ -19,21 +19,21 @@ use {
 };
 
 #[cfg(target_os = "linux")]
-const DIR_OPEN_FLAGS: OFlag = OFlag::O_PATH
+pub(crate) const DIR_OPEN_FLAGS: OFlag = OFlag::O_PATH
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_CLOEXEC);
 
 #[cfg(target_os = "macos")]
-const DIR_OPEN_FLAGS: OFlag = OFlag::O_SEARCH
+pub(crate) const DIR_OPEN_FLAGS: OFlag = OFlag::O_SEARCH
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_CLOEXEC);
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const DIR_OPEN_FLAGS: OFlag = OFlag::O_RDONLY
+pub(crate) const DIR_OPEN_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_CLOEXEC);
 
-const DIR_NOFOLLOW_FLAGS: OFlag = DIR_OPEN_FLAGS.union(OFlag::O_NOFOLLOW);
+pub(crate) const DIR_NOFOLLOW_FLAGS: OFlag = DIR_OPEN_FLAGS.union(OFlag::O_NOFOLLOW);
 const DEFAULT_DIR_MODE: Mode = Mode::from_bits_truncate(0o777);
 /// Minimum serialized JSON byte length of one [`MatchedDirEntry`] excluding `sub_path` bytes:
 /// `{"sub_path":"","already_opened":true}` (`37` bytes).
@@ -635,7 +635,7 @@ fn map_errno(err: Errno, context: &str) -> RpcError {
     RpcError::new(code, &format!("{context}: {err}"))
 }
 
-fn lexical_resolve_link(parent_canon: &Path, raw_target: &Path) -> PathBuf {
+pub(crate) fn lexical_resolve_link(parent_canon: &Path, raw_target: &Path) -> PathBuf {
     let base = if raw_target.is_absolute() {
         raw_target.to_path_buf()
     } else {

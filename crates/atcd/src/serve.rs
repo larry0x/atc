@@ -8,6 +8,7 @@ use {
         config::{AtcdConfig, load_atcd_config},
         error::DaemonError,
         fd_util::set_fd_cloexec,
+        file_ops::{FileWriteLocks, read_workspace_file, write_workspace_file},
         harnesses::{DEFAULT_VERSION_PROBE_TIMEOUT, list_harnesses, list_harnesses_with_env},
         holder_client::HolderClient,
         paths::AtcdPaths,
@@ -43,9 +44,9 @@ use {
         workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
     },
     atc_protocol::{
-        BootId, ClientControl, ClientFrame, DaemonEvent, HarnessAvailability, HomeSubPath,
-        PROTOCOL_VERSION, RequestId, ResponseBody, RpcError, RpcErrorCode, SeqNo,
-        SequencedSnapshot, ServerControl, TabDetails, TabId, WorkspacePathMatches,
+        BootId, ClientControl, ClientFrame, DaemonEvent, FileReadResult, HarnessAvailability,
+        HomeSubPath, PROTOCOL_VERSION, RequestId, ResponseBody, RpcError, RpcErrorCode, SeqNo,
+        SequencedSnapshot, ServerControl, TabDetails, TabId, WorkspacePathMatches, WriteFileResult,
     },
     core::{future::Future, time::Duration},
     std::{
@@ -158,6 +159,12 @@ enum AsyncRpcOutcome {
     ListHarnesses {
         harnesses: Vec<HarnessAvailability>,
     },
+    ReadFile {
+        result: Result<FileReadResult, RpcError>,
+    },
+    WriteFile {
+        result: Result<WriteFileResult, RpcError>,
+    },
 }
 
 enum CoordinatorEvent {
@@ -200,6 +207,7 @@ pub struct DaemonServer {
     reconciliation_report: BootReconciliationReport,
     store: StateStore,
     sequenced_snapshot: SequencedSnapshot,
+    file_write_locks: FileWriteLocks,
 }
 
 impl DaemonServer {
@@ -289,6 +297,7 @@ impl DaemonServer {
             reconciliation_report,
             store,
             sequenced_snapshot,
+            file_write_locks: FileWriteLocks::default(),
         })
     }
 
@@ -1593,6 +1602,149 @@ impl DaemonServer {
                     );
                 },
             },
+            RequestDispatch::AsyncReadFile {
+                workspace_id,
+                rel_path,
+            } => {
+                let workspace = match self.store.get_workspace(workspace_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(RpcError::new(
+                                RpcErrorCode::NotFound,
+                                &format!("workspace '{workspace_id}' not found"),
+                            )),
+                        );
+                        return;
+                    },
+                    Err(err) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(map_daemon_error_to_rpc(&err)),
+                        );
+                        return;
+                    },
+                };
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
+                    return;
+                };
+
+                let canonical_path = workspace.canonical_path;
+                let tx = coord_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let _permit = permit;
+                    let result = match tokio::task::spawn_blocking(move || {
+                        read_workspace_file(&canonical_path, &rel_path)
+                    })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => Err(RpcError::new(
+                            RpcErrorCode::IoError,
+                            &format!("ReadFile task failed: {err}"),
+                        )),
+                    };
+                    if let Err(err) = tx
+                        .send(CoordinatorEvent::AsyncRpcCompleted {
+                            client_id,
+                            request_id,
+                            outcome: AsyncRpcOutcome::ReadFile { result },
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            client_id = client_id.as_u64(),
+                            %err,
+                            "coordinator closed before ReadFile completion"
+                        );
+                    }
+                });
+            },
+            RequestDispatch::AsyncWriteFile {
+                workspace_id,
+                rel_path,
+                content,
+                expected_sha256,
+            } => {
+                let workspace = match self.store.get_workspace(workspace_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(RpcError::new(
+                                RpcErrorCode::NotFound,
+                                &format!("workspace '{workspace_id}' not found"),
+                            )),
+                        );
+                        return;
+                    },
+                    Err(err) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(map_daemon_error_to_rpc(&err)),
+                        );
+                        return;
+                    },
+                };
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
+                    return;
+                };
+
+                let canonical_path = workspace.canonical_path;
+                let locks = self.file_write_locks.clone();
+                let tx = coord_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let _permit = permit;
+                    let result = match tokio::task::spawn_blocking(move || {
+                        write_workspace_file(
+                            &canonical_path,
+                            &rel_path,
+                            &content,
+                            expected_sha256,
+                            &locks,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => Err(RpcError::new(
+                            RpcErrorCode::IoError,
+                            &format!("WriteFile task failed: {err}"),
+                        )),
+                    };
+                    if let Err(err) = tx
+                        .send(CoordinatorEvent::AsyncRpcCompleted {
+                            client_id,
+                            request_id,
+                            outcome: AsyncRpcOutcome::WriteFile { result },
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            client_id = client_id.as_u64(),
+                            %err,
+                            "coordinator closed before WriteFile completion"
+                        );
+                    }
+                });
+            },
             RequestDispatch::ImmediateError(rpc_err) => {
                 send_response(clients, tabs, client_id, request_id, Err(rpc_err));
             },
@@ -1999,6 +2151,24 @@ impl DaemonServer {
                     client_id,
                     request_id,
                     Ok(ResponseBody::Harnesses { harnesses }),
+                );
+            },
+            AsyncRpcOutcome::ReadFile { result } => {
+                send_response(
+                    clients,
+                    tabs,
+                    client_id,
+                    request_id,
+                    result.map(ResponseBody::FileRead),
+                );
+            },
+            AsyncRpcOutcome::WriteFile { result } => {
+                send_response(
+                    clients,
+                    tabs,
+                    client_id,
+                    request_id,
+                    result.map(ResponseBody::FileWritten),
                 );
             },
         }

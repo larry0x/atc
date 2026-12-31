@@ -16,6 +16,7 @@ pub mod client_conn;
 pub mod config;
 pub mod error;
 pub mod fd_util;
+pub mod file_ops;
 pub mod harnesses;
 pub mod holder_client;
 pub mod holder_ipc;
