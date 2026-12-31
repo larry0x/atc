@@ -7,18 +7,26 @@
 //! Per `docs/spec.md` Section `2.1`, the GPUI desktop client (`crates/atc`) must never depend on
 //! this crate; `atc` and `atcd` communicate strictly over `atc-protocol` sockets.
 
+pub mod async_pool;
 pub mod boot_id;
 pub mod cli;
+pub mod client_conn;
 pub mod config;
 pub mod error;
+pub mod harnesses;
 pub mod holder_ipc;
 pub mod paths;
 pub mod pty_flow;
 pub mod pty_holder;
 pub mod ring_log;
+mod rpc_dispatch;
+pub mod serve;
 pub mod store;
+pub mod terminal_attach;
 pub mod terminal_stream;
+pub mod terminal_tab;
 pub mod transport;
+pub mod workspace_ops;
 
 /// Dispatches a parsed [`cli::AtcdCommand`], returning `(exit_code, formatted_error)` on failure.
 pub fn dispatch_cli_command(command: cli::AtcdCommand) -> Result<(), (i32, String)> {
@@ -32,8 +40,7 @@ pub fn dispatch_cli_command(command: cli::AtcdCommand) -> Result<(), (i32, Strin
                 .map_err(|err| (1, format!("atcd pty-holder error: {err}")))
         },
         cli::AtcdCommand::Serve => {
-            // TODO(PR 2.4): wire `serve::run_serve_from_env()` coordinator event loop.
-            Ok(())
+            serve::run_serve_from_env().map_err(|err| (1, format!("atcd serve error: {err}")))
         },
     }
 }
