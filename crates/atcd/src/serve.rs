@@ -42,7 +42,7 @@ use {
             DaemonInstanceLock, bind_private_unix_listener_under_lock,
             bind_validated_tcp_listeners, validate_peer_ip, verify_peer_uid_value,
         },
-        tree_ops::read_workspace_tree,
+        tree_ops::read_workspace_tree_cancellable,
         workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
     },
     atc_protocol::{
@@ -1730,10 +1730,17 @@ impl DaemonServer {
                 let tx = coord_tx.clone();
                 rpc_tasks.spawn(async move {
                     let _permit = permit;
-                    let result = tokio::select! {
-                        biased;
-                        () = wait_until_aborted(&mut abort_rx) => return,
-                        res = read_workspace_tree(&canonical_path, &git_env, git_timeout) => res,
+                    let result = match read_workspace_tree_cancellable(
+                        &canonical_path,
+                        &git_env,
+                        git_timeout,
+                        wait_until_aborted(&mut abort_rx),
+                    )
+                    .await
+                    {
+                        Ok(Some(tree)) => Ok(tree),
+                        Ok(None) => return,
+                        Err(err) => Err(err),
                     };
                     if let Err(err) = tx
                         .send(CoordinatorEvent::AsyncRpcCompleted {

@@ -8,12 +8,22 @@ use {
         MAX_FRAME_PAYLOAD_LEN, RelFilePath, RequestId, ResponseBody, RpcError, RpcErrorCode,
         ServerControl, TreeEntry, TreeEntryKind, WorkspaceTree,
     },
-    core::time::Duration,
+    core::{future::Future, time::Duration},
+    nix::{
+        dir::{Dir, Type as DirEntryType},
+        errno::Errno,
+        fcntl::{AtFlags, OFlag},
+        sys::stat::{Mode, SFlag, fstatat},
+    },
     std::{
         collections::BTreeSet,
         fs,
         io::{self, ErrorKind},
-        path::{Path, PathBuf},
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     },
 };
 
@@ -24,6 +34,13 @@ const MIN_TREE_ENTRY_JSON_BYTES: usize = 50;
 /// Maximum stdout bytes captured from `git check-ignore --stdin -z` (`16` mebibytes).
 const MAX_CHECK_IGNORE_STDOUT_BYTES: usize = MAX_FRAME_PAYLOAD_LEN;
 
+/// Directory open flags guaranteeing every traversed directory is a real directory opened without
+/// following symbolic links and without leaking descriptors across `exec`.
+const WALK_DIR_FLAGS: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
+
 /// Walks `workspace_canon`, omitting `.git`, never following directory symbolic links (emitting
 /// symlinks as [`TreeEntryKind::Symlink`]), and marking entries matched by `.gitignore`,
 /// `.git/info/exclude`, worktree common excludes, and global gitignore with
@@ -33,61 +50,150 @@ pub async fn read_workspace_tree(
     git_env: &GitEnv,
     git_timeout: Duration,
 ) -> Result<WorkspaceTree, RpcError> {
-    read_workspace_tree_with_max_payload(
+    match read_workspace_tree_cancellable(
+        workspace_canon,
+        git_env,
+        git_timeout,
+        core::future::pending(),
+    )
+    .await?
+    {
+        Some(tree) => Ok(tree),
+        None => Err(RpcError::new(
+            RpcErrorCode::IoError,
+            "ReadWorkspaceTree cancelled unexpectedly",
+        )),
+    }
+}
+
+/// Cancellable variant of [`read_workspace_tree`] returning `Ok(None)` when `abort` resolves.
+///
+/// Guarantees that any in-flight `spawn_blocking` directory walk observes the cooperative
+/// cancellation flag and exits **before** this future resolves to `Ok(None)`, so caller
+/// concurrency permits remain held until blocking filesystem work has stopped.
+pub async fn read_workspace_tree_cancellable(
+    workspace_canon: &CanonicalWorkspacePath,
+    git_env: &GitEnv,
+    git_timeout: Duration,
+    abort: impl Future<Output = ()>,
+) -> Result<Option<WorkspaceTree>, RpcError> {
+    read_workspace_tree_cancellable_with_options(
         workspace_canon,
         git_env,
         git_timeout,
         MAX_FRAME_PAYLOAD_LEN,
+        abort,
+        |_, _| {},
     )
     .await
 }
 
-async fn read_workspace_tree_with_max_payload(
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+async fn read_workspace_tree_cancellable_with_options<F>(
     workspace_canon: &CanonicalWorkspacePath,
     git_env: &GitEnv,
     git_timeout: Duration,
     max_payload_bytes: usize,
-) -> Result<WorkspaceTree, RpcError> {
+    abort: impl Future<Output = ()>,
+    before_open_child_hook: F,
+) -> Result<Option<WorkspaceTree>, RpcError>
+where
+    F: FnMut(&RelFilePath, &AtomicBool) + Send + 'static,
+{
+    let mut abort = std::pin::pin!(abort);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+
     let root_for_walk = workspace_canon.clone();
-    let mut entries = tokio::task::spawn_blocking(move || {
-        walk_workspace_entries(&root_for_walk, max_payload_bytes)
-    })
-    .await
-    .map_err(|err| {
-        RpcError::new(
-            RpcErrorCode::IoError,
-            &format!("ReadWorkspaceTree walk task failed: {err}"),
+    let cancel_for_walk = Arc::clone(&cancelled);
+    let mut walk_handle = tokio::task::spawn_blocking(move || {
+        walk_workspace_entries_with_hook(
+            &root_for_walk,
+            max_payload_bytes,
+            &cancel_for_walk,
+            before_open_child_hook,
         )
-    })??;
+    });
+
+    let mut entries = tokio::select! {
+        biased;
+        () = &mut abort => {
+            cancelled.store(true, Ordering::Release);
+            walk_handle.abort();
+            // Wait for the blocking task to observe `cancelled` and exit before returning so the
+            // caller does not release its async RPC concurrency permit while the walk still runs.
+            if let Err(err) = walk_handle.await {
+                tracing::debug!(%err, "aborted ReadWorkspaceTree blocking walk exited");
+            }
+            return Ok(None);
+        },
+        join_res = &mut walk_handle => {
+            let walk_res = join_res.map_err(|err| {
+                RpcError::new(
+                    RpcErrorCode::IoError,
+                    &format!("ReadWorkspaceTree walk task failed: {err}"),
+                )
+            })?;
+            match walk_res? {
+                WalkOutcome::Entries(entries) => entries,
+                WalkOutcome::Cancelled => return Ok(None),
+            }
+        },
+    };
 
     if !entries.is_empty() {
-        let is_git_repo = match probe_git_context(workspace_canon, git_env, git_timeout).await {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(GitExecError::GitNotFound) => {
-                tracing::debug!(
-                    workspace = %workspace_canon,
-                    "git executable unavailable; returning WorkspaceTree with is_gitignored = false"
-                );
-                false
-            },
-            Err(err) => {
-                return Err(RpcError::new(
-                    RpcErrorCode::IoError,
-                    &format!("failed to probe Git repository context: {err}"),
-                ));
-            },
+        let git_phase = async {
+            let is_git_repo = match probe_git_context(workspace_canon, git_env, git_timeout).await {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(GitExecError::GitNotFound) => {
+                    tracing::debug!(
+                        workspace = %workspace_canon,
+                        "git executable unavailable; returning WorkspaceTree with is_gitignored = false"
+                    );
+                    false
+                },
+                Err(err) => {
+                    return Err(RpcError::new(
+                        RpcErrorCode::IoError,
+                        &format!("failed to probe Git repository context: {err}"),
+                    ));
+                },
+            };
+
+            if is_git_repo {
+                let ignored = query_git_ignored_paths(
+                    workspace_canon.as_path(),
+                    &entries,
+                    git_env,
+                    git_timeout,
+                )
+                .await?;
+                mark_gitignored_entries(&mut entries, &ignored);
+            }
+
+            Ok(())
         };
 
-        if is_git_repo {
-            let ignored =
-                query_git_ignored_paths(workspace_canon.as_path(), &entries, git_env, git_timeout)
-                    .await?;
-            mark_gitignored_entries(&mut entries, &ignored);
+        tokio::select! {
+            biased;
+            () = &mut abort => {
+                // Dropping `git_phase` drops any active `ProcessGroupChild`, killing the `git`
+                // process group immediately.
+                return Ok(None);
+            },
+            res = git_phase => res?,
         }
     }
 
-    ensure_tree_response_fits_frame(WorkspaceTree { entries }, max_payload_bytes)
+    ensure_tree_response_fits_frame(WorkspaceTree { entries }, max_payload_bytes).map(Some)
 }
 
 /// Pure helper marking every entry in `entries` whose path was reported by `git check-ignore`
@@ -104,10 +210,31 @@ pub fn mark_gitignored_entries(entries: &mut [TreeEntry], ignored: &BTreeSet<Rel
     }
 }
 
-fn walk_workspace_entries(
+enum WalkOutcome {
+    Entries(Vec<TreeEntry>),
+    Cancelled,
+}
+
+struct DirFrame {
+    dir: Dir,
+    /// Pending child subdirectories `(bare_name, child_rel_path, index_in_entries)` to be opened
+    /// lazily via `Dir::openat(&self.dir, bare_name, WALK_DIR_FLAGS, ...)`.
+    pending_subdirs: Vec<(String, RelFilePath, usize)>,
+}
+
+fn walk_workspace_entries_with_hook<F>(
     workspace_canon: &CanonicalWorkspacePath,
     max_payload_bytes: usize,
-) -> Result<Vec<TreeEntry>, RpcError> {
+    cancelled: &AtomicBool,
+    mut before_open_child_hook: F,
+) -> Result<WalkOutcome, RpcError>
+where
+    F: FnMut(&RelFilePath, &AtomicBool),
+{
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(WalkOutcome::Cancelled);
+    }
+
     let root_canon = fs::canonicalize(workspace_canon.as_path()).map_err(|err| {
         let code = match err.kind() {
             ErrorKind::NotFound => RpcErrorCode::NotFound,
@@ -117,105 +244,262 @@ fn walk_workspace_entries(
         };
         RpcError::new(code, &format!("resolving workspace root: {err}"))
     })?;
-    if !root_canon.is_dir() {
-        return Err(RpcError::new(
-            RpcErrorCode::NotADirectory,
-            "workspace root is not a directory",
-        ));
-    }
+    let root_dir = Dir::open(&root_canon, WALK_DIR_FLAGS, Mode::empty())
+        .map_err(|err| map_root_errno(err, "opening workspace root directory"))?;
 
     let mut entries: Vec<TreeEntry> = Vec::new();
     let mut lower_bound_json_bytes: usize = 0;
-    let mut stack: Vec<(PathBuf, Option<RelFilePath>)> = vec![(root_canon, None)];
 
-    while let Some((dir_path, dir_rel)) = stack.pop() {
-        let read_dir = match fs::read_dir(&dir_path) {
-            Ok(rd) => rd,
-            Err(err) => {
-                if dir_rel.is_none() {
-                    let code = if err.kind() == ErrorKind::PermissionDenied {
-                        RpcErrorCode::PermissionDenied
-                    } else {
-                        RpcErrorCode::IoError
-                    };
-                    return Err(RpcError::new(
-                        code,
-                        &format!("reading workspace root directory: {err}"),
-                    ));
+    let Some(root_frame) = scan_dir_frame(
+        root_dir,
+        None,
+        &mut entries,
+        &mut lower_bound_json_bytes,
+        max_payload_bytes,
+        cancelled,
+    )?
+    else {
+        return Ok(WalkOutcome::Cancelled);
+    };
+
+    let mut stack: Vec<DirFrame> = vec![root_frame];
+
+    while let Some(frame) = stack.last_mut() {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(WalkOutcome::Cancelled);
+        }
+
+        let Some((child_name, child_rel, entry_idx)) = frame.pending_subdirs.pop() else {
+            stack.pop();
+            continue;
+        };
+
+        before_open_child_hook(&child_rel, cancelled);
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(WalkOutcome::Cancelled);
+        }
+
+        match Dir::openat(
+            &frame.dir,
+            child_name.as_str(),
+            WALK_DIR_FLAGS,
+            Mode::empty(),
+        ) {
+            Ok(child_dir) => {
+                match scan_dir_frame(
+                    child_dir,
+                    Some(&child_rel),
+                    &mut entries,
+                    &mut lower_bound_json_bytes,
+                    max_payload_bytes,
+                    cancelled,
+                )? {
+                    Some(child_frame) => stack.push(child_frame),
+                    None => return Ok(WalkOutcome::Cancelled),
+                }
+            },
+            Err(Errno::ELOOP | Errno::EMLINK | Errno::ENOTDIR) => {
+                // A queued directory entry was concurrently swapped for a symbolic link or
+                // non-directory before `openat(..., O_NOFOLLOW | O_DIRECTORY)`. Never descend;
+                // refresh its reported kind via `fstatat(..., AT_SYMLINK_NOFOLLOW)` if still
+                // present.
+                if let Some(updated_kind) = classify_entry_via_fstatat(&frame.dir, &child_name) {
+                    entries[entry_idx].kind = updated_kind;
                 }
                 tracing::debug!(
-                    path = %dir_path.display(),
+                    path = %child_rel,
+                    "refusing to descend into concurrently swapped directory entry during ReadWorkspaceTree"
+                );
+            },
+            Err(err) => {
+                tracing::debug!(
+                    path = %child_rel,
                     %err,
                     "skipping unreadable subdirectory during ReadWorkspaceTree"
                 );
-                continue;
             },
-        };
-
-        for entry_res in read_dir {
-            let Ok(dir_entry) = entry_res else {
-                continue;
-            };
-            let os_name = dir_entry.file_name();
-            let Some(name) = os_name.to_str() else {
-                tracing::debug!(
-                    parent = %dir_path.display(),
-                    "skipping non-UTF-8 filename during ReadWorkspaceTree"
-                );
-                continue;
-            };
-
-            // Omit `.git` directories and worktree `.git` files everywhere in the workspace tree.
-            if name == ".git" {
-                continue;
-            }
-
-            let Ok(file_type) = dir_entry.file_type() else {
-                continue;
-            };
-            let kind = if file_type.is_symlink() {
-                TreeEntryKind::Symlink
-            } else if file_type.is_dir() {
-                TreeEntryKind::Directory
-            } else {
-                TreeEntryKind::File
-            };
-
-            let child_rel_raw = match &dir_rel {
-                Some(parent) => format!("{parent}/{name}"),
-                None => name.to_owned(),
-            };
-            let Ok(rel_path) = RelFilePath::try_new(&child_rel_raw) else {
-                continue;
-            };
-
-            let entry_min_bytes = MIN_TREE_ENTRY_JSON_BYTES
-                .saturating_add(rel_path.as_str().len())
-                .saturating_add(usize::from(!entries.is_empty()));
-            lower_bound_json_bytes = lower_bound_json_bytes.saturating_add(entry_min_bytes);
-            if lower_bound_json_bytes > max_payload_bytes {
-                return Err(RpcError::new(
-                    RpcErrorCode::IoError,
-                    &format!(
-                        "ReadWorkspaceTree response exceeds maximum frame payload length ({max_payload_bytes} bytes)"
-                    ),
-                ));
-            }
-
-            if kind == TreeEntryKind::Directory {
-                stack.push((dir_path.join(name), Some(rel_path.clone())));
-            }
-
-            entries.push(TreeEntry {
-                rel_path,
-                kind,
-                is_gitignored: false,
-            });
         }
     }
 
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(WalkOutcome::Cancelled);
+    }
+
     entries.sort_by(|lhs, rhs| lhs.rel_path.cmp(&rhs.rel_path));
-    Ok(entries)
+    Ok(WalkOutcome::Entries(entries))
+}
+
+fn scan_dir_frame(
+    mut dir: Dir,
+    dir_rel: Option<&RelFilePath>,
+    entries: &mut Vec<TreeEntry>,
+    lower_bound_json_bytes: &mut usize,
+    max_payload_bytes: usize,
+    cancelled: &AtomicBool,
+) -> Result<Option<DirFrame>, RpcError> {
+    let mut pending_subdirs: Vec<(String, RelFilePath, usize)> = Vec::new();
+    let mut unknown_names: Vec<String> = Vec::new();
+    let mut unknown_lower_bound: usize = 0;
+
+    for entry_res in dir.iter() {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                if dir_rel.is_none() {
+                    return Err(map_root_errno(err, "reading workspace root directory"));
+                }
+                tracing::debug!(
+                    path = ?dir_rel,
+                    %err,
+                    "stopping read of unreadable subdirectory during ReadWorkspaceTree"
+                );
+                break;
+            },
+        };
+
+        let Ok(name) = entry.file_name().to_str() else {
+            tracing::debug!(
+                parent = ?dir_rel,
+                "skipping non-UTF-8 filename during ReadWorkspaceTree"
+            );
+            continue;
+        };
+
+        // Skip `.` / `..` directory links and omit `.git` directories and worktree `.git` files
+        // everywhere in the workspace tree.
+        if name == "." || name == ".." || name == ".git" {
+            continue;
+        }
+
+        let kind = match entry.file_type() {
+            Some(DirEntryType::Symlink) => Some(TreeEntryKind::Symlink),
+            Some(DirEntryType::Directory) => Some(TreeEntryKind::Directory),
+            Some(_) => Some(TreeEntryKind::File),
+            None => None,
+        };
+
+        match kind {
+            Some(kind) => {
+                record_dir_entry(
+                    dir_rel,
+                    name,
+                    kind,
+                    entries,
+                    &mut pending_subdirs,
+                    lower_bound_json_bytes,
+                    max_payload_bytes,
+                )?;
+            },
+            None => {
+                // `d_type == DT_UNKNOWN`: defer `fstatat` until `dir.iter()` releases `&mut dir`,
+                // while still bounding deferred names against `max_payload_bytes`.
+                unknown_lower_bound = unknown_lower_bound
+                    .saturating_add(MIN_TREE_ENTRY_JSON_BYTES.saturating_add(name.len()));
+                if lower_bound_json_bytes.saturating_add(unknown_lower_bound) > max_payload_bytes {
+                    return Err(RpcError::new(
+                        RpcErrorCode::IoError,
+                        &format!(
+                            "ReadWorkspaceTree response exceeds maximum frame payload length ({max_payload_bytes} bytes)"
+                        ),
+                    ));
+                }
+                unknown_names.push(name.to_owned());
+            },
+        }
+    }
+
+    for name in unknown_names {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(kind) = classify_entry_via_fstatat(&dir, &name) else {
+            continue;
+        };
+        record_dir_entry(
+            dir_rel,
+            &name,
+            kind,
+            entries,
+            &mut pending_subdirs,
+            lower_bound_json_bytes,
+            max_payload_bytes,
+        )?;
+    }
+
+    Ok(Some(DirFrame {
+        dir,
+        pending_subdirs,
+    }))
+}
+
+fn record_dir_entry(
+    dir_rel: Option<&RelFilePath>,
+    name: &str,
+    kind: TreeEntryKind,
+    entries: &mut Vec<TreeEntry>,
+    pending_subdirs: &mut Vec<(String, RelFilePath, usize)>,
+    lower_bound_json_bytes: &mut usize,
+    max_payload_bytes: usize,
+) -> Result<(), RpcError> {
+    let child_rel_raw = match dir_rel {
+        Some(parent) => format!("{parent}/{name}"),
+        None => name.to_owned(),
+    };
+    let Ok(rel_path) = RelFilePath::try_new(&child_rel_raw) else {
+        return Ok(());
+    };
+
+    let entry_min_bytes = MIN_TREE_ENTRY_JSON_BYTES
+        .saturating_add(rel_path.as_str().len())
+        .saturating_add(usize::from(!entries.is_empty()));
+    *lower_bound_json_bytes = lower_bound_json_bytes.saturating_add(entry_min_bytes);
+    if *lower_bound_json_bytes > max_payload_bytes {
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "ReadWorkspaceTree response exceeds maximum frame payload length ({max_payload_bytes} bytes)"
+            ),
+        ));
+    }
+
+    let entry_idx = entries.len();
+    if kind == TreeEntryKind::Directory {
+        pending_subdirs.push((name.to_owned(), rel_path.clone(), entry_idx));
+    }
+
+    entries.push(TreeEntry {
+        rel_path,
+        kind,
+        is_gitignored: false,
+    });
+    Ok(())
+}
+
+fn classify_entry_via_fstatat(dir: &Dir, name: &str) -> Option<TreeEntryKind> {
+    let st = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
+    let file_type = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+    if file_type == SFlag::S_IFLNK {
+        Some(TreeEntryKind::Symlink)
+    } else if file_type == SFlag::S_IFDIR {
+        Some(TreeEntryKind::Directory)
+    } else {
+        Some(TreeEntryKind::File)
+    }
+}
+
+fn map_root_errno(err: Errno, action: &str) -> RpcError {
+    let code = match err {
+        Errno::ENOENT => RpcErrorCode::NotFound,
+        Errno::EACCES | Errno::EPERM => RpcErrorCode::PermissionDenied,
+        Errno::ENOTDIR => RpcErrorCode::NotADirectory,
+        Errno::ELOOP | Errno::EMLINK => RpcErrorCode::InvalidPath,
+        _ => RpcErrorCode::IoError,
+    };
+    RpcError::new(code, &format!("{action}: {err}"))
 }
 
 async fn query_git_ignored_paths(
@@ -324,8 +608,10 @@ mod tests {
         super::*,
         std::{
             os::unix::fs::symlink,
-            sync::atomic::{AtomicU64, Ordering},
+            path::PathBuf,
+            sync::atomic::{AtomicU64, AtomicUsize, Ordering},
         },
+        tokio::sync::oneshot,
     };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -419,10 +705,163 @@ mod tests {
         ]);
 
         // Tight payload budget fails cleanly with `IoError`.
-        let err = read_workspace_tree_with_max_payload(&ws_canon, &env, Duration::from_secs(5), 64)
-            .await
-            .expect_err("tight payload budget must reject");
+        let err = read_workspace_tree_cancellable_with_options(
+            &ws_canon,
+            &env,
+            Duration::from_secs(5),
+            64,
+            core::future::pending(),
+            |_, _| {},
+        )
+        .await
+        .expect_err("tight payload budget must reject");
         assert_eq!(err.code, RpcErrorCode::IoError);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_workspace_tree_refuses_concurrent_directory_to_symlink_swap()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_test_root("swap")?;
+        let outside_dir = root.join("outside");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&outside_dir)?;
+        fs::write(outside_dir.join("secret.txt"), "top secret\n")?;
+        fs::create_dir_all(ws_dir.join("sub"))?;
+        fs::write(ws_dir.join("sub/inside.txt"), "workspace file\n")?;
+        fs::write(ws_dir.join("keep.txt"), "keep\n")?;
+
+        let ws_canon =
+            CanonicalWorkspacePath::try_new(fs::canonicalize(&ws_dir)?.to_str().ok_or("utf8")?)?;
+        let ws_dir_for_hook = fs::canonicalize(&ws_dir)?;
+        let outside_for_hook = fs::canonicalize(&outside_dir)?;
+        let env = GitEnv {
+            disable_system_config: true,
+            ..GitEnv::default()
+        };
+
+        let swapped = Arc::new(AtomicBool::new(false));
+        let swapped_for_hook = Arc::clone(&swapped);
+
+        let tree = read_workspace_tree_cancellable_with_options(
+            &ws_canon,
+            &env,
+            Duration::from_secs(5),
+            MAX_FRAME_PAYLOAD_LEN,
+            core::future::pending(),
+            move |child_rel, _| {
+                if child_rel.as_str() == "sub" {
+                    let sub_path = ws_dir_for_hook.join("sub");
+                    fs::remove_dir_all(&sub_path).expect("remove queued sub dir");
+                    symlink(&outside_for_hook, &sub_path).expect("replace sub with outside link");
+                    swapped_for_hook.store(true, Ordering::Release);
+                }
+            },
+        )
+        .await
+        .map_err(|err| format!("read_workspace_tree failed: {err:?}"))?
+        .ok_or("expected non-cancelled tree")?;
+
+        assert!(swapped.load(Ordering::Acquire));
+        assert!(
+            !tree
+                .entries
+                .iter()
+                .any(|entry| entry.rel_path.as_str().contains("secret.txt")),
+            "outside filename leaked through concurrently swapped symlink: {:?}",
+            tree.entries
+        );
+        assert_eq!(tree.entries, vec![
+            TreeEntry {
+                rel_path: RelFilePath::try_new("keep.txt")?,
+                kind: TreeEntryKind::File,
+                is_gitignored: false,
+            },
+            TreeEntry {
+                rel_path: RelFilePath::try_new("sub")?,
+                kind: TreeEntryKind::Symlink,
+                is_gitignored: false,
+            },
+        ]);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_workspace_tree_cancellable_waits_for_blocking_walk_exit_on_abort()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_test_root("cancel")?;
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(ws_dir.join("dir_a"))?;
+        fs::create_dir_all(ws_dir.join("dir_b"))?;
+        fs::write(ws_dir.join("dir_a/a.txt"), "a\n")?;
+        fs::write(ws_dir.join("dir_b/b.txt"), "b\n")?;
+
+        let ws_canon =
+            CanonicalWorkspacePath::try_new(fs::canonicalize(&ws_dir)?.to_str().ok_or("utf8")?)?;
+        let env = GitEnv {
+            disable_system_config: true,
+            ..GitEnv::default()
+        };
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let mut entered_tx = Some(entered_tx);
+        let (abort_tx, abort_rx) = oneshot::channel::<()>();
+        let walk_exited = Arc::new(AtomicBool::new(false));
+        let walk_exited_for_hook = Arc::clone(&walk_exited);
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_for_hook = Arc::clone(&hook_calls);
+
+        let tree_task = tokio::spawn(async move {
+            read_workspace_tree_cancellable_with_options(
+                &ws_canon,
+                &env,
+                Duration::from_secs(5),
+                MAX_FRAME_PAYLOAD_LEN,
+                async move {
+                    let _ = abort_rx.await;
+                },
+                move |_, cancelled| {
+                    hook_calls_for_hook.fetch_add(1, Ordering::Relaxed);
+                    if let Some(tx) = entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    // Wait until cooperative cancellation is signaled, then sleep briefly before
+                    // marking exit so we prove the async caller waits for the blocking thread.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !cancelled.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(
+                        cancelled.load(Ordering::Acquire),
+                        "expected cooperative cancellation flag to be set"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                    walk_exited_for_hook.store(true, Ordering::Release);
+                },
+            )
+            .await
+        });
+
+        entered_rx.await?;
+        let _ = abort_tx.send(());
+        let outcome = tree_task
+            .await?
+            .map_err(|err| format!("read_workspace_tree_cancellable failed: {err:?}"))?;
+        assert!(outcome.is_none(), "expected Ok(None) on abort");
+        assert!(
+            walk_exited.load(Ordering::Acquire),
+            "read_workspace_tree_cancellable returned before blocking walk exited"
+        );
+        assert_eq!(
+            hook_calls.load(Ordering::Relaxed),
+            1,
+            "walk must stop without descending into remaining subdirectories after cancellation"
+        );
 
         fs::remove_dir_all(&root)?;
         Ok(())
