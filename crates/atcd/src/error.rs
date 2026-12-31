@@ -241,3 +241,72 @@ pub enum DaemonError {
         undelivered_bytes: usize,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use {super::DaemonError, core::error::Error, std::path::PathBuf};
+
+    #[test]
+    fn wrapped_daemon_errors_preserve_underlying_error_source() {
+        let io_err = DaemonError::Io {
+            context: "sample io",
+            source: std::io::Error::other("boom"),
+        };
+        assert!(io_err.source().is_some());
+
+        let path_io_err = DaemonError::PathIo {
+            context: "sample path io",
+            path: PathBuf::from("/tmp/sample"),
+            source: std::io::Error::other("boom"),
+        };
+        assert!(path_io_err.source().is_some());
+
+        let nix_err = DaemonError::Nix {
+            context: "sample nix",
+            source: nix::errno::Errno::EPERM,
+        };
+        assert!(nix_err.source().is_some());
+
+        let rustix_err = DaemonError::Rustix {
+            context: "sample rustix",
+            source: rustix::io::Errno::PERM,
+        };
+        assert!(rustix_err.source().is_some());
+
+        let json_source = serde_json::from_str::<u32>("not-json").expect_err("invalid json");
+        let json_err = DaemonError::Json {
+            context: "sample json",
+            source: json_source,
+        };
+        assert!(json_err.source().is_some());
+
+        let toml_err = toml::from_str::<u32>("not = [valid").expect_err("invalid toml");
+        let cfg_err = DaemonError::ConfigParse {
+            path: PathBuf::from("/tmp/atcd.toml"),
+            source: toml_err,
+        };
+        assert!(cfg_err.source().is_some());
+
+        let name_err =
+            atc_protocol::MachineName::try_new("").expect_err("empty machine name must fail");
+        let invalid_machine = DaemonError::InvalidMachineName {
+            raw: String::new(),
+            source: name_err,
+        };
+        assert!(invalid_machine.source().is_some());
+
+        let sqlite_err = DaemonError::Sqlite {
+            context: "sample sqlite",
+            source: rusqlite::Error::InvalidQuery,
+        };
+        assert!(sqlite_err.source().is_some());
+
+        let proto_err =
+            atc_protocol::WorkspaceId::try_new("not-a-uuid").expect_err("bad uuid must fail");
+        let persisted_proto_err = DaemonError::InvalidPersistedProtocolValue {
+            context: "sample persisted protocol value",
+            source: proto_err,
+        };
+        assert!(persisted_proto_err.source().is_some());
+    }
+}
