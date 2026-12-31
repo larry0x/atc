@@ -136,13 +136,37 @@ mod tests {
         super::*,
         nix::sys::signal::kill,
         std::process::Stdio,
-        tokio::io::{AsyncBufReadExt, BufReader},
+        tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     };
+
+    /// Confirms that a spawned wrapper and its background `sleep 30` helper both terminate by
+    /// observing `EOF` on the inherited `stdout` pipe (closed by the kernel immediately upon
+    /// process exit even in containers where PID `1` does not promptly reap zombies).
+    async fn assert_helper_pipe_reaches_eof(
+        reader: &mut BufReader<tokio::process::ChildStdout>,
+        context: &str,
+    ) -> Result<(), Box<dyn core::error::Error>> {
+        let mut buf = [0_u8; 16];
+        let eof = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match reader.read(&mut buf).await? {
+                    0 => return Ok::<(), std::io::Error>(()),
+                    _ => continue,
+                }
+            }
+        })
+        .await;
+        assert!(
+            matches!(eof, Ok(Ok(()))),
+            "background helper kept stdout pipe open after {context}: {eof:?}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn timeout_and_drop_kill_entire_process_group_including_background_helpers()
     -> Result<(), Box<dyn core::error::Error>> {
-        // 1. Timeout path: shell wrapper spawns a background `sleep 30` helper and waits.
+        // 1. Timeout path: shell wrapper spawns a background `sleep 30` helper inheriting `stdout` and waits.
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "sleep 30 & echo $!; wait"])
             .stdin(Stdio::null())
@@ -165,20 +189,7 @@ mod tests {
             .wait_with_timeout(Duration::from_millis(80))
             .await?;
         assert_eq!(wait_res, None, "wrapper must time out");
-
-        // Poll briefly for kernel teardown of the background helper PID.
-        let mut exited = false;
-        for _ in 0..50 {
-            if matches!(kill(helper_pid, None), Err(Errno::ESRCH)) {
-                exited = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            exited,
-            "background helper PID {helper_pid} survived ProcessGroupChild timeout"
-        );
+        assert_helper_pipe_reaches_eof(&mut reader, "ProcessGroupChild timeout").await?;
 
         // 2. Drop/cancellation path: dropping `ProcessGroupChild` without awaiting kills helper too.
         let mut cmd2 = Command::new("/bin/sh");
@@ -200,19 +211,7 @@ mod tests {
         assert!(kill(helper_pid2, None).is_ok(), "helper2 must be running");
 
         drop(pg_child2);
-
-        let mut exited2 = false;
-        for _ in 0..50 {
-            if matches!(kill(helper_pid2, None), Err(Errno::ESRCH)) {
-                exited2 = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            exited2,
-            "background helper PID {helper_pid2} survived ProcessGroupChild drop"
-        );
+        assert_helper_pipe_reaches_eof(&mut reader2, "ProcessGroupChild drop").await?;
         Ok(())
     }
 }
