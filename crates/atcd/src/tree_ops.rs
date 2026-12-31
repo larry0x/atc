@@ -3,6 +3,7 @@ use {
         git_ops::{GitEnv, GitExecError, probe_git_context, run_git_command},
         git_parse::parse_check_ignore_z,
         store::CanonicalWorkspacePath,
+        workspace_ops::DIR_NOFOLLOW_FLAGS,
     },
     atc_protocol::{
         MAX_FRAME_PAYLOAD_LEN, RelFilePath, RequestId, ResponseBody, RpcError, RpcErrorCode,
@@ -12,13 +13,14 @@ use {
     nix::{
         dir::{Dir, Type as DirEntryType},
         errno::Errno,
-        fcntl::{AtFlags, OFlag},
+        fcntl::{AtFlags, OFlag, open, openat},
         sys::stat::{Mode, SFlag, fstatat},
     },
     std::{
         collections::BTreeSet,
         fs,
         io::{self, ErrorKind},
+        os::fd::{AsFd, OwnedFd},
         path::Path,
         sync::{
             Arc,
@@ -33,6 +35,13 @@ const MIN_TREE_ENTRY_JSON_BYTES: usize = 50;
 
 /// Maximum stdout bytes captured from `git check-ignore --stdin -z` (`16` mebibytes).
 const MAX_CHECK_IGNORE_STDOUT_BYTES: usize = MAX_FRAME_PAYLOAD_LEN;
+
+/// Maximum open ancestor [`Dir`] handles retained simultaneously on the DFS stack per walk.
+///
+/// Combined with the pinned workspace root descriptor (`1`) and at most `2` transient descriptors
+/// during segment-by-segment `openat(..., O_NOFOLLOW)` re-anchoring of an evicted ancestor, each
+/// `ReadWorkspaceTree` walk uses at most `6` file descriptors regardless of directory tree depth.
+const MAX_OPEN_WALK_DIRS: usize = 4;
 
 /// Directory open flags guaranteeing every traversed directory is a real directory opened without
 /// following symbolic links and without leaking descriptors across `exec`.
@@ -82,6 +91,7 @@ pub async fn read_workspace_tree_cancellable(
         git_env,
         git_timeout,
         MAX_FRAME_PAYLOAD_LEN,
+        MAX_OPEN_WALK_DIRS,
         abort,
         |_, _| {},
     )
@@ -101,6 +111,7 @@ async fn read_workspace_tree_cancellable_with_options<F>(
     git_env: &GitEnv,
     git_timeout: Duration,
     max_payload_bytes: usize,
+    max_open_dirs: usize,
     abort: impl Future<Output = ()>,
     before_open_child_hook: F,
 ) -> Result<Option<WorkspaceTree>, RpcError>
@@ -114,9 +125,10 @@ where
     let root_for_walk = workspace_canon.clone();
     let cancel_for_walk = Arc::clone(&cancelled);
     let mut walk_handle = tokio::task::spawn_blocking(move || {
-        walk_workspace_entries_with_hook(
+        walk_workspace_entries_with_options(
             &root_for_walk,
             max_payload_bytes,
+            max_open_dirs,
             &cancel_for_walk,
             before_open_child_hook,
         )
@@ -142,7 +154,7 @@ where
                 )
             })?;
             match walk_res? {
-                WalkOutcome::Entries(entries) => entries,
+                WalkOutcome::Entries { entries, .. } => entries,
                 WalkOutcome::Cancelled => return Ok(None),
             }
         },
@@ -211,26 +223,36 @@ pub fn mark_gitignored_entries(entries: &mut [TreeEntry], ignored: &BTreeSet<Rel
 }
 
 enum WalkOutcome {
-    Entries(Vec<TreeEntry>),
+    Entries {
+        entries: Vec<TreeEntry>,
+        #[cfg(test)]
+        peak_open_dirs: usize,
+    },
     Cancelled,
 }
 
 struct DirFrame {
-    dir: Dir,
+    /// Cached open directory descriptor (`None` if evicted to stay within `max_open_dirs` and
+    /// reopened lazily from the pinned workspace root descriptor with `O_NOFOLLOW` if needed).
+    dir: Option<Dir>,
+    /// Relative path of this directory from workspace root (`None` at root).
+    rel_path: Option<RelFilePath>,
     /// Pending child subdirectories `(bare_name, child_rel_path, index_in_entries)` to be opened
-    /// lazily via `Dir::openat(&self.dir, bare_name, WALK_DIR_FLAGS, ...)`.
+    /// lazily via `Dir::openat(&parent_dir, bare_name, WALK_DIR_FLAGS, ...)`.
     pending_subdirs: Vec<(String, RelFilePath, usize)>,
 }
 
-fn walk_workspace_entries_with_hook<F>(
+fn walk_workspace_entries_with_options<F>(
     workspace_canon: &CanonicalWorkspacePath,
     max_payload_bytes: usize,
+    max_open_dirs: usize,
     cancelled: &AtomicBool,
     mut before_open_child_hook: F,
 ) -> Result<WalkOutcome, RpcError>
 where
     F: FnMut(&RelFilePath, &AtomicBool),
 {
+    let max_open_dirs = max_open_dirs.max(1);
     if cancelled.load(Ordering::Acquire) {
         return Ok(WalkOutcome::Cancelled);
     }
@@ -244,7 +266,9 @@ where
         };
         RpcError::new(code, &format!("resolving workspace root: {err}"))
     })?;
-    let root_dir = Dir::open(&root_canon, WALK_DIR_FLAGS, Mode::empty())
+    let root_fd = open(&root_canon, DIR_NOFOLLOW_FLAGS, Mode::empty())
+        .map_err(|err| map_root_errno(err, "opening workspace root directory"))?;
+    let root_dir = Dir::openat(&root_fd, ".", WALK_DIR_FLAGS, Mode::empty())
         .map_err(|err| map_root_errno(err, "opening workspace root directory"))?;
 
     let mut entries: Vec<TreeEntry> = Vec::new();
@@ -262,15 +286,25 @@ where
         return Ok(WalkOutcome::Cancelled);
     };
 
-    let mut stack: Vec<DirFrame> = vec![root_frame];
+    let mut stack: Vec<DirFrame> = Vec::new();
+    let mut open_dirs: usize = 0;
+    let mut peak_open_dirs: usize = 1;
+    if !root_frame.pending_subdirs.is_empty() {
+        stack.push(root_frame);
+        open_dirs = 1;
+    }
 
-    while let Some(frame) = stack.last_mut() {
+    while let Some(top_idx) = stack.len().checked_sub(1) {
         if cancelled.load(Ordering::Acquire) {
             return Ok(WalkOutcome::Cancelled);
         }
 
-        let Some((child_name, child_rel, entry_idx)) = frame.pending_subdirs.pop() else {
-            stack.pop();
+        let Some((child_name, child_rel, entry_idx)) = stack[top_idx].pending_subdirs.pop() else {
+            if let Some(popped) = stack.pop()
+                && popped.dir.is_some()
+            {
+                open_dirs = open_dirs.saturating_sub(1);
+            }
             continue;
         };
 
@@ -279,45 +313,126 @@ where
             return Ok(WalkOutcome::Cancelled);
         }
 
-        match Dir::openat(
-            &frame.dir,
-            child_name.as_str(),
-            WALK_DIR_FLAGS,
-            Mode::empty(),
-        ) {
-            Ok(child_dir) => {
-                match scan_dir_frame(
-                    child_dir,
-                    Some(&child_rel),
-                    &mut entries,
-                    &mut lower_bound_json_bytes,
-                    max_payload_bytes,
-                    cancelled,
-                )? {
-                    Some(child_frame) => stack.push(child_frame),
-                    None => return Ok(WalkOutcome::Cancelled),
-                }
-            },
-            Err(Errno::ELOOP | Errno::EMLINK | Errno::ENOTDIR) => {
-                // A queued directory entry was concurrently swapped for a symbolic link or
-                // non-directory before `openat(..., O_NOFOLLOW | O_DIRECTORY)`. Never descend;
-                // refresh its reported kind via `fstatat(..., AT_SYMLINK_NOFOLLOW)` if still
-                // present.
-                if let Some(updated_kind) = classify_entry_via_fstatat(&frame.dir, &child_name) {
-                    entries[entry_idx].kind = updated_kind;
-                }
-                tracing::debug!(
-                    path = %child_rel,
-                    "refusing to descend into concurrently swapped directory entry during ReadWorkspaceTree"
+        let parent_is_exhausted = stack[top_idx].pending_subdirs.is_empty();
+        let opened_child = if parent_is_exhausted {
+            // Tail-pop exhausted ancestors immediately so single-branch deep trees hold O(1)
+            // descriptors without evicting any ancestor frame.
+            let Some(mut frame) = stack.pop() else {
+                continue;
+            };
+            let parent_dir = match frame.dir.take() {
+                Some(dir) => {
+                    open_dirs = open_dirs.saturating_sub(1);
+                    dir
+                },
+                None => {
+                    evict_oldest_open_dirs(
+                        &mut stack,
+                        &mut open_dirs,
+                        usize::MAX,
+                        max_open_dirs.saturating_sub(1),
+                    );
+                    match reopen_dir_from_root(&root_fd, frame.rel_path.as_ref()) {
+                        Ok(dir) => dir,
+                        Err(err) if is_fd_exhaustion(err) => {
+                            return Err(map_fd_exhaustion_error(err, &child_rel));
+                        },
+                        Err(err) => {
+                            tracing::debug!(
+                                path = ?frame.rel_path,
+                                %err,
+                                "skipping child of inaccessible or swapped ancestor directory during ReadWorkspaceTree"
+                            );
+                            continue;
+                        },
+                    }
+                },
+            };
+            open_child_dir_from_parent(
+                &parent_dir,
+                &child_name,
+                &child_rel,
+                entry_idx,
+                &mut entries,
+            )?
+            // `parent_dir` drops here immediately after `openat`, freeing its descriptor.
+        } else {
+            if stack[top_idx].dir.is_none() {
+                evict_oldest_open_dirs(
+                    &mut stack,
+                    &mut open_dirs,
+                    top_idx,
+                    max_open_dirs.saturating_sub(1),
                 );
+                match reopen_dir_from_root(&root_fd, stack[top_idx].rel_path.as_ref()) {
+                    Ok(reopened) => {
+                        stack[top_idx].dir = Some(reopened);
+                        open_dirs += 1;
+                        peak_open_dirs = peak_open_dirs.max(open_dirs);
+                    },
+                    Err(err) if is_fd_exhaustion(err) => {
+                        return Err(map_fd_exhaustion_error(err, &child_rel));
+                    },
+                    Err(err) => {
+                        tracing::debug!(
+                            path = ?stack[top_idx].rel_path,
+                            %err,
+                            "skipping remaining children of inaccessible or swapped ancestor directory during ReadWorkspaceTree"
+                        );
+                        stack.pop();
+                        continue;
+                    },
+                }
+            }
+
+            evict_oldest_open_dirs(
+                &mut stack,
+                &mut open_dirs,
+                top_idx,
+                max_open_dirs.saturating_sub(1),
+            );
+            let Some(parent_dir) = stack[top_idx].dir.as_ref() else {
+                continue;
+            };
+            open_child_dir_from_parent(
+                parent_dir,
+                &child_name,
+                &child_rel,
+                entry_idx,
+                &mut entries,
+            )?
+        };
+
+        let Some(child_dir) = opened_child else {
+            continue;
+        };
+
+        // Ensure adding `child_dir` respects `max_open_dirs` even when `max_open_dirs == 1`.
+        evict_oldest_open_dirs(
+            &mut stack,
+            &mut open_dirs,
+            usize::MAX,
+            max_open_dirs.saturating_sub(1),
+        );
+        peak_open_dirs = peak_open_dirs.max(open_dirs.saturating_add(1));
+
+        match scan_dir_frame(
+            child_dir,
+            Some(&child_rel),
+            &mut entries,
+            &mut lower_bound_json_bytes,
+            max_payload_bytes,
+            cancelled,
+        )? {
+            Some(child_frame) => {
+                if !child_frame.pending_subdirs.is_empty() {
+                    stack.push(child_frame);
+                    open_dirs += 1;
+                    peak_open_dirs = peak_open_dirs.max(open_dirs);
+                }
+                // Leaf directories have empty `pending_subdirs` and close immediately on drop.
             },
-            Err(err) => {
-                tracing::debug!(
-                    path = %child_rel,
-                    %err,
-                    "skipping unreadable subdirectory during ReadWorkspaceTree"
-                );
-            },
+            None => return Ok(WalkOutcome::Cancelled),
         }
     }
 
@@ -326,7 +441,102 @@ where
     }
 
     entries.sort_by(|lhs, rhs| lhs.rel_path.cmp(&rhs.rel_path));
-    Ok(WalkOutcome::Entries(entries))
+    let _ = peak_open_dirs;
+    Ok(WalkOutcome::Entries {
+        entries,
+        #[cfg(test)]
+        peak_open_dirs,
+    })
+}
+
+fn open_child_dir_from_parent(
+    parent_dir: &Dir,
+    child_name: &str,
+    child_rel: &RelFilePath,
+    entry_idx: usize,
+    entries: &mut [TreeEntry],
+) -> Result<Option<Dir>, RpcError> {
+    match Dir::openat(parent_dir, child_name, WALK_DIR_FLAGS, Mode::empty()) {
+        Ok(child_dir) => Ok(Some(child_dir)),
+        Err(err) if is_fd_exhaustion(err) => Err(map_fd_exhaustion_error(err, child_rel)),
+        Err(Errno::ELOOP | Errno::EMLINK | Errno::ENOTDIR) => {
+            // A queued directory entry was concurrently swapped for a symbolic link or
+            // non-directory before `openat(..., O_NOFOLLOW | O_DIRECTORY)`. Never descend;
+            // refresh its reported kind via `fstatat(..., AT_SYMLINK_NOFOLLOW)` if still present.
+            if let Some(updated_kind) = classify_entry_via_fstatat(parent_dir, child_name) {
+                entries[entry_idx].kind = updated_kind;
+            }
+            tracing::debug!(
+                path = %child_rel,
+                "refusing to descend into concurrently swapped directory entry during ReadWorkspaceTree"
+            );
+            Ok(None)
+        },
+        Err(err) => {
+            tracing::debug!(
+                path = %child_rel,
+                %err,
+                "skipping unreadable subdirectory during ReadWorkspaceTree"
+            );
+            Ok(None)
+        },
+    }
+}
+
+/// Closes the shallowest cached [`Dir`] handles in `stack` (excluding `protected_idx`) until
+/// `*open_dirs <= target_open_dirs`.
+fn evict_oldest_open_dirs(
+    stack: &mut [DirFrame],
+    open_dirs: &mut usize,
+    protected_idx: usize,
+    target_open_dirs: usize,
+) {
+    if *open_dirs <= target_open_dirs {
+        return;
+    }
+    for (idx, frame) in stack.iter_mut().enumerate() {
+        if idx == protected_idx {
+            continue;
+        }
+        if frame.dir.take().is_some() {
+            *open_dirs = open_dirs.saturating_sub(1);
+            if *open_dirs <= target_open_dirs {
+                break;
+            }
+        }
+    }
+}
+
+/// Reopens an evicted ancestor directory strictly from the pinned `root_fd` by walking each
+/// segment with `O_NOFOLLOW | O_DIRECTORY`, holding at most two transient stepping descriptors.
+fn reopen_dir_from_root(root_fd: &OwnedFd, rel_path: Option<&RelFilePath>) -> nix::Result<Dir> {
+    let Some(rel_path) = rel_path else {
+        return Dir::openat(root_fd, ".", WALK_DIR_FLAGS, Mode::empty());
+    };
+
+    let mut segments = rel_path.segments().peekable();
+    let mut cur_fd: Option<OwnedFd> = None;
+    while let Some(seg) = segments.next() {
+        let parent_fd = cur_fd.as_ref().map_or(root_fd.as_fd(), AsFd::as_fd);
+        if segments.peek().is_some() {
+            let next_fd = openat(parent_fd, seg, DIR_NOFOLLOW_FLAGS, Mode::empty())?;
+            cur_fd = Some(next_fd);
+        } else {
+            return Dir::openat(parent_fd, seg, WALK_DIR_FLAGS, Mode::empty());
+        }
+    }
+    Dir::openat(root_fd, ".", WALK_DIR_FLAGS, Mode::empty())
+}
+
+const fn is_fd_exhaustion(err: Errno) -> bool {
+    matches!(err, Errno::EMFILE | Errno::ENFILE)
+}
+
+fn map_fd_exhaustion_error(err: Errno, child_rel: &RelFilePath) -> RpcError {
+    RpcError::new(
+        RpcErrorCode::IoError,
+        &format!("ReadWorkspaceTree exhausted file descriptors while opening '{child_rel}': {err}"),
+    )
 }
 
 fn scan_dir_frame(
@@ -431,7 +641,8 @@ fn scan_dir_frame(
     }
 
     Ok(Some(DirFrame {
-        dir,
+        dir: Some(dir),
+        rel_path: dir_rel.cloned(),
         pending_subdirs,
     }))
 }
@@ -710,6 +921,7 @@ mod tests {
             &env,
             Duration::from_secs(5),
             64,
+            MAX_OPEN_WALK_DIRS,
             core::future::pending(),
             |_, _| {},
         )
@@ -750,6 +962,7 @@ mod tests {
             &env,
             Duration::from_secs(5),
             MAX_FRAME_PAYLOAD_LEN,
+            MAX_OPEN_WALK_DIRS,
             core::future::pending(),
             move |child_rel, _| {
                 if child_rel.as_str() == "sub" {
@@ -790,6 +1003,159 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn walk_bounds_open_dirs_across_deep_branching_tree_without_dropping_entries()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_test_root("deep")?;
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+
+        // Build a 32-level branching tree where every level has both a nested chain (`d`) and a
+        // sibling directory (`s/leaf.txt`), forcing repeated ancestor FD eviction and reopen when
+        // `max_open_dirs = 2`.
+        let depth: usize = 32;
+        let mut cursor = ws_dir.clone();
+        let mut expected_paths = BTreeSet::new();
+        let mut rel_prefix = String::new();
+        for _ in 0..depth {
+            let sibling_dir = cursor.join("s");
+            fs::create_dir_all(&sibling_dir)?;
+            fs::write(sibling_dir.join("leaf.txt"), "ok\n")?;
+            let next_dir = cursor.join("d");
+            fs::create_dir_all(&next_dir)?;
+
+            let s_rel = if rel_prefix.is_empty() {
+                "s".to_owned()
+            } else {
+                format!("{rel_prefix}/s")
+            };
+            let leaf_rel = format!("{s_rel}/leaf.txt");
+            let d_rel = if rel_prefix.is_empty() {
+                "d".to_owned()
+            } else {
+                format!("{rel_prefix}/d")
+            };
+            expected_paths.insert(s_rel);
+            expected_paths.insert(leaf_rel);
+            expected_paths.insert(d_rel.clone());
+
+            rel_prefix = d_rel;
+            cursor = next_dir;
+        }
+        fs::write(cursor.join("bottom.txt"), "bottom\n")?;
+        expected_paths.insert(format!("{rel_prefix}/bottom.txt"));
+
+        let ws_canon =
+            CanonicalWorkspacePath::try_new(fs::canonicalize(&ws_dir)?.to_str().ok_or("utf8")?)?;
+        let cancelled = AtomicBool::new(false);
+        let WalkOutcome::Entries {
+            entries,
+            peak_open_dirs,
+        } = walk_workspace_entries_with_options(
+            &ws_canon,
+            MAX_FRAME_PAYLOAD_LEN,
+            2,
+            &cancelled,
+            |_, _| {},
+        )
+        .map_err(|err| format!("deep walk failed: {err:?}"))?
+        else {
+            return Err("unexpected cancellation".into());
+        };
+
+        assert!(
+            peak_open_dirs <= 2,
+            "expected peak_open_dirs <= 2, observed {peak_open_dirs}"
+        );
+        let actual_paths: BTreeSet<String> = entries
+            .iter()
+            .map(|entry| entry.rel_path.as_str().to_owned())
+            .collect();
+        assert_eq!(actual_paths, expected_paths);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn walk_refuses_evicted_ancestor_swapped_to_symlink_on_reopen()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_test_root("evict-swap")?;
+        let outside_dir = root.join("outside");
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(outside_dir.join("branch1/inner"))?;
+        fs::create_dir_all(outside_dir.join("branch2/inner"))?;
+        fs::write(outside_dir.join("branch1/inner/secret.txt"), "secret1\n")?;
+        fs::write(outside_dir.join("branch2/inner/secret.txt"), "secret2\n")?;
+        fs::write(outside_dir.join("secret.txt"), "secret\n")?;
+
+        fs::create_dir_all(ws_dir.join("a/branch1/inner"))?;
+        fs::create_dir_all(ws_dir.join("a/branch2/inner"))?;
+        fs::write(ws_dir.join("a/branch1/inner/ok1.txt"), "ok1\n")?;
+        fs::write(ws_dir.join("a/branch2/inner/ok2.txt"), "ok2\n")?;
+
+        let ws_canon =
+            CanonicalWorkspacePath::try_new(fs::canonicalize(&ws_dir)?.to_str().ok_or("utf8")?)?;
+        let ws_dir_canon = fs::canonicalize(&ws_dir)?;
+        let outside_canon = fs::canonicalize(&outside_dir)?;
+        let swapped = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+
+        let WalkOutcome::Entries {
+            entries,
+            peak_open_dirs,
+        } = walk_workspace_entries_with_options(
+            &ws_canon,
+            MAX_FRAME_PAYLOAD_LEN,
+            1,
+            &cancelled,
+            |child_rel, _| {
+                // While descending into the first branch's `inner` directory, `a`'s descriptor has
+                // been evicted (`max_open_dirs = 1`). Swap `a` with a symlink to `outside` so that
+                // backtracking to reopen `a` for the sibling branch must reject the symlink.
+                if child_rel.as_str().ends_with("/inner") && !swapped.swap(true, Ordering::AcqRel) {
+                    let a_path = ws_dir_canon.join("a");
+                    fs::remove_dir_all(&a_path).expect("remove a");
+                    symlink(&outside_canon, &a_path).expect("replace a with outside link");
+                }
+            },
+        )
+        .map_err(|err| format!("evict-swap walk failed: {err:?}"))?
+        else {
+            return Err("unexpected cancellation".into());
+        };
+
+        assert!(swapped.load(Ordering::Acquire));
+        assert!(peak_open_dirs <= 1);
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.rel_path.as_str().contains("secret")),
+            "outside filename leaked when reopening evicted ancestor: {entries:?}"
+        );
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fd_exhaustion_errnos_map_to_io_error() -> Result<(), Box<dyn core::error::Error>> {
+        let rel = RelFilePath::try_new("a/b")?;
+        assert!(is_fd_exhaustion(Errno::EMFILE));
+        assert!(is_fd_exhaustion(Errno::ENFILE));
+        assert!(!is_fd_exhaustion(Errno::EACCES));
+        assert!(!is_fd_exhaustion(Errno::ENOENT));
+        assert_eq!(
+            map_fd_exhaustion_error(Errno::EMFILE, &rel).code,
+            RpcErrorCode::IoError
+        );
+        assert_eq!(
+            map_fd_exhaustion_error(Errno::ENFILE, &rel).code,
+            RpcErrorCode::IoError
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn read_workspace_tree_cancellable_waits_for_blocking_walk_exit_on_abort()
     -> Result<(), Box<dyn core::error::Error>> {
@@ -821,6 +1187,7 @@ mod tests {
                 &env,
                 Duration::from_secs(5),
                 MAX_FRAME_PAYLOAD_LEN,
+                MAX_OPEN_WALK_DIRS,
                 async move {
                     let _ = abort_rx.await;
                 },
