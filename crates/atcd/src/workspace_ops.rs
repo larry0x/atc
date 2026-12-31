@@ -635,7 +635,7 @@ fn map_errno(err: Errno, context: &str) -> RpcError {
     RpcError::new(code, &format!("{context}: {err}"))
 }
 
-pub(crate) fn lexical_resolve_link(parent_canon: &Path, raw_target: &Path) -> PathBuf {
+fn lexical_resolve_link(parent_canon: &Path, raw_target: &Path) -> PathBuf {
     let base = if raw_target.is_absolute() {
         raw_target.to_path_buf()
     } else {

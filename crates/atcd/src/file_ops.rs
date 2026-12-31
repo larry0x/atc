@@ -1,7 +1,7 @@
 use {
     crate::{
         store::CanonicalWorkspacePath,
-        workspace_ops::{DIR_NOFOLLOW_FLAGS, DIR_OPEN_FLAGS, lexical_resolve_link},
+        workspace_ops::{DIR_NOFOLLOW_FLAGS, DIR_OPEN_FLAGS},
     },
     atc_protocol::{
         FileReadResult, MAX_EDITABLE_FILE_LEN, NonEditableReason, RelFilePath, RpcError,
@@ -9,20 +9,20 @@ use {
     },
     nix::{
         errno::Errno,
-        fcntl::{OFlag, open, openat, renameat},
-        sys::stat::{Mode, SFlag, fstat},
+        fcntl::{OFlag, open, openat, readlinkat, renameat},
+        sys::stat::{FileStat, Mode, SFlag, fstat},
         unistd::{UnlinkatFlags, unlinkat},
     },
     sha2::{Digest, Sha256},
     std::{
-        collections::HashMap,
+        collections::{HashMap, VecDeque},
         fs::{self, File},
         io::{self, ErrorKind, Read, Write},
         os::{
-            fd::{AsFd, OwnedFd},
+            fd::{AsFd, BorrowedFd, OwnedFd},
             unix::fs::PermissionsExt,
         },
-        path::{Path, PathBuf},
+        path::{Component, Path, PathBuf},
         sync::{
             Arc, Mutex, Weak,
             atomic::{AtomicU64, Ordering},
@@ -45,9 +45,57 @@ const TEMP_FILE_INITIAL_MODE: Mode = Mode::from_bits_truncate(0o600);
 const STREAM_HASH_CHUNK_LEN: usize = 64 * 1024;
 const MAX_TEMP_CREATE_ATTEMPTS: usize = 32;
 const MAX_WRITE_RETARGET_RETRIES: usize = 3;
+const MAX_SYMLINK_HOPS: usize = 40;
 const PRESERVED_PERM_MASK: u32 = 0o777;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+const fn stat_mode_to_u32(mode: u16) -> u32 {
+    mode as u32
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn stat_mode_to_u32(mode: u32) -> u32 {
+    mode
+}
+
+#[cfg(target_os = "macos")]
+const fn stat_dev_to_u64(dev: i32) -> u64 {
+    dev.cast_unsigned() as u64
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn stat_dev_to_u64(dev: u64) -> u64 {
+    dev
+}
+
+/// Snapshot of POSIX inode and timestamp metadata used to detect external in-place edits or
+/// atomic-rename replacements between initial SHA-256 verification and pre-commit re-verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    size: i64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    fn from_stat(st: &FileStat) -> Self {
+        Self {
+            dev: stat_dev_to_u64(st.st_dev),
+            ino: st.st_ino,
+            size: st.st_size,
+            mtime: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            ctime: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec,
+        }
+    }
+}
 
 /// Pure SHA-256 digest computation returning a validated [`Sha256Digest`].
 pub fn sha256_bytes(bytes: &[u8]) -> Sha256Digest {
@@ -178,6 +226,7 @@ struct ResolvedWorkspaceFile {
     file_name: String,
     canonical_path: PathBuf,
     file_fd: OwnedFd,
+    identity: FileIdentity,
     mode_bits: u32,
     byte_len: u64,
 }
@@ -186,8 +235,9 @@ struct ResolvedWorkspaceFile {
 /// `5.4.5`).
 ///
 /// Guarantees:
-/// - Rejects symlinks escaping the workspace root, symlink loops, directories, FIFOs, sockets, and
-///   devices with [`RpcErrorCode::InvalidPath`].
+/// - Walks every segment and symbolic-link target strictly through open directory descriptors
+///   rooted at `workspace_canon` with `O_NOFOLLOW`, rejecting escaping symlinks, symlink loops,
+///   directories, FIFOs, sockets, and devices with [`RpcErrorCode::InvalidPath`].
 /// - Opens with `O_NONBLOCK | O_CLOEXEC` and verifies `fstat` `S_IFREG` before reading so special
 ///   files never hang `atcd`.
 /// - Caps reads at `MAX_EDITABLE_FILE_LEN + 1` bytes so multi-gigabyte files return
@@ -231,18 +281,44 @@ pub fn read_workspace_file(
 ///
 /// Guarantees:
 /// - Rejects payloads larger than `MAX_EDITABLE_FILE_LEN` prior to touching disk.
-/// - Serializes concurrent `WriteFile` operations on the same canonical file via `locks`.
+/// - Serializes concurrent `atcd` `WriteFile` operations on the same canonical file via `locks`.
+/// - Resolves every directory and symlink strictly through pinned workspace directory descriptors
+///   (`O_NOFOLLOW`), preventing concurrent ancestor-to-symlink swaps from escaping the workspace.
 /// - Streams on-disk bytes through SHA-256 in fixed `64`-KiB chunks under the lock so even large
 ///   externally modified files return [`WriteFileResult::Conflict`] without touching disk.
-/// - Preserves permission mode bits (`0o777`) via `fchmod` on a sibling temporary file created
-///   with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, flushes via `sync_all`, and replaces the
-///   target atomically via `renameat(2)`, cleaning up the temporary file on any error.
+/// - Stages, `fchmod`-preserves (`0o777`), and `sync_all`-flushes a sibling temporary file
+///   (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`), then re-verifies destination inode/metadata
+///   and SHA-256 right before `renameat(2)`, returning [`WriteFileResult::Conflict`] (and unlinking
+///   the temporary file) if an external writer modified or replaced the target during staging.
+/// - **Residual POSIX limit**: standard POSIX `renameat(2)` does not perform an atomic kernel
+///   compare-and-swap on the destination inode or content digest. While pre-commit re-verification
+///   eliminates the entire slow write-and-`sync_all` window and `FileWriteLocks` strictly
+///   linearizes all `atcd` saves, an uncoordinated external process writing in the microsecond
+///   window between the final re-check and `renameat(2)` cannot be prevented by POSIX alone.
 pub fn write_workspace_file(
     workspace_canon: &CanonicalWorkspacePath,
     rel_path: &RelFilePath,
     content: &str,
     expected_sha256: Sha256Digest,
     locks: &FileWriteLocks,
+) -> Result<WriteFileResult, RpcError> {
+    write_workspace_file_with_hook(
+        workspace_canon,
+        rel_path,
+        content,
+        expected_sha256,
+        locks,
+        || {},
+    )
+}
+
+fn write_workspace_file_with_hook(
+    workspace_canon: &CanonicalWorkspacePath,
+    rel_path: &RelFilePath,
+    content: &str,
+    expected_sha256: Sha256Digest,
+    locks: &FileWriteLocks,
+    mut before_commit_hook: impl FnMut(),
 ) -> Result<WriteFileResult, RpcError> {
     check_write_payload_len(content)?;
 
@@ -260,18 +336,31 @@ pub fn write_workspace_file(
                 return Ok(None);
             }
 
+            let initial_identity = resolved.identity;
+            let preserved_mode = resolved.mode_bits & PRESERVED_PERM_MASK;
             let current_sha256 = hash_open_file(resolved.file_fd)?;
             if let Err(conflict) = check_expected_sha256(current_sha256, expected_sha256) {
                 return Ok(Some(conflict));
             }
 
-            let preserved_mode = resolved.mode_bits & PRESERVED_PERM_MASK;
-            atomic_replace_file(
+            let staged =
+                stage_temp_file(&resolved.parent_dir_fd, content.as_bytes(), preserved_mode)?;
+
+            before_commit_hook();
+
+            // Re-check destination immediately before `renameat(2)` (after slow disk writes and
+            // `sync_all` have finished) so external edits or atomic-rename replacements are
+            // detected as conflicts rather than silently overwritten.
+            if let Some(conflict) = recheck_target_before_commit(
                 &resolved.parent_dir_fd,
                 &resolved.file_name,
-                content.as_bytes(),
-                preserved_mode,
-            )?;
+                initial_identity,
+                expected_sha256,
+            )? {
+                return Ok(Some(conflict));
+            }
+
+            staged.commit_over(&resolved.file_name)?;
 
             let new_sha256 = sha256_bytes(content.as_bytes());
             Ok(Some(WriteFileResult::Saved { new_sha256 }))
@@ -286,6 +375,40 @@ pub fn write_workspace_file(
         RpcErrorCode::IoError,
         "workspace file target changed repeatedly during WriteFile; retry save",
     ))
+}
+
+fn recheck_target_before_commit(
+    parent_dir_fd: &OwnedFd,
+    target_file_name: &str,
+    initial_identity: FileIdentity,
+    expected_sha256: Sha256Digest,
+) -> Result<Option<WriteFileResult>, RpcError> {
+    let rechecked_fd = openat(
+        parent_dir_fd,
+        target_file_name,
+        FILE_OPEN_READ_FLAGS,
+        Mode::empty(),
+    )
+    .map_err(|err| map_leaf_open_errno(err, "re-verifying target file before commit"))?;
+
+    let st = fstat(&rechecked_fd)
+        .map_err(|err| map_errno(err, "re-checking target metadata before commit"))?;
+    let file_type = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+    if file_type != SFlag::S_IFREG {
+        return Err(RpcError::new(
+            RpcErrorCode::InvalidPath,
+            "target file was replaced by a non-regular file before commit",
+        ));
+    }
+
+    let current_identity = FileIdentity::from_stat(&st);
+    if current_identity != initial_identity {
+        let current_sha256 = hash_open_file(rechecked_fd)?;
+        if let Err(conflict) = check_expected_sha256(current_sha256, expected_sha256) {
+            return Ok(Some(conflict));
+        }
+    }
+    Ok(None)
 }
 
 fn hash_open_file(file_fd: OwnedFd) -> Result<Sha256Digest, RpcError> {
@@ -305,27 +428,27 @@ fn hash_open_file(file_fd: OwnedFd) -> Result<Sha256Digest, RpcError> {
     Ok(Sha256Digest::from_bytes(digest))
 }
 
-struct TempFileGuard<'a> {
+struct StagedTempFile<'a> {
     parent_dir_fd: &'a OwnedFd,
     tmp_name: String,
     armed: bool,
 }
 
-impl<'a> TempFileGuard<'a> {
-    fn new(parent_dir_fd: &'a OwnedFd, tmp_name: String) -> Self {
-        Self {
-            parent_dir_fd,
-            tmp_name,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
+impl<'a> StagedTempFile<'a> {
+    fn commit_over(mut self, target_file_name: &str) -> Result<(), RpcError> {
+        renameat(
+            self.parent_dir_fd,
+            self.tmp_name.as_str(),
+            self.parent_dir_fd,
+            target_file_name,
+        )
+        .map_err(|err| map_errno(err, "atomically renaming WriteFile temporary file"))?;
         self.armed = false;
+        Ok(())
     }
 }
 
-impl Drop for TempFileGuard<'_> {
+impl Drop for StagedTempFile<'_> {
     fn drop(&mut self) {
         if self.armed
             && let Err(err) = unlinkat(
@@ -344,12 +467,11 @@ impl Drop for TempFileGuard<'_> {
     }
 }
 
-fn atomic_replace_file(
-    parent_dir_fd: &OwnedFd,
-    target_file_name: &str,
+fn stage_temp_file<'a>(
+    parent_dir_fd: &'a OwnedFd,
     bytes: &[u8],
     preserved_mode: u32,
-) -> Result<(), RpcError> {
+) -> Result<StagedTempFile<'a>, RpcError> {
     let pid = std::process::id();
     let mut created = None;
 
@@ -378,7 +500,11 @@ fn atomic_replace_file(
         ));
     };
 
-    let mut guard = TempFileGuard::new(parent_dir_fd, tmp_name.clone());
+    let staged = StagedTempFile {
+        parent_dir_fd,
+        tmp_name,
+        armed: true,
+    };
     let mut tmp_file = File::from(tmp_fd);
     tmp_file
         .write_all(bytes)
@@ -391,17 +517,12 @@ fn atomic_replace_file(
         .map_err(|err| map_io_error(&err, "syncing temporary file for WriteFile"))?;
     drop(tmp_file);
 
-    renameat(
-        parent_dir_fd,
-        tmp_name.as_str(),
-        parent_dir_fd,
-        target_file_name,
-    )
-    .map_err(|err| map_errno(err, "atomically renaming WriteFile temporary file"))?;
-    guard.disarm();
-    Ok(())
+    Ok(staged)
 }
 
+/// Resolves `rel_path` strictly inside `workspace_canon` using `openat(..., O_NOFOLLOW)` and
+/// `readlinkat` from a single pinned workspace root descriptor (`RESOLVE_IN_ROOT` semantics),
+/// never reopening checked absolute paths by name.
 fn resolve_contained_workspace_file(
     workspace_canon: &CanonicalWorkspacePath,
     rel_path: &RelFilePath,
@@ -415,191 +536,262 @@ fn resolve_contained_workspace_file(
         ));
     }
 
-    let mut current_dir_fd = open(&root_canon, DIR_OPEN_FLAGS, Mode::empty())
+    let root_fd = open(&root_canon, DIR_OPEN_FLAGS, Mode::empty())
         .map_err(|err| map_errno(err, "opening workspace root directory"))?;
-    let mut current_canon = root_canon.clone();
+    let mut dir_stack: Vec<(String, OwnedFd)> = Vec::new();
+    let mut pending: VecDeque<String> = rel_path.segments().map(str::to_owned).collect();
+    let mut symlink_hops: usize = 0;
 
-    if let Some(parent_rel) = rel_path.parent() {
-        for segment in parent_rel.segments() {
-            (current_dir_fd, current_canon) =
-                step_contained_dir(&root_canon, current_dir_fd, &current_canon, segment)?;
+    while let Some(seg) = pending.pop_front() {
+        let is_leaf = pending.is_empty();
+        let current_fd: BorrowedFd<'_> = dir_stack
+            .last()
+            .map_or_else(|| root_fd.as_fd(), |(_, fd)| fd.as_fd());
+
+        if !is_leaf {
+            match openat(current_fd, seg.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty()) {
+                Ok(child_fd) => {
+                    dir_stack.push((seg, child_fd));
+                },
+                Err(Errno::ENOENT) => {
+                    return Err(RpcError::new(
+                        RpcErrorCode::NotFound,
+                        "parent directory in workspace path does not exist",
+                    ));
+                },
+                Err(Errno::ELOOP | Errno::ENOTDIR | Errno::EMLINK) => {
+                    match readlinkat(current_fd, seg.as_str()) {
+                        Ok(raw_target) => {
+                            symlink_hops += 1;
+                            if symlink_hops > MAX_SYMLINK_HOPS {
+                                return Err(RpcError::new(
+                                    RpcErrorCode::InvalidPath,
+                                    "symbolic link loop in workspace path",
+                                ));
+                            }
+                            apply_symlink_target(
+                                &root_canon,
+                                &mut dir_stack,
+                                &mut pending,
+                                Path::new(&raw_target),
+                            )?;
+                        },
+                        Err(Errno::EINVAL) => {
+                            return Err(RpcError::new(
+                                RpcErrorCode::NotADirectory,
+                                "intermediate workspace path component is not a directory",
+                            ));
+                        },
+                        Err(Errno::ENOENT) => {
+                            return Err(RpcError::new(
+                                RpcErrorCode::NotFound,
+                                "parent directory in workspace path does not exist",
+                            ));
+                        },
+                        Err(err) => {
+                            return Err(map_errno(
+                                err,
+                                "reading workspace directory symbolic link",
+                            ));
+                        },
+                    }
+                },
+                Err(err) => return Err(map_errno(err, "opening workspace directory segment")),
+            }
+        } else {
+            match openat(
+                current_fd,
+                seg.as_str(),
+                FILE_OPEN_READ_FLAGS,
+                Mode::empty(),
+            ) {
+                Ok(file_fd) => {
+                    let mut canonical_path = root_canon.clone();
+                    for (dir_name, _) in &dir_stack {
+                        canonical_path.push(dir_name);
+                    }
+                    canonical_path.push(&seg);
+                    let parent_dir_fd = dir_stack.pop().map_or(root_fd, |(_, fd)| fd);
+                    return verify_regular_file(parent_dir_fd, seg, canonical_path, file_fd);
+                },
+                Err(Errno::ENOENT) => {
+                    return Err(RpcError::new(
+                        RpcErrorCode::NotFound,
+                        "workspace file does not exist",
+                    ));
+                },
+                Err(Errno::ELOOP | Errno::EMLINK) => match readlinkat(current_fd, seg.as_str()) {
+                    Ok(raw_target) => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_SYMLINK_HOPS {
+                            return Err(RpcError::new(
+                                RpcErrorCode::InvalidPath,
+                                "symbolic link loop in workspace path",
+                            ));
+                        }
+                        apply_symlink_target(
+                            &root_canon,
+                            &mut dir_stack,
+                            &mut pending,
+                            Path::new(&raw_target),
+                        )?;
+                        if pending.is_empty() {
+                            // Symlink resolved directly to a workspace directory (such as root or
+                            // `..` pointing at a parent dir) rather than a regular file.
+                            return Err(RpcError::new(
+                                RpcErrorCode::InvalidPath,
+                                "workspace symbolic link points to a directory, not a regular file",
+                            ));
+                        }
+                    },
+                    Err(Errno::ENOENT) => {
+                        return Err(RpcError::new(
+                            RpcErrorCode::NotFound,
+                            "workspace file does not exist",
+                        ));
+                    },
+                    Err(err) => return Err(map_errno(err, "reading workspace file symbolic link")),
+                },
+                Err(err) => return Err(map_leaf_open_errno(err, "opening workspace file")),
+            }
         }
     }
 
-    let leaf_name = rel_path.file_name();
-    open_contained_leaf_file(&root_canon, current_dir_fd, &current_canon, leaf_name)
+    Err(RpcError::new(
+        RpcErrorCode::InvalidPath,
+        "workspace path resolved to a directory, not a regular file",
+    ))
 }
 
-fn step_contained_dir(
+/// Applies a symbolic-link target against `(root_canon, dir_stack)` without opening any path
+/// outside `root_fd`:
+/// - Relative targets pop `dir_stack` on `..` (failing immediately with `InvalidPath` if `..`
+///   attempts to escape above `root_fd`) and prepend remaining segments to `pending`.
+/// - Absolute targets are lexically normalized and matched against `root_canon` (resolving solely
+///   non-workspace OS prefix aliases such as `/tmp` -> `/private/tmp`, never canonicalizing inside
+///   the workspace); matching targets reset `dir_stack` to `root_fd` and prepend the remaining
+///   workspace-relative segments to `pending`, while targets outside `root_canon` fail immediately
+///   with `InvalidPath`.
+fn apply_symlink_target(
     root_canon: &Path,
-    parent_fd: OwnedFd,
-    current_canon: &Path,
-    segment: &str,
-) -> Result<(OwnedFd, PathBuf), RpcError> {
-    match openat(&parent_fd, segment, DIR_NOFOLLOW_FLAGS, Mode::empty()) {
-        Ok(child_fd) => {
-            let candidate = current_canon.join(segment);
-            let resolved = fs::canonicalize(&candidate)
-                .map_err(|err| map_io_error(&err, "canonicalizing workspace directory segment"))?;
-            if !resolved.starts_with(root_canon) {
-                return Err(RpcError::new(
-                    RpcErrorCode::InvalidPath,
-                    "workspace path segment resolves outside workspace root",
-                ));
-            }
-            Ok((child_fd, resolved))
-        },
-        Err(Errno::ENOENT) => Err(RpcError::new(
-            RpcErrorCode::NotFound,
-            "parent directory in workspace path does not exist",
-        )),
-        Err(Errno::ELOOP | Errno::ENOTDIR | Errno::EMLINK) => {
-            let candidate = current_canon.join(segment);
-            let meta = fs::symlink_metadata(&candidate)
-                .map_err(|err| map_io_error(&err, "inspecting workspace directory segment"))?;
-            if meta.file_type().is_symlink() {
-                match fs::canonicalize(&candidate) {
-                    Ok(resolved) => {
-                        if !resolved.starts_with(root_canon) {
-                            return Err(RpcError::new(
-                                RpcErrorCode::InvalidPath,
-                                "symbolic link in workspace path resolves outside workspace root",
-                            ));
-                        }
-                        if !resolved.is_dir() {
-                            return Err(RpcError::new(
-                                RpcErrorCode::NotADirectory,
-                                "symbolic link in workspace path points to a non-directory",
-                            ));
-                        }
-                        let target_fd = open(&resolved, DIR_NOFOLLOW_FLAGS, Mode::empty())
-                            .map_err(|err| map_errno(err, "opening resolved symbolic link dir"))?;
-                        Ok((target_fd, resolved))
-                    },
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        let raw_target = fs::read_link(&candidate).map_err(|read_err| {
-                            map_io_error(&read_err, "reading dangling symbolic link")
-                        })?;
-                        let lexical = lexical_resolve_link(current_canon, &raw_target);
-                        if !lexical.starts_with(root_canon) {
-                            return Err(RpcError::new(
-                                RpcErrorCode::InvalidPath,
-                                "dangling symbolic link in workspace path points outside workspace root",
-                            ));
-                        }
-                        Err(RpcError::new(
-                            RpcErrorCode::NotFound,
-                            "dangling symbolic link target does not exist",
-                        ))
-                    },
-                    Err(err) => Err(map_io_error(&err, "resolving symbolic link in workspace")),
-                }
-            } else if !meta.file_type().is_dir() {
-                Err(RpcError::new(
-                    RpcErrorCode::NotADirectory,
-                    "intermediate workspace path component is not a directory",
-                ))
-            } else {
-                let resolved = fs::canonicalize(&candidate).map_err(|err| {
-                    map_io_error(&err, "canonicalizing workspace directory segment")
-                })?;
-                if !resolved.starts_with(root_canon) {
+    dir_stack: &mut Vec<(String, OwnedFd)>,
+    pending: &mut VecDeque<String>,
+    raw_target: &Path,
+) -> Result<(), RpcError> {
+    if raw_target.is_absolute() {
+        let rel_tail = strip_workspace_root_from_absolute_target(root_canon, raw_target)?;
+        dir_stack.clear();
+        let mut to_prepend = Vec::new();
+        for comp in rel_tail.components() {
+            match comp {
+                Component::CurDir => {},
+                Component::Normal(part) => {
+                    let s = part.to_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcErrorCode::InvalidPath,
+                            "symbolic link target contains non-UTF-8 path segment",
+                        )
+                    })?;
+                    to_prepend.push(s.to_owned());
+                },
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(RpcError::new(
                         RpcErrorCode::InvalidPath,
-                        "workspace directory segment resolves outside workspace root",
-                    ));
-                }
-                let dir_fd = open(&resolved, DIR_OPEN_FLAGS, Mode::empty())
-                    .map_err(|err| map_errno(err, "opening canonical workspace directory"))?;
-                Ok((dir_fd, resolved))
-            }
-        },
-        Err(err) => Err(map_errno(err, "opening workspace directory segment")),
-    }
-}
-
-fn open_contained_leaf_file(
-    root_canon: &Path,
-    parent_fd: OwnedFd,
-    parent_canon: &Path,
-    leaf_name: &str,
-) -> Result<ResolvedWorkspaceFile, RpcError> {
-    match openat(&parent_fd, leaf_name, FILE_OPEN_READ_FLAGS, Mode::empty()) {
-        Ok(file_fd) => {
-            let canonical_path = parent_canon.join(leaf_name);
-            if !canonical_path.starts_with(root_canon) {
-                return Err(RpcError::new(
-                    RpcErrorCode::InvalidPath,
-                    "workspace file resolves outside workspace root",
-                ));
-            }
-            verify_regular_file(parent_fd, leaf_name.to_owned(), canonical_path, file_fd)
-        },
-        Err(Errno::ENOENT) => Err(RpcError::new(
-            RpcErrorCode::NotFound,
-            "workspace file does not exist",
-        )),
-        Err(Errno::ELOOP | Errno::EMLINK) => {
-            let candidate = parent_canon.join(leaf_name);
-            let target_canon = match fs::canonicalize(&candidate) {
-                Ok(resolved) => resolved,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    let raw_target = fs::read_link(&candidate).map_err(|read_err| {
-                        map_io_error(&read_err, "reading dangling symbolic link")
-                    })?;
-                    let lexical = lexical_resolve_link(parent_canon, &raw_target);
-                    if !lexical.starts_with(root_canon) {
-                        return Err(RpcError::new(
-                            RpcErrorCode::InvalidPath,
-                            "dangling symbolic link points outside workspace root",
-                        ));
-                    }
-                    return Err(RpcError::new(
-                        RpcErrorCode::NotFound,
-                        "dangling symbolic link target does not exist",
+                        "symbolic link target escapes workspace root",
                     ));
                 },
-                Err(err) => return Err(map_io_error(&err, "resolving workspace file symlink")),
-            };
-
-            if !target_canon.starts_with(root_canon) {
-                return Err(RpcError::new(
-                    RpcErrorCode::InvalidPath,
-                    "symbolic link resolves outside workspace root",
-                ));
             }
+        }
+        for seg in to_prepend.into_iter().rev() {
+            pending.push_front(seg);
+        }
+        return Ok(());
+    }
 
-            let target_parent = target_canon.parent().ok_or_else(|| {
-                RpcError::new(
-                    RpcErrorCode::InvalidPath,
-                    "resolved symbolic link target has no parent directory",
-                )
-            })?;
-            let target_name = target_canon
-                .file_name()
-                .and_then(|os| os.to_str())
-                .ok_or_else(|| {
+    let mut to_prepend: Vec<String> = Vec::new();
+    for comp in raw_target.components() {
+        match comp {
+            Component::CurDir => {},
+            Component::ParentDir => {
+                if to_prepend.pop().is_none() && dir_stack.pop().is_none() {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InvalidPath,
+                        "symbolic link target escapes workspace root",
+                    ));
+                }
+            },
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| {
                     RpcError::new(
                         RpcErrorCode::InvalidPath,
-                        "resolved symbolic link target filename is not valid UTF-8",
+                        "symbolic link target contains non-UTF-8 path segment",
                     )
-                })?
-                .to_owned();
-
-            let target_parent_fd = open(target_parent, DIR_OPEN_FLAGS, Mode::empty())
-                .map_err(|err| map_errno(err, "opening symbolic link target parent directory"))?;
-            let target_file_fd = openat(
-                &target_parent_fd,
-                target_name.as_str(),
-                FILE_OPEN_READ_FLAGS,
-                Mode::empty(),
-            )
-            .map_err(|err| map_leaf_open_errno(err, "opening symbolic link target file"))?;
-
-            verify_regular_file(target_parent_fd, target_name, target_canon, target_file_fd)
-        },
-        Err(err) => Err(map_leaf_open_errno(err, "opening workspace file")),
+                })?;
+                to_prepend.push(s.to_owned());
+            },
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(RpcError::new(
+                    RpcErrorCode::InvalidPath,
+                    "unexpected root component in relative symbolic link target",
+                ));
+            },
+        }
     }
+
+    for seg in to_prepend.into_iter().rev() {
+        pending.push_front(seg);
+    }
+    Ok(())
+}
+
+/// Lexically normalizes an absolute symlink target and strips the workspace root prefix without
+/// ever canonicalizing paths beneath `root_canon`.
+fn strip_workspace_root_from_absolute_target(
+    root_canon: &Path,
+    raw_target: &Path,
+) -> Result<PathBuf, RpcError> {
+    let mut normalized = PathBuf::new();
+    for comp in raw_target.components() {
+        match comp {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {},
+            Component::ParentDir => {
+                normalized.pop();
+            },
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    if let Ok(rel) = normalized.strip_prefix(root_canon) {
+        return Ok(rel.to_path_buf());
+    }
+
+    // Handle OS-level symlinked ancestor prefixes above the workspace root (such as `/tmp` ->
+    // `/private/tmp` on macOS) by checking prefixes from shallowest to deepest and stopping
+    // immediately at the first prefix whose canonical path equals `root_canon`.
+    let mut prefix = PathBuf::new();
+    let components: Vec<_> = normalized.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        prefix.push(comp.as_os_str());
+        if idx == 0 {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(&prefix)
+            && canon == root_canon
+        {
+            let mut tail = PathBuf::new();
+            for rest in &components[idx + 1..] {
+                tail.push(rest.as_os_str());
+            }
+            return Ok(tail);
+        }
+    }
+
+    Err(RpcError::new(
+        RpcErrorCode::InvalidPath,
+        "symbolic link resolves outside workspace root",
+    ))
 }
 
 fn verify_regular_file(
@@ -617,13 +809,15 @@ fn verify_regular_file(
         ));
     }
 
-    let mode_bits = u32::from(st.st_mode);
+    let mode_bits = stat_mode_to_u32(st.st_mode);
     let byte_len = u64::try_from(st.st_size).unwrap_or(0);
+    let identity = FileIdentity::from_stat(&st);
     Ok(ResolvedWorkspaceFile {
         parent_dir_fd,
         file_name,
         canonical_path,
         file_fd,
+        identity,
         mode_bits,
         byte_len,
     })
@@ -758,7 +952,7 @@ mod tests {
         let root = make_test_root("read")?;
         let ws_dir = root.join("ws");
         let outside = root.join("outside");
-        fs::create_dir_all(ws_dir.join("src"))?;
+        fs::create_dir_all(ws_dir.join("src/nested"))?;
         fs::create_dir_all(&outside)?;
         let ws = canonical_ws(&ws_dir)?;
 
@@ -793,25 +987,34 @@ mod tests {
             byte_len: MAX_EDITABLE_FILE_LEN + 1,
         });
 
-        // 4. In-workspace symlink succeeds; escaping symlink, dangling-outside, and loop fail `InvalidPath`.
+        // 4. In-workspace absolute and relative symlinks (including parent-dir symlinks) succeed;
+        //    escaping symlinks, relative `..` escapes, dangling-outside, and loops fail `InvalidPath`.
         symlink(ws_dir.join("src/lib.rs"), ws_dir.join("alias.rs"))?;
-        let read_alias = read_workspace_file(&ws, &RelFilePath::try_new("alias.rs")?)
-            .map_err(|err| format!("read alias.rs failed: {err:?}"))?;
-        assert_eq!(read_alias, read_ok);
+        symlink("../lib.rs", ws_dir.join("src/nested/rel_alias.rs"))?;
+        symlink("src", ws_dir.join("src_link"))?;
+        for valid_link in ["alias.rs", "src/nested/rel_alias.rs", "src_link/lib.rs"] {
+            let read_alias = read_workspace_file(&ws, &RelFilePath::try_new(valid_link)?)
+                .map_err(|err| format!("read {valid_link} failed: {err:?}"))?;
+            assert_eq!(read_alias, read_ok);
+        }
 
         fs::write(outside.join("secret.txt"), "secret")?;
         symlink(outside.join("secret.txt"), ws_dir.join("escape.txt"))?;
+        symlink("../outside/secret.txt", ws_dir.join("rel_escape.txt"))?;
         symlink(&outside, ws_dir.join("escape_dir"))?;
         symlink(outside.join("missing"), ws_dir.join("dangling_out"))?;
         symlink(ws_dir.join("missing_in"), ws_dir.join("dangling_in"))?;
         symlink(ws_dir.join("loop_b"), ws_dir.join("loop_a"))?;
         symlink(ws_dir.join("loop_a"), ws_dir.join("loop_b"))?;
+        symlink("..", ws_dir.join("src/root_link"))?;
 
         for bad in [
             "escape.txt",
+            "rel_escape.txt",
             "escape_dir/secret.txt",
             "dangling_out",
             "loop_a",
+            "src/root_link",
         ] {
             let err = read_workspace_file(&ws, &RelFilePath::try_new(bad)?)
                 .expect_err(&format!("expected InvalidPath for {bad}"));
@@ -962,6 +1165,66 @@ mod tests {
             new_sha256: sha256_bytes(final_body.as_bytes()),
         });
         assert_eq!(fs::read_to_string(&script_path)?, final_body);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_file_detects_external_modification_and_replacement_during_staging()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_test_root("ext-race")?;
+        let ws_dir = root.join("ws");
+        fs::create_dir_all(&ws_dir)?;
+        let ws = canonical_ws(&ws_dir)?;
+        let locks = FileWriteLocks::default();
+        let target_path = ws_dir.join("doc.txt");
+        let rel = RelFilePath::try_new("doc.txt")?;
+
+        // Case 1: external atomic-rename replacement occurs after temp file staging + `sync_all`.
+        fs::write(&target_path, "v1")?;
+        let v1_sha = sha256_bytes(b"v1");
+        let ext_replaced_body = "external atomic rename save";
+        let ext_replaced_sha = sha256_bytes(ext_replaced_body.as_bytes());
+        let res_rename =
+            write_workspace_file_with_hook(&ws, &rel, "daemon stale save", v1_sha, &locks, || {
+                let ext_tmp = ws_dir.join(".external.tmp");
+                let _ = fs::write(&ext_tmp, ext_replaced_body);
+                let _ = fs::rename(&ext_tmp, &target_path);
+            })
+            .map_err(|err| format!("unexpected error on external replace: {err:?}"))?;
+        assert_eq!(res_rename, WriteFileResult::Conflict {
+            current_sha256: ext_replaced_sha,
+        });
+        assert_eq!(fs::read_to_string(&target_path)?, ext_replaced_body);
+
+        // Case 2: external in-place edit (same inode, different size/mtime) occurs during staging.
+        let ext_inplace_body = "external in-place edit with new length";
+        let ext_inplace_sha = sha256_bytes(ext_inplace_body.as_bytes());
+        let res_inplace = write_workspace_file_with_hook(
+            &ws,
+            &rel,
+            "daemon stale save 2",
+            ext_replaced_sha,
+            &locks,
+            || {
+                let _ = fs::write(&target_path, ext_inplace_body);
+            },
+        )
+        .map_err(|err| format!("unexpected error on external in-place edit: {err:?}"))?;
+        assert_eq!(res_inplace, WriteFileResult::Conflict {
+            current_sha256: ext_inplace_sha,
+        });
+        assert_eq!(fs::read_to_string(&target_path)?, ext_inplace_body);
+
+        // Zero leftover temporary files after aborted commits.
+        for entry in fs::read_dir(&ws_dir)? {
+            let name = entry?.file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".atc-write-"),
+                "found leftover temp file {name:?}"
+            );
+        }
 
         fs::remove_dir_all(&root)?;
         Ok(())

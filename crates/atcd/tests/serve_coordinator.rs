@@ -3172,28 +3172,80 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
 
     // 2. Exact `8`-MiB file succeeds over Base64 wire framing; `8 MiB + 1` returns `TooLarge`;
     //    invalid UTF-8 returns `InvalidUtf8`.
+    let exact_max_rel = RelFilePath::try_new("exact_8mib.txt")?;
     client1
         .send_control(&ClientControl::Request {
             id: RequestId::new(4),
             op: RequestOp::ReadFile {
                 workspace_id: ws_id,
-                rel_path: RelFilePath::try_new("exact_8mib.txt")?,
+                rel_path: exact_max_rel.clone(),
             },
         })
         .await?;
-    match client1
+    let exact_max_sha = match client1
         .next_control(Duration::from_secs(5))
         .await?
         .ok_or("missing 8-MiB ReadFile response")?
     {
         ServerControl::Response {
             id,
-            result: Ok(ResponseBody::FileRead(FileReadResult::Utf8 { content, .. })),
+            result: Ok(ResponseBody::FileRead(FileReadResult::Utf8 { content, sha256 })),
         } if id == RequestId::new(4) => {
             assert_eq!(content.len(), usize::try_from(MAX_EDITABLE_FILE_LEN)?);
+            sha256
         },
         other => return Err(format!("unexpected 8-MiB ReadFile response: {other:?}").into()),
-    }
+    };
+
+    // 2b. `WriteFile` at exact `8` MiB succeeds end-to-end; `8 MiB + 1` fails without modifying disk.
+    let updated_exact_max = "b".repeat(usize::try_from(MAX_EDITABLE_FILE_LEN)?);
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(15),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path: exact_max_rel.clone(),
+                content: updated_exact_max.clone(),
+                expected_sha256: exact_max_sha,
+            },
+        })
+        .await?;
+    let updated_exact_max_sha = match client1
+        .next_control(Duration::from_secs(5))
+        .await?
+        .ok_or("missing 8-MiB WriteFile response")?
+    {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileWritten(WriteFileResult::Saved { new_sha256 })),
+        } if id == RequestId::new(15) => new_sha256,
+        other => return Err(format!("unexpected 8-MiB WriteFile response: {other:?}").into()),
+    };
+    assert_eq!(fs::metadata(&exact_max_path)?.len(), MAX_EDITABLE_FILE_LEN);
+    assert!(fs::read(&exact_max_path)?.iter().all(|&b| b == b'b'));
+
+    let over_max_write = "c".repeat(usize::try_from(MAX_EDITABLE_FILE_LEN)? + 1);
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(16),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path: exact_max_rel,
+                content: over_max_write,
+                expected_sha256: updated_exact_max_sha,
+            },
+        })
+        .await?;
+    assert!(matches!(
+        client1.next_control(Duration::from_secs(5)).await?,
+        Some(ServerControl::Response {
+            id,
+            result: Err(ref err),
+        }) if id == RequestId::new(16) && err.code == RpcErrorCode::IoError
+    ));
+    // File on disk must remain untouched after rejecting `MAX_EDITABLE_FILE_LEN + 1` write.
+    assert_eq!(fs::metadata(&exact_max_path)?.len(), MAX_EDITABLE_FILE_LEN);
+    assert!(fs::read(&exact_max_path)?.iter().all(|&b| b == b'b'));
 
     client1
         .send_control(&ClientControl::Request {
