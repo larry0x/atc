@@ -1,9 +1,5 @@
 use {
     crate::error::DaemonError,
-    nix::{
-        errno::Errno,
-        poll::{PollFd, PollFlags, PollTimeout, poll},
-    },
     std::{
         collections::VecDeque,
         io::{ErrorKind, Read, Write},
@@ -11,7 +7,6 @@ use {
             fd::{AsFd, BorrowedFd},
             unix::net::UnixStream,
         },
-        time::Instant,
     },
 };
 
@@ -23,7 +18,6 @@ pub const MAX_HOLDER_FRAME_PAYLOAD_LEN: usize = 1_048_576;
 
 const DECODER_COMPACT_THRESHOLD: usize = 65_536;
 const SOCKET_READ_SCRATCH_LEN: usize = 16_384;
-const MAX_POLL_SLICE_MS: u128 = 30_000;
 
 /// Encodes `(tag, payload)` into a length-prefixed `[4-byte big-endian length][1-byte tag][payload]` frame.
 pub fn encode_raw_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, DaemonError> {
@@ -123,8 +117,8 @@ pub struct ReadOutcome {
     pub budget_exhausted: bool,
 }
 
-/// Non-blocking length-prefixed Unix-socket connection shared across `pty-holder`,
-/// `PtyHolderClient`, `atcd serve`, and future `acp-holder` peers.
+/// Non-blocking length-prefixed Unix-socket connection used by `pty-holder`'s synchronous
+/// `poll(2)` daemon loop (and future detached holder processes).
 ///
 /// Key invariants:
 /// 1. **Frame-aligned outbound retention**: Complete frames are appended atomically to `out_buf`
@@ -170,10 +164,6 @@ impl NonblockingFramedConn {
         self.stream.as_fd()
     }
 
-    pub fn out_buf_len(&self) -> usize {
-        self.out_buf.len()
-    }
-
     pub fn has_pending_writes(&self) -> bool {
         !self.write_broken && !self.out_buf.is_empty()
     }
@@ -194,15 +184,6 @@ impl NonblockingFramedConn {
         self.protocol_error
     }
 
-    pub fn is_healthy(&self) -> bool {
-        !self.read_closed && !self.write_broken && !self.protocol_error
-    }
-
-    pub fn mark_write_broken(&mut self) {
-        self.write_broken = true;
-        self.out_buf.clear();
-    }
-
     pub fn mark_outbound_overflow(&mut self) {
         self.outbound_overflow = true;
         self.write_broken = true;
@@ -211,17 +192,6 @@ impl NonblockingFramedConn {
 
     pub fn mark_protocol_error(&mut self) {
         self.protocol_error = true;
-    }
-
-    /// Returns `true` if a frame with `payload_len` bytes can be appended without exceeding `max_out_buf_bytes`.
-    pub fn can_enqueue_payload(&self, payload_len: usize) -> bool {
-        !self.write_broken
-            && payload_len <= MAX_HOLDER_FRAME_PAYLOAD_LEN
-            && self
-                .out_buf
-                .len()
-                .saturating_add(HOLDER_FRAME_HEADER_LEN + payload_len)
-                <= self.max_out_buf_bytes
     }
 
     /// Atomically appends an encoded `(tag, payload)` frame to `out_buf` if space permits.
@@ -339,72 +309,6 @@ impl NonblockingFramedConn {
                 Err(err)
             },
         }
-    }
-
-    /// Non-blockingly checks whether the OS socket currently reports `POLLOUT` (or hangup/error so
-    /// a subsequent `write` immediately surfaces the broken pipe).
-    pub fn is_writable_now(&self) -> Result<bool, DaemonError> {
-        loop {
-            let mut pfd = [PollFd::new(self.stream.as_fd(), PollFlags::POLLOUT)];
-            match poll(&mut pfd, PollTimeout::ZERO) {
-                Ok(0) => return Ok(false),
-                Ok(_) => {
-                    let revents = pfd[0].revents().unwrap_or(PollFlags::empty());
-                    return Ok(revents
-                        .intersects(PollFlags::POLLOUT | PollFlags::POLLHUP | PollFlags::POLLERR));
-                },
-                Err(Errno::EINTR) => continue,
-                Err(source) => {
-                    return Err(DaemonError::Nix {
-                        context: "polling holder IPC socket writability",
-                        source,
-                    });
-                },
-            }
-        }
-    }
-
-    /// Polls `flags` on the underlying socket until ready (`Ok(true)`) or `deadline` elapses (`Ok(false)`).
-    pub fn poll_until(
-        &self,
-        flags: PollFlags,
-        deadline: Option<Instant>,
-    ) -> Result<bool, DaemonError> {
-        loop {
-            let timeout = match deadline {
-                None => PollTimeout::NONE,
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Ok(false);
-                    }
-                    let rem = dl.duration_since(now);
-                    let ms = rem.as_millis().clamp(1, MAX_POLL_SLICE_MS) as u16;
-                    PollTimeout::from(ms)
-                },
-            };
-            let mut pfd = [PollFd::new(self.stream.as_fd(), flags)];
-            match poll(&mut pfd, timeout) {
-                Ok(0) => {
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        return Ok(false);
-                    }
-                },
-                Ok(_) => return Ok(true),
-                Err(Errno::EINTR) => continue,
-                Err(source) => {
-                    return Err(DaemonError::Nix {
-                        context: "polling holder IPC socket",
-                        source,
-                    });
-                },
-            }
-        }
-    }
-
-    /// Decomposes the connection into `(stream, decoder, out_buf)`.
-    pub fn into_parts(self) -> (UnixStream, FrameDecoder, VecDeque<u8>) {
-        (self.stream, self.decoder, self.out_buf)
     }
 }
 

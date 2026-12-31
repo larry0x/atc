@@ -435,7 +435,7 @@ pub enum ClientPtyInputState {
     Closed { latched_undelivered_bytes: usize },
 }
 
-/// Pure client-side (`PtyHolderClient` / `atcd serve`) credit-window tracker.
+/// Pure client-side (`HolderClient` / `atcd serve`) credit-window tracker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientInputFlow {
     capacity: usize,
