@@ -28,5 +28,6 @@ pub mod serve;
 pub mod store;
 pub mod terminal_attach;
 pub mod terminal_stream;
+pub mod terminal_tab;
 pub mod transport;
 pub mod workspace_ops;

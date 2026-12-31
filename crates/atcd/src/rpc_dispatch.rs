@@ -2,11 +2,15 @@ use {
     crate::{
         config::HarnessesConfig,
         error::DaemonError,
-        store::{CanonicalWorkspacePath, StateStore, current_utc_timestamp, generate_workspace_id},
+        pty_flow::TerminalWindowSize,
+        store::{
+            CanonicalWorkspacePath, HolderPid, StateStore, current_utc_timestamp,
+            generate_workspace_id,
+        },
     },
     atc_protocol::{
         DaemonEvent, HomeSubPath, RequestOp, ResponseBody, RpcError, RpcErrorCode, SeqNo,
-        SequencedSnapshot, WorkspaceId,
+        SequencedSnapshot, TabId, WorkspaceId,
     },
     std::io::ErrorKind,
 };
@@ -16,9 +20,30 @@ use {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestDispatch {
     GetSnapshot,
-    CloseWorkspace { workspace_id: WorkspaceId },
-    AsyncCreateWorkspace { sub_path: HomeSubPath },
+    CloseWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    AsyncCreateWorkspace {
+        sub_path: HomeSubPath,
+    },
     AsyncListHarnesses,
+    AsyncCreateTerminalTab {
+        workspace_id: WorkspaceId,
+        size: TerminalWindowSize,
+    },
+    AttachTerminalTab {
+        tab_id: TabId,
+    },
+    DetachTerminalTab {
+        tab_id: TabId,
+    },
+    ResizeTerminalTab {
+        tab_id: TabId,
+        size: TerminalWindowSize,
+    },
+    AsyncCloseTerminalTab {
+        tab_id: TabId,
+    },
     ImmediateError(RpcError),
 }
 
@@ -33,6 +58,39 @@ pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDi
             RequestDispatch::CloseWorkspace { workspace_id }
         },
         RequestOp::ListHarnesses => RequestDispatch::AsyncListHarnesses,
+        RequestOp::CreateTerminalTab {
+            workspace_id,
+            cols,
+            rows,
+            pixel_w,
+            pixel_h,
+        } => RequestDispatch::AsyncCreateTerminalTab {
+            workspace_id,
+            size: TerminalWindowSize {
+                cols,
+                rows,
+                pixel_w,
+                pixel_h,
+            },
+        },
+        RequestOp::AttachTerminalTab { tab_id } => RequestDispatch::AttachTerminalTab { tab_id },
+        RequestOp::DetachTerminalTab { tab_id } => RequestDispatch::DetachTerminalTab { tab_id },
+        RequestOp::ResizeTerminalTab {
+            tab_id,
+            cols,
+            rows,
+            pixel_w,
+            pixel_h,
+        } => RequestDispatch::ResizeTerminalTab {
+            tab_id,
+            size: TerminalWindowSize {
+                cols,
+                rows,
+                pixel_w,
+                pixel_h,
+            },
+        },
+        RequestOp::CloseTerminalTab { tab_id } => RequestDispatch::AsyncCloseTerminalTab { tab_id },
         other => RequestDispatch::ImmediateError(stub_rpc_error(&other, harnesses)),
     }
 }
@@ -56,14 +114,6 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
                 )
             }
         },
-        RequestOp::CreateTerminalTab { .. }
-        | RequestOp::AttachTerminalTab { .. }
-        | RequestOp::DetachTerminalTab { .. }
-        | RequestOp::ResizeTerminalTab { .. }
-        | RequestOp::CloseTerminalTab { .. } => RpcError::new(
-            RpcErrorCode::IoError,
-            "terminal tab supervision RPCs are not yet wired (planned for PR 2.8)",
-        ),
         RequestOp::MatchWorkspacePaths { .. }
         | RequestOp::ReadWorkspaceTree { .. }
         | RequestOp::ReadFile { .. }
@@ -83,7 +133,12 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
         RequestOp::GetSnapshot
         | RequestOp::CreateWorkspace { .. }
         | RequestOp::CloseWorkspace { .. }
-        | RequestOp::ListHarnesses => RpcError::new(
+        | RequestOp::ListHarnesses
+        | RequestOp::CreateTerminalTab { .. }
+        | RequestOp::AttachTerminalTab { .. }
+        | RequestOp::DetachTerminalTab { .. }
+        | RequestOp::ResizeTerminalTab { .. }
+        | RequestOp::CloseTerminalTab { .. } => RpcError::new(
             RpcErrorCode::IoError,
             "operation should be handled directly rather than stubbed",
         ),
@@ -179,12 +234,119 @@ pub fn commit_close_workspace(
     Ok((ResponseBody::Ack, (next_seq, event)))
 }
 
+/// Persists a newly spawned Terminal tab and its event sequence in one atomic SQLite transaction,
+/// advances `sequenced` by `1`, and returns both [`ResponseBody::Tab`] and `(SeqNo, DaemonEvent)`.
+pub fn commit_create_terminal_tab(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+    workspace_id: WorkspaceId,
+    title: &str,
+    holder_pid: Option<HolderPid>,
+) -> Result<(ResponseBody, (SeqNo, DaemonEvent)), RpcError> {
+    let next_seq = sequenced.seq().next().ok_or_else(|| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            "daemon event sequence counter overflowed",
+        )
+    })?;
+    let now = current_utc_timestamp().map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let persisted = store
+        .insert_terminal_tab_with_event_seq(tab_id, workspace_id, title, holder_pid, &now, next_seq)
+        .map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let event = DaemonEvent::TabUpserted {
+        tab: persisted.record.clone(),
+    };
+    sequenced.apply(next_seq, &event).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("snapshot reducer error: {err}"),
+        )
+    })?;
+    Ok((ResponseBody::Tab(persisted.record), (next_seq, event)))
+}
+
+/// Persists a Terminal tab's updated `OSC 0`/`2` title and advances `sequenced` by `1` whenever
+/// `title` differs from the tab's currently persisted title; returns `Ok(None)` when unchanged.
+pub fn commit_update_terminal_tab_title(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+    title: &str,
+) -> Result<Option<(SeqNo, DaemonEvent)>, RpcError> {
+    let current = sequenced
+        .snapshot()
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .ok_or_else(|| {
+            RpcError::new(RpcErrorCode::NotFound, &format!("tab '{tab_id}' not found"))
+        })?;
+    if current.title == title {
+        return Ok(None);
+    }
+
+    let next_seq = sequenced.seq().next().ok_or_else(|| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            "daemon event sequence counter overflowed",
+        )
+    })?;
+    let now = current_utc_timestamp().map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let persisted = store
+        .update_terminal_tab_title_with_event_seq(tab_id, title, &now, next_seq)
+        .map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let event = DaemonEvent::TabUpserted {
+        tab: persisted.record,
+    };
+    sequenced.apply(next_seq, &event).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("snapshot reducer error: {err}"),
+        )
+    })?;
+    Ok(Some((next_seq, event)))
+}
+
+/// Deletes a Terminal tab row and advances `meta.last_event_seq` in one atomic SQLite transaction,
+/// advances `sequenced` by `1`, and returns `(workspace_id, (SeqNo, DaemonEvent::TabRemoved))`.
+pub fn commit_remove_terminal_tab(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+) -> Result<(WorkspaceId, (SeqNo, DaemonEvent)), RpcError> {
+    let workspace_id = sequenced
+        .snapshot()
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .map(|tab| tab.workspace_id)
+        .ok_or_else(|| {
+            RpcError::new(RpcErrorCode::NotFound, &format!("tab '{tab_id}' not found"))
+        })?;
+
+    let next_seq = sequenced.seq().next().ok_or_else(|| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            "daemon event sequence counter overflowed",
+        )
+    })?;
+    store
+        .delete_tab_with_event_seq(tab_id, next_seq)
+        .map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let event = DaemonEvent::TabRemoved { tab_id };
+    sequenced.apply(next_seq, &event).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("snapshot reducer error: {err}"),
+        )
+    })?;
+    Ok((workspace_id, (next_seq, event)))
+}
+
 #[cfg(test)]
 mod tests {
-    use {
-        super::*,
-        atc_protocol::{HarnessKind, TabId},
-    };
+    use {super::*, atc_protocol::HarnessKind};
 
     #[test]
     fn classify_request_routes_phase_2_7_ops_and_deterministic_stubs() {
@@ -213,6 +375,60 @@ mod tests {
             RequestDispatch::CloseWorkspace {
                 workspace_id: ws_id
             }
+        );
+        assert_eq!(
+            classify_request(
+                RequestOp::CreateTerminalTab {
+                    workspace_id: ws_id,
+                    cols: 120,
+                    rows: 40,
+                    pixel_w: 960,
+                    pixel_h: 640,
+                },
+                &cfg,
+            ),
+            RequestDispatch::AsyncCreateTerminalTab {
+                workspace_id: ws_id,
+                size: TerminalWindowSize {
+                    cols: 120,
+                    rows: 40,
+                    pixel_w: 960,
+                    pixel_h: 640,
+                },
+            }
+        );
+        assert_eq!(
+            classify_request(RequestOp::AttachTerminalTab { tab_id }, &cfg),
+            RequestDispatch::AttachTerminalTab { tab_id }
+        );
+        assert_eq!(
+            classify_request(RequestOp::DetachTerminalTab { tab_id }, &cfg),
+            RequestDispatch::DetachTerminalTab { tab_id }
+        );
+        assert_eq!(
+            classify_request(
+                RequestOp::ResizeTerminalTab {
+                    tab_id,
+                    cols: 100,
+                    rows: 30,
+                    pixel_w: 800,
+                    pixel_h: 480,
+                },
+                &cfg,
+            ),
+            RequestDispatch::ResizeTerminalTab {
+                tab_id,
+                size: TerminalWindowSize {
+                    cols: 100,
+                    rows: 30,
+                    pixel_w: 800,
+                    pixel_h: 480,
+                },
+            }
+        );
+        assert_eq!(
+            classify_request(RequestOp::CloseTerminalTab { tab_id }, &cfg),
+            RequestDispatch::AsyncCloseTerminalTab { tab_id }
         );
 
         // Unconfigured harness returns `HarnessNotConfigured` immediately.

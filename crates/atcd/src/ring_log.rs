@@ -439,6 +439,125 @@ impl RingLog {
         )
     }
 
+    /// Inspects `(start_offset, end_offset)` of retained scrollback in `dir` read-only without
+    /// reading segment payload bytes (returning `(0, 0)` if `dir` or segments do not exist yet).
+    pub fn inspect_retained_range_from_dir(dir: &Path) -> Result<(u64, u64), DaemonError> {
+        let Some(segments) = open_ordered_segments_readonly(dir)? else {
+            return Ok((0, 0));
+        };
+        if segments.is_empty() {
+            return Ok((0, 0));
+        }
+        let start = segments[0].header.base_offset;
+        let end = segments[segments.len() - 1].end_offset();
+        Ok((start, end))
+    }
+
+    /// Reads up to `max_bytes` of retained payload starting at `from_offset` (or the oldest
+    /// retained byte if `RingLog` has rotated past `from_offset`), optionally clamped at
+    /// `max_end_offset`.
+    ///
+    /// Seeks directly to the requested byte offset inside already-opened segment descriptors
+    /// without reading the entire `8`-MiB ring into memory.
+    pub fn read_range_from_dir(
+        dir: &Path,
+        from_offset: u64,
+        max_bytes: usize,
+        max_end_offset: Option<u64>,
+    ) -> Result<RetainedScrollback, DaemonError> {
+        let Some(mut segments) = open_ordered_segments_readonly(dir)? else {
+            return Ok(RetainedScrollback {
+                start_offset: 0,
+                end_offset: 0,
+                bytes: Vec::new(),
+            });
+        };
+        if segments.is_empty() {
+            return Ok(RetainedScrollback {
+                start_offset: 0,
+                end_offset: 0,
+                bytes: Vec::new(),
+            });
+        }
+
+        let window_start = segments[0].header.base_offset;
+        let raw_window_end = segments[segments.len() - 1].end_offset();
+        let window_end = match max_end_offset {
+            Some(cap) => raw_window_end.min(cap),
+            None => raw_window_end,
+        };
+
+        let effective_start = from_offset.max(window_start);
+        if effective_start >= window_end || max_bytes == 0 {
+            return Ok(RetainedScrollback {
+                start_offset: effective_start,
+                end_offset: effective_start,
+                bytes: Vec::new(),
+            });
+        }
+
+        let effective_end = window_end.min(effective_start.saturating_add(max_bytes as u64));
+        let target_len = usize::try_from(effective_end - effective_start).unwrap_or(max_bytes);
+        let mut out = Vec::with_capacity(target_len);
+
+        let mut cursor = effective_start;
+        for seg in &mut segments {
+            if cursor >= effective_end {
+                break;
+            }
+            let seg_start = seg.header.base_offset;
+            let seg_end = seg.end_offset();
+            if seg_end <= cursor || seg_start >= effective_end {
+                continue;
+            }
+            let read_start = cursor.max(seg_start);
+            let read_end = effective_end.min(seg_end);
+            let rel_offset = read_start - seg_start;
+            let read_len = usize::try_from(read_end - read_start).unwrap_or(0);
+            if read_len == 0 {
+                continue;
+            }
+            seg.file
+                .seek(SeekFrom::Start(
+                    (SEGMENT_HEADER_LEN as u64).saturating_add(rel_offset),
+                ))
+                .map_err(|source| DaemonError::PathIo {
+                    context: "seeking RingLog segment for range read",
+                    path: seg.path.clone(),
+                    source,
+                })?;
+            let old_len = out.len();
+            out.resize(old_len + read_len, 0);
+            let mut filled = 0_usize;
+            while filled < read_len {
+                let n = seg
+                    .file
+                    .read(&mut out[old_len + filled..old_len + read_len])
+                    .map_err(|source| DaemonError::PathIo {
+                        context: "reading RingLog segment range bytes",
+                        path: seg.path.clone(),
+                        source,
+                    })?;
+                if n == 0 {
+                    out.truncate(old_len + filled);
+                    break;
+                }
+                filled += n;
+            }
+            cursor = read_start.saturating_add(filled as u64);
+            if filled < read_len {
+                break;
+            }
+        }
+
+        let end_offset = effective_start.saturating_add(out.len() as u64);
+        Ok(RetainedScrollback {
+            start_offset: effective_start,
+            end_offset,
+            bytes: out,
+        })
+    }
+
     /// Computes total on-disk bytes currently consumed by `a.log` and `b.log` inside `dir` ($B_{\text{tab}}$).
     pub fn total_disk_bytes(dir: &Path) -> Result<u64, DaemonError> {
         let mut total = 0_u64;
@@ -904,6 +1023,155 @@ fn truncate_excess_if_needed(path: &Path, payload_len: usize) -> Result<(), Daem
             })?;
     }
     Ok(())
+}
+
+struct OpenSegmentSnapshot {
+    path: PathBuf,
+    file: File,
+    header: SegmentHeader,
+    payload_len: u64,
+}
+
+impl OpenSegmentSnapshot {
+    const fn end_offset(&self) -> u64 {
+        self.header.base_offset.saturating_add(self.payload_len)
+    }
+}
+
+fn open_segment_snapshot(path: &Path) -> Result<Option<OpenSegmentSnapshot>, DaemonError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(DaemonError::PathIo {
+                context: "inspecting RingLog segment for range read",
+                path: path.to_path_buf(),
+                source,
+            });
+        },
+    };
+    if meta.file_type().is_symlink() {
+        return Err(DaemonError::SymlinkStatePath {
+            path: path.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_file() || meta.len() < SEGMENT_HEADER_LEN as u64 {
+        return Ok(None);
+    }
+
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(DaemonError::PathIo {
+                context: "opening RingLog segment for range read",
+                path: path.to_path_buf(),
+                source,
+            });
+        },
+    };
+    let file_meta = file.metadata().map_err(|source| DaemonError::PathIo {
+        context: "inspecting opened RingLog segment metadata",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if file_meta.len() < SEGMENT_HEADER_LEN as u64 {
+        return Ok(None);
+    }
+
+    let mut header_buf = [0_u8; SEGMENT_HEADER_LEN];
+    match file.read_exact(&mut header_buf) {
+        Ok(()) => {},
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(source) => {
+            return Err(DaemonError::PathIo {
+                context: "reading RingLog segment header for range read",
+                path: path.to_path_buf(),
+                source,
+            });
+        },
+    }
+    let Some(header) = SegmentHeader::decode(&header_buf) else {
+        return Ok(None);
+    };
+
+    let payload_len =
+        (file_meta.len() - SEGMENT_HEADER_LEN as u64).min(MAX_SEGMENT_PAYLOAD_LEN as u64);
+    Ok(Some(OpenSegmentSnapshot {
+        path: path.to_path_buf(),
+        file,
+        header,
+        payload_len,
+    }))
+}
+
+fn open_ordered_segments_readonly(
+    dir: &Path,
+) -> Result<Option<Vec<OpenSegmentSnapshot>>, DaemonError> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(DaemonError::PathIo {
+                context: "inspecting RingLog scrollback directory",
+                path: dir.to_path_buf(),
+                source,
+            });
+        },
+    };
+    if meta.file_type().is_symlink() {
+        return Err(DaemonError::SymlinkStatePath {
+            path: dir.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_dir() {
+        return Err(DaemonError::StatePathNotDirectory {
+            path: dir.to_path_buf(),
+        });
+    }
+
+    let seg_a = open_segment_snapshot(&dir.join(SegmentSlot::A.file_name()))?;
+    let seg_b = open_segment_snapshot(&dir.join(SegmentSlot::B.file_name()))?;
+    let ordered = match (seg_a, seg_b) {
+        (None, None) => Vec::new(),
+        (Some(a), None) => vec![a],
+        (None, Some(b)) => vec![b],
+        (Some(a), Some(b)) => {
+            if a.header.generation == b.header.generation {
+                if a.end_offset() >= b.end_offset() {
+                    vec![a]
+                } else {
+                    vec![b]
+                }
+            } else {
+                let (mut older, newer) = if a.header.generation < b.header.generation {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                if older.header.generation.checked_add(1) == Some(newer.header.generation) {
+                    // If `older` was still being appended when opened right before rotation into
+                    // `newer`, refresh its length from the already-open immutable-generation inode
+                    // so we never report a false rotation gap.
+                    if older.end_offset() < newer.header.base_offset
+                        && let Ok(refreshed_meta) = older.file.metadata()
+                        && refreshed_meta.len() >= SEGMENT_HEADER_LEN as u64
+                    {
+                        older.payload_len = (refreshed_meta.len() - SEGMENT_HEADER_LEN as u64)
+                            .min(MAX_SEGMENT_PAYLOAD_LEN as u64);
+                    }
+                    if older.end_offset() == newer.header.base_offset {
+                        vec![older, newer]
+                    } else {
+                        vec![newer]
+                    }
+                } else {
+                    vec![newer]
+                }
+            }
+        },
+    };
+    Ok(Some(ordered))
 }
 
 fn read_segment_readonly(path: &Path) -> Result<Option<ReadSegmentData>, DaemonError> {
@@ -1438,6 +1706,41 @@ mod tests {
             })
         );
         assert_eq!(&raw[SEGMENT_HEADER_LEN..], gen0_payload);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn range_read_seeks_across_rotated_segments_and_inspects_offsets()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_temp_dir("range-read")?;
+        let log_dir = root.join("scrollback");
+        let mut ring = RingLog::open_with_max_payload(&log_dir, 16)?;
+
+        let all_data: Vec<u8> = (0_u8..42).collect();
+        let _ = ring.append(&all_data)?;
+        // With 16-byte segments: gen0=[0..16), gen1=[16..32), gen2=[32..42) -> retained=[16..42).
+        let (start, end) = RingLog::inspect_retained_range_from_dir(&log_dir)?;
+        assert_eq!((start, end), (16, 42));
+
+        // Asking before start clamps to start (`16`) and reads across segment boundary (`16..36`).
+        let r1 = RingLog::read_range_from_dir(&log_dir, 4, 20, None)?;
+        assert_eq!(r1.start_offset, 16);
+        assert_eq!(r1.end_offset, 36);
+        assert_eq!(r1.bytes, all_data[16..36]);
+
+        // Asking mid-segment with `max_end_offset` clamp (`30..38`).
+        let r2 = RingLog::read_range_from_dir(&log_dir, 30, 100, Some(38))?;
+        assert_eq!(r2.start_offset, 30);
+        assert_eq!(r2.end_offset, 38);
+        assert_eq!(r2.bytes, all_data[30..38]);
+
+        // Asking at or past end returns empty at requested offset.
+        let r3 = RingLog::read_range_from_dir(&log_dir, 42, 16, None)?;
+        assert_eq!(r3.start_offset, 42);
+        assert_eq!(r3.end_offset, 42);
+        assert!(r3.bytes.is_empty());
 
         fs::remove_dir_all(&root)?;
         Ok(())

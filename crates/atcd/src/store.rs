@@ -896,6 +896,39 @@ impl StateStore {
         holder_pid: Option<HolderPid>,
         now: &UtcTimestamp,
     ) -> Result<PersistedTab, DaemonError> {
+        self.insert_terminal_tab_inner(tab_id, workspace_id, title, holder_pid, now, None)
+    }
+
+    /// Atomically inserts a new `Terminal` tab row, bumps its parent workspace's `updated_at_utc`,
+    /// and advances `meta.last_event_seq` to `event_seq` within one `IMMEDIATE` transaction.
+    pub fn insert_terminal_tab_with_event_seq(
+        &mut self,
+        tab_id: TabId,
+        workspace_id: WorkspaceId,
+        title: &str,
+        holder_pid: Option<HolderPid>,
+        now: &UtcTimestamp,
+        event_seq: SeqNo,
+    ) -> Result<PersistedTab, DaemonError> {
+        self.insert_terminal_tab_inner(
+            tab_id,
+            workspace_id,
+            title,
+            holder_pid,
+            now,
+            Some(event_seq),
+        )
+    }
+
+    fn insert_terminal_tab_inner(
+        &mut self,
+        tab_id: TabId,
+        workspace_id: WorkspaceId,
+        title: &str,
+        holder_pid: Option<HolderPid>,
+        now: &UtcTimestamp,
+        event_seq: Option<SeqNo>,
+    ) -> Result<PersistedTab, DaemonError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -927,6 +960,9 @@ impl StateStore {
         })?;
 
         bump_workspace_updated_in_tx(&tx, workspace_id, now)?;
+        if let Some(seq) = event_seq {
+            let _ = advance_event_seq_in_tx(&tx, seq)?;
+        }
 
         tx.commit().map_err(|source| DaemonError::Sqlite {
             context: "committing insert_terminal_tab transaction",
@@ -1030,6 +1066,28 @@ impl StateStore {
         title: &str,
         updated_at_utc: &UtcTimestamp,
     ) -> Result<PersistedTab, DaemonError> {
+        self.update_terminal_tab_title_inner(tab_id, title, updated_at_utc, None)
+    }
+
+    /// Atomically updates a `Terminal` tab's window title, bumps its parent workspace's
+    /// `updated_at_utc`, and advances `meta.last_event_seq` to `event_seq`.
+    pub fn update_terminal_tab_title_with_event_seq(
+        &mut self,
+        tab_id: TabId,
+        title: &str,
+        updated_at_utc: &UtcTimestamp,
+        event_seq: SeqNo,
+    ) -> Result<PersistedTab, DaemonError> {
+        self.update_terminal_tab_title_inner(tab_id, title, updated_at_utc, Some(event_seq))
+    }
+
+    fn update_terminal_tab_title_inner(
+        &mut self,
+        tab_id: TabId,
+        title: &str,
+        updated_at_utc: &UtcTimestamp,
+        event_seq: Option<SeqNo>,
+    ) -> Result<PersistedTab, DaemonError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1063,6 +1121,9 @@ impl StateStore {
         })?;
 
         bump_workspace_updated_in_tx(&tx, existing.record.workspace_id, &effective_updated)?;
+        if let Some(seq) = event_seq {
+            let _ = advance_event_seq_in_tx(&tx, seq)?;
+        }
 
         tx.commit().map_err(|source| DaemonError::Sqlite {
             context: "committing update_terminal_tab_title transaction",
@@ -1274,8 +1335,33 @@ impl StateStore {
 
     /// Removes `tab_id` from `tabs` without altering its parent workspace's `updated_at_utc`.
     pub fn delete_tab(&mut self, tab_id: TabId) -> Result<(), DaemonError> {
-        let deleted = self
+        self.delete_tab_inner(tab_id, None)
+    }
+
+    /// Atomically removes `tab_id` from `tabs` and advances `meta.last_event_seq` to `event_seq`
+    /// within one `IMMEDIATE` transaction.
+    pub fn delete_tab_with_event_seq(
+        &mut self,
+        tab_id: TabId,
+        event_seq: SeqNo,
+    ) -> Result<(), DaemonError> {
+        self.delete_tab_inner(tab_id, Some(event_seq))
+    }
+
+    fn delete_tab_inner(
+        &mut self,
+        tab_id: TabId,
+        event_seq: Option<SeqNo>,
+    ) -> Result<(), DaemonError> {
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|source| DaemonError::Sqlite {
+                context: "beginning delete_tab transaction",
+                source,
+            })?;
+
+        let deleted = tx
             .execute("DELETE FROM tabs WHERE id = ?1", params![
                 tab_id.to_string()
             ])
@@ -1287,6 +1373,14 @@ impl StateStore {
         if deleted == 0 {
             return Err(DaemonError::TabNotFound { tab_id });
         }
+        if let Some(seq) = event_seq {
+            let _ = advance_event_seq_in_tx(&tx, seq)?;
+        }
+
+        tx.commit().map_err(|source| DaemonError::Sqlite {
+            context: "committing delete_tab transaction",
+            source,
+        })?;
         Ok(())
     }
 
