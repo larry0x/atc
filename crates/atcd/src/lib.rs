@@ -35,4 +35,5 @@ pub mod terminal_stream;
 pub mod terminal_tab;
 pub mod transport;
 pub mod tree_ops;
+pub mod watch_coalescer;
 pub mod workspace_ops;
