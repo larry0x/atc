@@ -17,6 +17,8 @@ pub mod config;
 pub mod error;
 pub mod fd_util;
 pub mod file_ops;
+pub mod git_diff;
+pub mod git_parse;
 pub mod harnesses;
 pub mod holder_client;
 pub mod holder_ipc;

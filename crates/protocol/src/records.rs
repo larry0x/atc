@@ -345,6 +345,14 @@ pub struct DiffLine {
     pub old_line_no: Option<u32>,
     pub new_line_no: Option<u32>,
     pub content: String,
+    /// `true` when this line was not terminated by a trailing `'\n'` (standard unified diff
+    /// `\ No newline at end of file`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing_trailing_newline: bool,
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One contiguous unified diff hunk inside a [`FileDiff`].

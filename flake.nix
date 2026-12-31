@@ -68,6 +68,7 @@
               (pkgs.rustfmt.override { asNightly = true; })
               pkgs.cargo
               pkgs.clippy
+              pkgs.git
               pkgs.rustc
             ];
           };
