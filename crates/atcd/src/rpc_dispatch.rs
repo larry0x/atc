@@ -9,8 +9,8 @@ use {
         },
     },
     atc_protocol::{
-        DaemonEvent, HomeSubPath, RequestOp, ResponseBody, RpcError, RpcErrorCode, SeqNo,
-        SequencedSnapshot, TabId, WorkspaceId,
+        DaemonEvent, HomeSubPath, RelFilePath, RequestOp, ResponseBody, RpcError, RpcErrorCode,
+        SeqNo, SequencedSnapshot, Sha256Digest, TabId, WorkspaceId,
     },
     std::io::ErrorKind,
 };
@@ -46,6 +46,16 @@ pub enum RequestDispatch {
     },
     AsyncCloseTerminalTab {
         tab_id: TabId,
+    },
+    AsyncReadFile {
+        workspace_id: WorkspaceId,
+        rel_path: RelFilePath,
+    },
+    AsyncWriteFile {
+        workspace_id: WorkspaceId,
+        rel_path: RelFilePath,
+        content: String,
+        expected_sha256: Sha256Digest,
     },
     ImmediateError(RpcError),
 }
@@ -97,6 +107,24 @@ pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDi
             },
         },
         RequestOp::CloseTerminalTab { tab_id } => RequestDispatch::AsyncCloseTerminalTab { tab_id },
+        RequestOp::ReadFile {
+            workspace_id,
+            rel_path,
+        } => RequestDispatch::AsyncReadFile {
+            workspace_id,
+            rel_path,
+        },
+        RequestOp::WriteFile {
+            workspace_id,
+            rel_path,
+            content,
+            expected_sha256,
+        } => RequestDispatch::AsyncWriteFile {
+            workspace_id,
+            rel_path,
+            content,
+            expected_sha256,
+        },
         other => RequestDispatch::ImmediateError(stub_rpc_error(&other, harnesses)),
     }
 }
@@ -121,12 +149,10 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
             }
         },
         RequestOp::ReadWorkspaceTree { .. }
-        | RequestOp::ReadFile { .. }
-        | RequestOp::WriteFile { .. }
         | RequestOp::ReadGitChanges { .. }
         | RequestOp::ReadGitDiff { .. } => RpcError::new(
             RpcErrorCode::IoError,
-            "workspace file and Git diff RPCs are not yet implemented (planned for Phase 3)",
+            "workspace tree and Git diff RPCs are not yet implemented (planned for Phase 3)",
         ),
         RequestOp::GetAgentTabState { .. }
         | RequestOp::SendAgentPrompt { .. }
@@ -144,7 +170,9 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
         | RequestOp::AttachTerminalTab { .. }
         | RequestOp::DetachTerminalTab { .. }
         | RequestOp::ResizeTerminalTab { .. }
-        | RequestOp::CloseTerminalTab { .. } => RpcError::new(
+        | RequestOp::CloseTerminalTab { .. }
+        | RequestOp::ReadFile { .. }
+        | RequestOp::WriteFile { .. } => RpcError::new(
             RpcErrorCode::IoError,
             "operation should be handled directly rather than stubbed",
         ),
@@ -446,6 +474,38 @@ mod tests {
         assert_eq!(
             classify_request(RequestOp::CloseTerminalTab { tab_id }, &cfg),
             RequestDispatch::AsyncCloseTerminalTab { tab_id }
+        );
+        let rel = RelFilePath::try_new("src/lib.rs").expect("valid rel path");
+        assert_eq!(
+            classify_request(
+                RequestOp::ReadFile {
+                    workspace_id: ws_id,
+                    rel_path: rel.clone(),
+                },
+                &cfg,
+            ),
+            RequestDispatch::AsyncReadFile {
+                workspace_id: ws_id,
+                rel_path: rel.clone(),
+            }
+        );
+        let digest = Sha256Digest::from_bytes([0xab; 32]);
+        assert_eq!(
+            classify_request(
+                RequestOp::WriteFile {
+                    workspace_id: ws_id,
+                    rel_path: rel.clone(),
+                    content: "hello".to_owned(),
+                    expected_sha256: digest,
+                },
+                &cfg,
+            ),
+            RequestDispatch::AsyncWriteFile {
+                workspace_id: ws_id,
+                rel_path: rel,
+                content: "hello".to_owned(),
+                expected_sha256: digest,
+            }
         );
 
         // Unconfigured harness returns `HarnessNotConfigured` immediately.

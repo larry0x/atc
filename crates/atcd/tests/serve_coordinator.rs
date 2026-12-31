@@ -1,9 +1,10 @@
 use {
     atc_protocol::{
-        BootId, ClientControl, DaemonEvent, ExactPathStatus, FrameDecoder, HarnessKind,
-        HomeSubPath, MAX_FRAME_PAYLOAD_LEN, MachineName, MatchedDirEntry, PROTOCOL_VERSION,
-        RequestId, RequestOp, ResponseBody, RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl,
-        ServerFrame, TabId, WorkspaceId, encode_client_control, encode_terminal_ack,
+        BootId, ClientControl, DaemonEvent, ExactPathStatus, FileReadResult, FrameDecoder,
+        HarnessKind, HomeSubPath, MAX_EDITABLE_FILE_LEN, MAX_FRAME_PAYLOAD_LEN, MachineName,
+        MatchedDirEntry, NonEditableReason, PROTOCOL_VERSION, RelFilePath, RequestId, RequestOp,
+        ResponseBody, RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl, ServerFrame, TabId,
+        WorkspaceId, WriteFileResult, encode_client_control, encode_terminal_ack,
         encode_terminal_input,
     },
     atcd::{
@@ -3070,6 +3071,380 @@ async fn match_workspace_paths_completes_folders_tracks_open_workspaces_and_neve
         half_closed.next_control(Duration::from_secs(2)).await?,
         None
     );
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_concurrency()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("file-ops")?;
+    let home = root.join("home");
+    let ws_dir = home.join("repo");
+    let outside = root.join("outside");
+    fs::create_dir_all(ws_dir.join("scripts"))?;
+    fs::create_dir_all(&outside)?;
+
+    let script_path = ws_dir.join("scripts/build.sh");
+    let initial_text = "#!/bin/sh\necho \"hello\x07world\"\n";
+    fs::write(&script_path, initial_text)?;
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+    fs::write(ws_dir.join("binary.bin"), [0xff_u8, 0x00, 0xfe])?;
+
+    let exact_max_path = ws_dir.join("exact_8mib.txt");
+    let exact_max_text = "a".repeat(usize::try_from(MAX_EDITABLE_FILE_LEN)?);
+    fs::write(&exact_max_path, &exact_max_text)?;
+
+    let over_max_file = fs::File::create(ws_dir.join("over_8mib.txt"))?;
+    over_max_file.set_len(MAX_EDITABLE_FILE_LEN + 1)?;
+    drop(over_max_file);
+
+    fs::write(outside.join("secret.txt"), "secret")?;
+    symlink(outside.join("secret.txt"), ws_dir.join("escape.txt"))?;
+    nix::unistd::mkfifo(
+        &ws_dir.join("pipe.fifo"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )?;
+
+    let paths = AtcdPaths::from_roots(home.clone(), root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("file-box")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let opts = ServeOptions {
+        boot_id_override: Some(BootId::try_new("boot-fileops-test")?),
+        ..ServeOptions::default()
+    };
+
+    let server = DaemonServer::bind(paths, cfg, opts)?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client1 = connect_unix(&sock_path).await?;
+    let (_, mut replica1) = client1.handshake_and_subscribe(RequestId::new(1)).await?;
+    let mut client2 = connect_unix(&sock_path).await?;
+    let (_, _replica2) = client2.handshake_and_subscribe(RequestId::new(1)).await?;
+
+    let ws_id =
+        create_workspace_via_client(&mut client1, &mut replica1, RequestId::new(2), "repo").await?;
+    // Drain WorkspaceUpserted broadcast on client2.
+    let _ = client2.next_control(Duration::from_secs(2)).await?;
+
+    // 1. Read UTF-8 file with control characters over Base64 wire encoding.
+    let script_rel = RelFilePath::try_new("scripts/build.sh")?;
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::ReadFile {
+                workspace_id: ws_id,
+                rel_path: script_rel.clone(),
+            },
+        })
+        .await?;
+    let v1_sha = match client1
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing ReadFile response")?
+    {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileRead(FileReadResult::Utf8 { content, sha256 })),
+        } if id == RequestId::new(3) => {
+            assert_eq!(content, initial_text);
+            sha256
+        },
+        other => return Err(format!("unexpected ReadFile response: {other:?}").into()),
+    };
+
+    // 2. Exact `8`-MiB file succeeds over Base64 wire framing; `8 MiB + 1` returns `TooLarge`;
+    //    invalid UTF-8 returns `InvalidUtf8`.
+    let exact_max_rel = RelFilePath::try_new("exact_8mib.txt")?;
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(4),
+            op: RequestOp::ReadFile {
+                workspace_id: ws_id,
+                rel_path: exact_max_rel.clone(),
+            },
+        })
+        .await?;
+    let exact_max_sha = match client1
+        .next_control(Duration::from_secs(5))
+        .await?
+        .ok_or("missing 8-MiB ReadFile response")?
+    {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileRead(FileReadResult::Utf8 { content, sha256 })),
+        } if id == RequestId::new(4) => {
+            assert_eq!(content.len(), usize::try_from(MAX_EDITABLE_FILE_LEN)?);
+            sha256
+        },
+        other => return Err(format!("unexpected 8-MiB ReadFile response: {other:?}").into()),
+    };
+
+    // 2b. `WriteFile` at exact `8` MiB succeeds end-to-end; `8 MiB + 1` fails without modifying disk.
+    let updated_exact_max = "b".repeat(usize::try_from(MAX_EDITABLE_FILE_LEN)?);
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(15),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path: exact_max_rel.clone(),
+                content: updated_exact_max.clone(),
+                expected_sha256: exact_max_sha,
+            },
+        })
+        .await?;
+    let updated_exact_max_sha = match client1
+        .next_control(Duration::from_secs(5))
+        .await?
+        .ok_or("missing 8-MiB WriteFile response")?
+    {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileWritten(WriteFileResult::Saved { new_sha256 })),
+        } if id == RequestId::new(15) => new_sha256,
+        other => return Err(format!("unexpected 8-MiB WriteFile response: {other:?}").into()),
+    };
+    assert_eq!(fs::metadata(&exact_max_path)?.len(), MAX_EDITABLE_FILE_LEN);
+    assert!(fs::read(&exact_max_path)?.iter().all(|&b| b == b'b'));
+
+    let over_max_write = "c".repeat(usize::try_from(MAX_EDITABLE_FILE_LEN)? + 1);
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(16),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path: exact_max_rel,
+                content: over_max_write,
+                expected_sha256: updated_exact_max_sha,
+            },
+        })
+        .await?;
+    assert!(matches!(
+        client1.next_control(Duration::from_secs(5)).await?,
+        Some(ServerControl::Response {
+            id,
+            result: Err(ref err),
+        }) if id == RequestId::new(16) && err.code == RpcErrorCode::IoError
+    ));
+    // File on disk must remain untouched after rejecting `MAX_EDITABLE_FILE_LEN + 1` write.
+    assert_eq!(fs::metadata(&exact_max_path)?.len(), MAX_EDITABLE_FILE_LEN);
+    assert!(fs::read(&exact_max_path)?.iter().all(|&b| b == b'b'));
+
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(5),
+            op: RequestOp::ReadFile {
+                workspace_id: ws_id,
+                rel_path: RelFilePath::try_new("over_8mib.txt")?,
+            },
+        })
+        .await?;
+    assert!(matches!(
+        client1.next_control(Duration::from_secs(2)).await?,
+        Some(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileRead(FileReadResult::NonEditable {
+                reason: NonEditableReason::TooLarge,
+                byte_len,
+            })),
+        }) if id == RequestId::new(5) && byte_len == MAX_EDITABLE_FILE_LEN + 1
+    ));
+
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(6),
+            op: RequestOp::ReadFile {
+                workspace_id: ws_id,
+                rel_path: RelFilePath::try_new("binary.bin")?,
+            },
+        })
+        .await?;
+    assert!(matches!(
+        client1.next_control(Duration::from_secs(2)).await?,
+        Some(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileRead(FileReadResult::NonEditable {
+                reason: NonEditableReason::InvalidUtf8,
+                byte_len: 3,
+            })),
+        }) if id == RequestId::new(6)
+    ));
+
+    // 3. Escaping symlink, FIFO, and directory reject with `InvalidPath`; missing file rejects `NotFound`.
+    for (req_num, path_str, expected_code) in [
+        (7_u64, "escape.txt", RpcErrorCode::InvalidPath),
+        (8_u64, "pipe.fifo", RpcErrorCode::InvalidPath),
+        (9_u64, "scripts", RpcErrorCode::InvalidPath),
+        (10_u64, "missing.rs", RpcErrorCode::NotFound),
+    ] {
+        client1
+            .send_control(&ClientControl::Request {
+                id: RequestId::new(req_num),
+                op: RequestOp::ReadFile {
+                    workspace_id: ws_id,
+                    rel_path: RelFilePath::try_new(path_str)?,
+                },
+            })
+            .await?;
+        assert!(matches!(
+            client1.next_control(Duration::from_secs(2)).await?,
+            Some(ServerControl::Response {
+                id,
+                result: Err(ref err),
+            }) if id == RequestId::new(req_num) && err.code == expected_code
+        ));
+    }
+
+    // 4. WriteFile with matching SHA-256 saves atomically and preserves mode `0o755`.
+    let v2_text = "#!/bin/sh\necho v2\n";
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(11),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path: script_rel.clone(),
+                content: v2_text.to_owned(),
+                expected_sha256: v1_sha,
+            },
+        })
+        .await?;
+    let v2_sha = match client1
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing WriteFile v2 response")?
+    {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileWritten(WriteFileResult::Saved { new_sha256 })),
+        } if id == RequestId::new(11) => new_sha256,
+        other => return Err(format!("unexpected WriteFile v2 response: {other:?}").into()),
+    };
+    assert_eq!(fs::read_to_string(&script_path)?, v2_text);
+    assert_eq!(
+        fs::metadata(&script_path)?.permissions().mode() & 0o777,
+        0o755
+    );
+
+    // 5. External modification causes `Conflict { current_sha256 }` without touching disk,
+    //    followed by explicit guarded overwrite using `current_sha256`.
+    let external_text = "#!/bin/sh\necho agent_edit\n";
+    fs::write(&script_path, external_text)?;
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(12),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path: script_rel.clone(),
+                content: "stale user edit\n".to_owned(),
+                expected_sha256: v2_sha,
+            },
+        })
+        .await?;
+    let external_sha = match client1
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing WriteFile conflict response")?
+    {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileWritten(WriteFileResult::Conflict { current_sha256 })),
+        } if id == RequestId::new(12) => current_sha256,
+        other => return Err(format!("unexpected WriteFile conflict response: {other:?}").into()),
+    };
+    assert_eq!(fs::read_to_string(&script_path)?, external_text);
+
+    let guarded_text = "#!/bin/sh\necho guarded_overwrite\n";
+    client1
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(13),
+            op: RequestOp::WriteFile {
+                workspace_id: ws_id,
+                rel_path: script_rel.clone(),
+                content: guarded_text.to_owned(),
+                expected_sha256: external_sha,
+            },
+        })
+        .await?;
+    let v3_sha = match client1
+        .next_control(Duration::from_secs(2))
+        .await?
+        .ok_or("missing guarded WriteFile response")?
+    {
+        ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::FileWritten(WriteFileResult::Saved { new_sha256 })),
+        } if id == RequestId::new(13) => new_sha256,
+        other => return Err(format!("unexpected guarded WriteFile response: {other:?}").into()),
+    };
+    assert_eq!(fs::read_to_string(&script_path)?, guarded_text);
+
+    // 6. Two concurrent clients racing `WriteFile` with the same `v3_sha`: exactly one saves and
+    //    the other receives `Conflict` carrying the winner's digest.
+    let req1 = ClientControl::Request {
+        id: RequestId::new(14),
+        op: RequestOp::WriteFile {
+            workspace_id: ws_id,
+            rel_path: script_rel.clone(),
+            content: "client1 wins\n".to_owned(),
+            expected_sha256: v3_sha,
+        },
+    };
+    let req2 = ClientControl::Request {
+        id: RequestId::new(14),
+        op: RequestOp::WriteFile {
+            workspace_id: ws_id,
+            rel_path: script_rel,
+            content: "client2 wins\n".to_owned(),
+            expected_sha256: v3_sha,
+        },
+    };
+    let (send1, send2) = tokio::join!(client1.send_control(&req1), client2.send_control(&req2));
+    send1?;
+    send2?;
+    let (r1, r2) = tokio::join!(
+        client1.next_control(Duration::from_secs(2)),
+        client2.next_control(Duration::from_secs(2)),
+    );
+    let w1 = match r1?.ok_or("missing concurrent response 1")? {
+        ServerControl::Response {
+            result: Ok(ResponseBody::FileWritten(res)),
+            ..
+        } => res,
+        other => return Err(format!("unexpected concurrent response 1: {other:?}").into()),
+    };
+    let w2 = match r2?.ok_or("missing concurrent response 2")? {
+        ServerControl::Response {
+            result: Ok(ResponseBody::FileWritten(res)),
+            ..
+        } => res,
+        other => return Err(format!("unexpected concurrent response 2: {other:?}").into()),
+    };
+    match (w1, w2) {
+        (WriteFileResult::Saved { new_sha256 }, WriteFileResult::Conflict { current_sha256 })
+        | (WriteFileResult::Conflict { current_sha256 }, WriteFileResult::Saved { new_sha256 }) => {
+            assert_eq!(new_sha256, current_sha256);
+        },
+        other => {
+            return Err(format!("expected one Saved and one Conflict, got {other:?}").into());
+        },
+    }
 
     let _ = shutdown_tx.send(());
     server_task.await??;
