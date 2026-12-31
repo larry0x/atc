@@ -18,13 +18,17 @@ use {
     },
 };
 
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Default `--version` subprocess timeout (`500` milliseconds, per `docs/spec.md` Section `5.4.3`).
+pub const DEFAULT_VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_VERSION_OUTPUT_BYTES: usize = 4_096;
 const MAX_VERSION_CHARS: usize = 256;
 
 /// Evaluates `ListHarnesses` availability for `[HarnessKind::Agy, HarnessKind::Opencode]`
 /// against `harnesses` and the daemon process's `PATH` (`docs/spec.md` Section `5.4.3`).
-pub fn list_harness_availability(harnesses: &HarnessesConfig) -> Vec<HarnessAvailability> {
+pub fn list_harness_availability(
+    harnesses: &HarnessesConfig,
+    probe_timeout: Duration,
+) -> Vec<HarnessAvailability> {
     let path_env = std::env::var_os("PATH");
     let cwd = std::env::current_dir().ok();
 
@@ -46,7 +50,7 @@ pub fn list_harness_availability(harnesses: &HarnessesConfig) -> Vec<HarnessAvai
                 );
                 let version = resolved
                     .as_deref()
-                    .and_then(|exe_path| probe_executable_version(exe_path, VERSION_PROBE_TIMEOUT));
+                    .and_then(|exe_path| probe_executable_version(exe_path, probe_timeout));
                 let resolved_executable = resolved.and_then(|p| {
                     fs::canonicalize(&p)
                         .unwrap_or(p)
@@ -347,7 +351,7 @@ mod tests {
             agy: Some(fast_script.to_string_lossy().into_owned()),
             opencode: None,
         };
-        let list = list_harness_availability(&cfg);
+        let list = list_harness_availability(&cfg, DEFAULT_VERSION_PROBE_TIMEOUT);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].harness, HarnessKind::Agy);
         assert!(list[0].configured);

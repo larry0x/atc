@@ -5,7 +5,7 @@ use {
         client_conn::{ClientConnection, ClientTransport, HandshakePhase, set_cloexec},
         config::{AtcdConfig, load_atcd_config},
         error::DaemonError,
-        harnesses::list_harness_availability,
+        harnesses::{DEFAULT_VERSION_PROBE_TIMEOUT, list_harness_availability},
         holder_ipc::NonblockingFramedConn,
         paths::AtcdPaths,
         pty_flow::{
@@ -112,6 +112,7 @@ pub struct ServeOptions {
     pub max_subscription_live_buffer_bytes: usize,
     pub tab_input_soft_backpressure_bytes: usize,
     pub startup_holder_connect_timeout: Duration,
+    pub version_probe_timeout: Duration,
     pub worker_threads: usize,
     pub max_queued_worker_tasks: usize,
 }
@@ -136,6 +137,7 @@ impl ServeOptions {
             max_subscription_live_buffer_bytes: DEFAULT_MAX_SUBSCRIPTION_LIVE_BUFFER_BYTES,
             tab_input_soft_backpressure_bytes: DEFAULT_TAB_INPUT_SOFT_BACKPRESSURE_BYTES,
             startup_holder_connect_timeout: DEFAULT_STARTUP_HOLDER_CONNECT_TIMEOUT,
+            version_probe_timeout: DEFAULT_VERSION_PROBE_TIMEOUT,
             worker_threads: DEFAULT_WORKER_THREADS,
             max_queued_worker_tasks: MAX_QUEUED_WORKER_TASKS,
         }
@@ -1785,8 +1787,9 @@ impl DaemonServer {
             client.increment_pending_async_requests();
         }
         let harnesses_cfg = self.options.config.harnesses.clone();
+        let probe_timeout = self.options.version_probe_timeout;
         permit.submit(move || {
-            let harnesses = list_harness_availability(&harnesses_cfg);
+            let harnesses = list_harness_availability(&harnesses_cfg, probe_timeout);
             CompletedWorkerTask::ListHarnesses {
                 client_id,
                 request_id,
@@ -3025,6 +3028,7 @@ mod tests {
             max_subscription_live_buffer_bytes: DEFAULT_MAX_SUBSCRIPTION_LIVE_BUFFER_BYTES,
             tab_input_soft_backpressure_bytes: DEFAULT_TAB_INPUT_SOFT_BACKPRESSURE_BYTES,
             startup_holder_connect_timeout: DEFAULT_STARTUP_HOLDER_CONNECT_TIMEOUT,
+            version_probe_timeout: Duration::from_secs(10),
             worker_threads: DEFAULT_WORKER_THREADS,
             max_queued_worker_tasks: MAX_QUEUED_WORKER_TASKS,
         })
@@ -3939,6 +3943,9 @@ mod tests {
         let mut opts = test_serve_options(paths.clone(), "boot-sv7", None)?;
         opts.config.harnesses.agy = Some(gated_agy.to_string_lossy().into_owned());
         opts.config.harnesses.opencode = None;
+        // Ensure the active `ListHarnesses` worker holds its slot for the full 10-second gate window
+        // rather than expiring after the 500-ms production default on a loaded CI runner.
+        opts.version_probe_timeout = Duration::from_secs(10);
         opts.worker_threads = 1;
         opts.max_queued_worker_tasks = 1;
 
