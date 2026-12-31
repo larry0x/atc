@@ -2,18 +2,29 @@ use {
     atc_protocol::{
         BootId, ClientControl, DaemonEvent, FrameDecoder, HarnessKind, HomeSubPath,
         MAX_FRAME_PAYLOAD_LEN, MachineName, PROTOCOL_VERSION, RequestId, RequestOp, ResponseBody,
-        RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl, ServerFrame, WorkspaceId,
-        encode_client_control,
+        RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl, ServerFrame, TabId, WorkspaceId,
+        encode_client_control, encode_terminal_ack, encode_terminal_input,
     },
     atcd::{
         config::{AtcdConfig, HarnessesConfig, ListenConfig, TcpListenTarget},
         error::DaemonError,
         paths::AtcdPaths,
+        pty_flow::TerminalWindowSize,
+        pty_holder::{
+            HolderShellCommand, PtyHolderLaunchSpec, spawn_pty_holder,
+            terminate_session_process_groups,
+        },
         serve::{DaemonServer, ServeOptions},
+        store::StateStore,
+        terminal_attach::DEFAULT_FLOW_WINDOW_BYTES,
     },
     core::time::Duration,
     nix::{
-        sys::signal::{Signal, kill},
+        errno::Errno,
+        sys::{
+            signal::{Signal, kill},
+            wait::{WaitPidFlag, WaitStatus, waitpid},
+        },
         unistd::Pid,
     },
     std::{
@@ -79,28 +90,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TestRpcClient<S> {
         Ok(())
     }
 
+    async fn send_terminal_input(
+        &mut self,
+        tab_id: TabId,
+        data: &[u8],
+    ) -> Result<(), Box<dyn core::error::Error>> {
+        let mut wire = Vec::new();
+        encode_terminal_input(tab_id, data, &mut wire)?;
+        self.stream.write_all(&wire).await?;
+        Ok(())
+    }
+
+    async fn send_terminal_ack(
+        &mut self,
+        tab_id: TabId,
+        consumed_offset: u64,
+    ) -> Result<(), Box<dyn core::error::Error>> {
+        let mut wire = Vec::new();
+        encode_terminal_ack(tab_id, consumed_offset, &mut wire);
+        self.stream.write_all(&wire).await?;
+        Ok(())
+    }
+
     async fn shutdown_write(&mut self) -> Result<(), Box<dyn core::error::Error>> {
         self.stream.shutdown().await?;
         Ok(())
     }
 
-    async fn next_control(
+    async fn next_frame(
         &mut self,
         timeout: Duration,
-    ) -> Result<Option<ServerControl>, Box<dyn core::error::Error>> {
+    ) -> Result<Option<ServerFrame>, Box<dyn core::error::Error>> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some(frame) = self.decoder.decode_server_frame()? {
-                match frame {
-                    ServerFrame::Control(ctrl) => return Ok(Some(ctrl)),
-                    ServerFrame::TerminalOutput { .. } => {
-                        return Err("unexpected 0x02 terminal frame in control-only test".into());
-                    },
-                }
+                return Ok(Some(frame));
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err("timed out waiting for ServerControl frame".into());
+                return Err("timed out waiting for ServerFrame".into());
             }
             let n = tokio::time::timeout(deadline - now, self.stream.read(&mut self.scratch))
                 .await
@@ -109,6 +137,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TestRpcClient<S> {
                 return Ok(None);
             }
             self.decoder.extend_from_slice(&self.scratch[..n]);
+        }
+    }
+
+    async fn next_control(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<ServerControl>, Box<dyn core::error::Error>> {
+        match self.next_frame(timeout).await? {
+            Some(ServerFrame::Control(ctrl)) => Ok(Some(ctrl)),
+            Some(ServerFrame::TerminalOutput { .. }) => {
+                Err("unexpected 0x02 terminal frame in control-only test".into())
+            },
+            None => Ok(None),
         }
     }
 
@@ -532,6 +573,7 @@ async fn half_closed_async_rpc_replies_and_slow_harness_probe_does_not_block_sib
         harness_probe_timeout: Duration::from_secs(3),
         harness_path_env_override: Some(Some(OsString::from(bin_dir.as_os_str()))),
         harness_cwd_override: Some(root.clone()),
+        ..ServeOptions::default()
     };
 
     let server = DaemonServer::bind(paths, cfg, opts)?;
@@ -752,6 +794,7 @@ async fn forced_disconnect_cancels_abandoned_harness_probe_immediately()
         harness_probe_timeout: Duration::from_secs(10),
         harness_path_env_override: Some(Some(OsString::from(bin_dir.as_os_str()))),
         harness_cwd_override: Some(root.clone()),
+        ..ServeOptions::default()
     };
 
     let server = DaemonServer::bind(paths, cfg, opts)?;
@@ -842,6 +885,1472 @@ async fn forced_disconnect_cancels_abandoned_harness_probe_immediately()
 
     let _ = shutdown_tx.send(());
     server_task.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+fn sh_shell_override(args: &[&str]) -> HolderShellCommand {
+    HolderShellCommand::Custom {
+        program: PathBuf::from("/bin/sh"),
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        attach_ctty: true,
+    }
+}
+
+fn terminal_serve_options(
+    boot_id: &str,
+    shell_args: &[&str],
+) -> Result<ServeOptions, Box<dyn core::error::Error>> {
+    Ok(ServeOptions {
+        boot_id_override: Some(BootId::try_new(boot_id)?),
+        atcd_executable_override: Some(atcd_bin().to_path_buf()),
+        terminal_shell_override: Some(sh_shell_override(shell_args)),
+        terminal_shutdown_grace: Duration::from_millis(400),
+        ..ServeOptions::default()
+    })
+}
+
+async fn create_workspace_via_client<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut TestRpcClient<S>,
+    replica: &mut SequencedSnapshot,
+    req_id: RequestId,
+    sub_path: &str,
+) -> Result<WorkspaceId, Box<dyn core::error::Error>> {
+    client
+        .send_control(&ClientControl::Request {
+            id: req_id,
+            op: RequestOp::CreateWorkspace {
+                sub_path: HomeSubPath::try_new(sub_path)?,
+            },
+        })
+        .await?;
+
+    let mut ws_id = None;
+    let mut saw_event = false;
+    while ws_id.is_none() || !saw_event {
+        match client.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+                if matches!(event, DaemonEvent::WorkspaceUpserted { .. }) {
+                    saw_event = true;
+                }
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Workspace(ws)),
+            })) if id == req_id => {
+                ws_id = Some(ws.workspace_id);
+            },
+            other => {
+                return Err(format!("unexpected frame during CreateWorkspace: {other:?}").into());
+            },
+        }
+    }
+    Ok(ws_id.expect("workspace created"))
+}
+
+fn extract_marked_value(haystack: &[u8], key: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(haystack);
+    let prefix = format!("\n{key}=");
+    let start = text.find(&prefix)? + prefix.len();
+    let rest = &text[start..];
+    let end = rest.find(":END")?;
+    Some(rest[..end].trim().to_owned())
+}
+
+async fn wait_for_process_exit(pid: i32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let raw = Pid::from_raw(pid);
+    while Instant::now() < deadline {
+        // Reap if `pid` happens to be a direct child spawned by an earlier in-process `DaemonServer`.
+        if matches!(
+            waitpid(raw, Some(WaitPidFlag::WNOHANG)),
+            Ok(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))
+        ) {
+            return true;
+        }
+        if matches!(kill(raw, None), Err(Errno::ESRCH)) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    matches!(
+        waitpid(raw, Some(WaitPidFlag::WNOHANG)),
+        Ok(WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _))
+    ) || matches!(kill(raw, None), Err(Errno::ESRCH))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_until_pid_stopped(pid: i32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let stat_path = format!("/proc/{pid}/stat");
+    while Instant::now() < deadline {
+        if let Ok(contents) = fs::read_to_string(&stat_path)
+            && atcd::terminal_tab::parse_linux_proc_stat_state(&contents)
+                .is_some_and(|state| matches!(state, 'T' | 't'))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn wait_until_pid_stopped(_pid: i32, _timeout: Duration) -> bool {
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    true
+}
+
+#[tokio::test]
+async fn terminal_multi_client_streaming_resize_osc_title_detach_and_close_workspace_guard()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("term-multi")?;
+    let home = root.join("home");
+    fs::create_dir_all(&home)?;
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+
+    // Gate the `pty-holder` launch behind a deterministic barrier file so we can verify
+    // `CloseWorkspace` returns `WorkspaceHasOpenTabs` even while a tab is still in `Creating`.
+    let creating_started = root.join("creating.started");
+    let creating_release = root.join("creating.release");
+    let gated_atcd = root.join("gated-atcd.sh");
+    write_executable_script(
+        &gated_atcd,
+        &format!(
+            "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
+            creating_started.display(),
+            creating_release.display(),
+            atcd_bin().display(),
+        ),
+    )?;
+
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("term-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: Some(TcpListenTarget::Addresses {
+                addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port: 0,
+            }),
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let mut opts = terminal_serve_options("boot-term-multi", &[])?;
+    opts.atcd_executable_override = Some(gated_atcd);
+
+    let server = DaemonServer::bind(paths.clone(), cfg, opts)?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+    let tcp_addr = server.bound_tcp_addrs()[0];
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client_a = connect_unix(&sock_path).await?;
+    let (_, mut replica_a) = client_a.handshake_and_subscribe(RequestId::new(1)).await?;
+
+    let mut client_b = connect_tcp(tcp_addr).await?;
+    let (_, mut replica_b) = client_b.handshake_and_subscribe(RequestId::new(1)).await?;
+
+    let ws_id = create_workspace_via_client(
+        &mut client_a,
+        &mut replica_a,
+        RequestId::new(2),
+        "proj/term",
+    )
+    .await?;
+    match client_b.next_control(Duration::from_secs(3)).await? {
+        Some(ServerControl::Event { seq, event }) => replica_b.apply(seq, &event)?,
+        other => panic!("expected WorkspaceUpserted on client_b, got {other:?}"),
+    }
+
+    // Issue CreateTerminalTab on client_a and pause it inside `Creating`.
+    client_a
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::CreateTerminalTab {
+                workspace_id: ws_id,
+                cols: 90,
+                rows: 30,
+                pixel_w: 900,
+                pixel_h: 600,
+            },
+        })
+        .await?;
+
+    let gate_dl = Instant::now() + Duration::from_secs(3);
+    while !creating_started.exists() && Instant::now() < gate_dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        creating_started.exists(),
+        "CreateTerminalTab should enter Creating phase"
+    );
+
+    // While tab is still in `Creating`, CloseWorkspace MUST fail with WorkspaceHasOpenTabs(1).
+    client_b
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(9),
+            op: RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+        })
+        .await?;
+    match client_b.next_control(Duration::from_secs(3)).await? {
+        Some(ServerControl::Response {
+            id,
+            result: Err(err),
+        }) if id == RequestId::new(9) => {
+            assert_eq!(err.code, RpcErrorCode::WorkspaceHasOpenTabs);
+            assert_eq!(err.open_tabs, Some(1));
+        },
+        other => panic!("expected WorkspaceHasOpenTabs during Creating, got {other:?}"),
+    }
+
+    // Release spawn gate and verify `TabUpserted` + `Response(Tab)` precede any `0x02` frame!
+    fs::write(&creating_release, b"go")?;
+    let mut saw_upserted = false;
+    let mut created_tab_id = None;
+    while !saw_upserted || created_tab_id.is_none() {
+        match client_a.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica_a.apply(seq, &event)?;
+                assert!(matches!(event, DaemonEvent::TabUpserted { .. }));
+                saw_upserted = true;
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Tab(tab)),
+            })) if id == RequestId::new(3) => {
+                created_tab_id = Some(tab.tab_id);
+            },
+            Some(ServerFrame::TerminalOutput { .. }) => {
+                panic!("0x02 terminal frame arrived before TabUpserted + Response(Tab)");
+            },
+            other => panic!("unexpected frame during CreateTerminalTab: {other:?}"),
+        }
+    }
+    let tab_id = created_tab_id.expect("tab created");
+
+    match client_b.next_control(Duration::from_secs(3)).await? {
+        Some(ServerControl::Event { seq, event }) => replica_b.apply(seq, &event)?,
+        other => panic!("expected TabUpserted on client_b, got {other:?}"),
+    }
+
+    // CloseWorkspace must also fail once the tab is Active.
+    client_b
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(10),
+            op: RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+        })
+        .await?;
+    match client_b.next_control(Duration::from_secs(3)).await? {
+        Some(ServerControl::Response {
+            id,
+            result: Err(err),
+        }) if id == RequestId::new(10) => {
+            assert_eq!(err.code, RpcErrorCode::WorkspaceHasOpenTabs);
+            assert_eq!(err.open_tabs, Some(1));
+        },
+        other => panic!("expected WorkspaceHasOpenTabs error, got {other:?}"),
+    }
+
+    // client_b attaches to the terminal tab over TCP.
+    client_b
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(11),
+            op: RequestOp::AttachTerminalTab { tab_id },
+        })
+        .await?;
+    match client_b.next_frame(Duration::from_secs(3)).await? {
+        Some(ServerFrame::Control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::TerminalAttached { .. }),
+        })) if id == RequestId::new(11) => {},
+        other => panic!("expected TerminalAttached ahead of 0x02 frames, got {other:?}"),
+    }
+
+    // Resize via client_b, then run `stty size` + OSC 2 title update via client_a's 0x03 input.
+    client_b
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(12),
+            op: RequestOp::ResizeTerminalTab {
+                tab_id,
+                cols: 132,
+                rows: 43,
+                pixel_w: 1320,
+                pixel_h: 860,
+            },
+        })
+        .await?;
+    loop {
+        match client_b.next_frame(Duration::from_secs(3)).await? {
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(12) => break,
+            Some(ServerFrame::TerminalOutput {
+                stream_offset,
+                data,
+                ..
+            }) => {
+                client_b
+                    .send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                    .await?;
+            },
+            other => panic!("unexpected frame waiting for Resize ack: {other:?}"),
+        }
+    }
+
+    client_a
+        .send_terminal_input(
+            tab_id,
+            b"k=SZ; printf '\\n%s=%s:END\\n' \"$k\" \"$(stty size)\"\nprintf '\\033]2;build-shell\\007'\n",
+        )
+        .await?;
+
+    // Both client_a (Unix) and client_b (TCP) observe `SZ=43 132:END` and `TabUpserted("build-shell")`.
+    let mut out_a = Vec::new();
+    let mut title_a = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (extract_marked_value(&out_a, "SZ").as_deref() != Some("43 132") || !title_a)
+        && Instant::now() < deadline
+    {
+        match client_a.next_frame(Duration::from_secs(3)).await? {
+            Some(ServerFrame::TerminalOutput {
+                tab_id: tid,
+                stream_offset,
+                data,
+            }) => {
+                assert_eq!(tid, tab_id);
+                out_a.extend_from_slice(&data);
+                client_a
+                    .send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                    .await?;
+            },
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica_a.apply(seq, &event)?;
+                if let DaemonEvent::TabUpserted { tab } = event
+                    && tab.tab_id == tab_id
+                    && tab.title == "build-shell"
+                {
+                    title_a = true;
+                }
+            },
+            other => panic!("unexpected frame on client_a: {other:?}"),
+        }
+    }
+    assert_eq!(
+        extract_marked_value(&out_a, "SZ").as_deref(),
+        Some("43 132")
+    );
+    assert!(title_a, "client_a must receive OSC 2 title update");
+
+    let mut out_b = Vec::new();
+    let mut title_b = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (extract_marked_value(&out_b, "SZ").as_deref() != Some("43 132") || !title_b)
+        && Instant::now() < deadline
+    {
+        match client_b.next_frame(Duration::from_secs(3)).await? {
+            Some(ServerFrame::TerminalOutput {
+                tab_id: tid,
+                stream_offset,
+                data,
+            }) => {
+                assert_eq!(tid, tab_id);
+                out_b.extend_from_slice(&data);
+                client_b
+                    .send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                    .await?;
+            },
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica_b.apply(seq, &event)?;
+                if let DaemonEvent::TabUpserted { tab } = event
+                    && tab.tab_id == tab_id
+                    && tab.title == "build-shell"
+                {
+                    title_b = true;
+                }
+            },
+            other => panic!("unexpected frame on client_b: {other:?}"),
+        }
+    }
+    assert_eq!(
+        extract_marked_value(&out_b, "SZ").as_deref(),
+        Some("43 132")
+    );
+    assert!(title_b, "client_b must receive OSC 2 title update");
+
+    // Detach client_b, then emit a new marker: client_a must see it, client_b must NOT.
+    client_b
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(13),
+            op: RequestOp::DetachTerminalTab { tab_id },
+        })
+        .await?;
+    loop {
+        match client_b.next_frame(Duration::from_secs(3)).await? {
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(13) => break,
+            Some(ServerFrame::TerminalOutput { .. }) => continue,
+            other => panic!("unexpected frame waiting for DetachTerminalTab: {other:?}"),
+        }
+    }
+
+    client_a
+        .send_terminal_input(tab_id, b"k=AFTERDET; printf '\\n%s=YES:END\\n' \"$k\"\n")
+        .await?;
+    let mut after_a = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while extract_marked_value(&after_a, "AFTERDET").as_deref() != Some("YES")
+        && Instant::now() < deadline
+    {
+        if let Some(ServerFrame::TerminalOutput {
+            stream_offset,
+            data,
+            ..
+        }) = client_a.next_frame(Duration::from_secs(3)).await?
+        {
+            after_a.extend_from_slice(&data);
+            client_a
+                .send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                .await?;
+        }
+    }
+    assert_eq!(
+        extract_marked_value(&after_a, "AFTERDET").as_deref(),
+        Some("YES")
+    );
+
+    client_b
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(14),
+            op: RequestOp::GetSnapshot,
+        })
+        .await?;
+    match client_b.next_frame(Duration::from_secs(3)).await? {
+        Some(ServerFrame::Control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::Snapshot { .. }),
+        })) if id == RequestId::new(14) => {},
+        other => panic!("expected clean Snapshot on detached client_b, got {other:?}"),
+    }
+
+    // CloseTerminalTab deletes tab, artifacts, and unblocks CloseWorkspace.
+    client_a
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(4),
+            op: RequestOp::CloseTerminalTab { tab_id },
+        })
+        .await?;
+    let mut saw_removed_a = false;
+    let mut saw_close_ack_a = false;
+    while !saw_removed_a || !saw_close_ack_a {
+        match client_a.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica_a.apply(seq, &event)?;
+                if event == (DaemonEvent::TabRemoved { tab_id }) {
+                    saw_removed_a = true;
+                }
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(4) => {
+                saw_close_ack_a = true;
+            },
+            Some(ServerFrame::TerminalOutput { .. }) => {},
+            other => panic!("unexpected frame during CloseTerminalTab: {other:?}"),
+        }
+    }
+    assert!(!paths.holder_socket_path(tab_id).exists());
+    assert!(!paths.tab_scrollback_dir(tab_id).exists());
+
+    client_a
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(5),
+            op: RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+        })
+        .await?;
+    let mut ws_closed = false;
+    while !ws_closed {
+        match client_a.next_frame(Duration::from_secs(3)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica_a.apply(seq, &event)?;
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(5) => {
+                ws_closed = true;
+            },
+            other => panic!("unexpected frame during CloseWorkspace: {other:?}"),
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_256kib_flow_control_pauses_without_starving_rpc_and_spills_to_ringlog()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("term-flow")?;
+    let home = root.join("home");
+    let ws_dir = home.join("flow-ws");
+    fs::create_dir_all(&ws_dir)?;
+
+    let payload_path = ws_dir.join("burst.bin");
+    let mut payload = vec![b'X'; 4_600_000];
+    let footer = b"\nFLOW_SPILL_COMPLETE:END\n";
+    payload.extend_from_slice(footer);
+    fs::write(&payload_path, &payload)?;
+
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("flow-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let opts = terminal_serve_options("boot-term-flow", &[])?;
+
+    let server = DaemonServer::bind(paths, cfg, opts)?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = connect_unix(&sock_path).await?;
+    let (_, mut replica) = client.handshake_and_subscribe(RequestId::new(1)).await?;
+    let ws_id =
+        create_workspace_via_client(&mut client, &mut replica, RequestId::new(2), "flow-ws")
+            .await?;
+
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::CreateTerminalTab {
+                workspace_id: ws_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 640,
+                pixel_h: 480,
+            },
+        })
+        .await?;
+    let mut tab_id = None;
+    let mut saw_evt = false;
+    while tab_id.is_none() || !saw_evt {
+        match client.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+                saw_evt = true;
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Tab(tab)),
+            })) if id == RequestId::new(3) => {
+                tab_id = Some(tab.tab_id);
+            },
+            other => panic!("unexpected frame during CreateTerminalTab: {other:?}"),
+        }
+    }
+    let tab_id = tab_id.expect("tab created");
+
+    client
+        .send_terminal_input(tab_id, b"stty -echo -onlcr; cat burst.bin\n")
+        .await?;
+
+    let mut paused_bytes = 0_usize;
+    let mut next_expected_wire = 0_u64;
+    let window_deadline = Instant::now() + Duration::from_secs(5);
+    while paused_bytes < DEFAULT_FLOW_WINDOW_BYTES && Instant::now() < window_deadline {
+        match client.next_frame(Duration::from_secs(2)).await? {
+            Some(ServerFrame::TerminalOutput {
+                tab_id: tid,
+                stream_offset,
+                data,
+            }) => {
+                assert_eq!(tid, tab_id);
+                assert_eq!(stream_offset, next_expected_wire);
+                next_expected_wire += data.len() as u64;
+                paused_bytes += data.len();
+            },
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+            },
+            other => panic!("unexpected frame while filling 256-KiB window: {other:?}"),
+        }
+    }
+    assert_eq!(
+        paused_bytes, DEFAULT_FLOW_WINDOW_BYTES,
+        "client must pause at exact 256-KiB flow window before sending 0x04 acks"
+    );
+
+    // While 0x02 output is paused at 256 KiB (with >4 MiB spilled to RingLog), a `0x01` RPC
+    // MUST still succeed immediately without starvation AND without extra 0x02 bytes leaking.
+    let rpc_started = Instant::now();
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(4),
+            op: RequestOp::GetSnapshot,
+        })
+        .await?;
+    match client.next_frame(Duration::from_secs(2)).await? {
+        Some(ServerFrame::Control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::Snapshot { .. }),
+        })) if id == RequestId::new(4) => {},
+        other => panic!("expected immediate 0x01 Snapshot while 0x02 paused, got {other:?}"),
+    }
+    assert!(
+        rpc_started.elapsed() < Duration::from_millis(500),
+        "0x01 RPC took {:?} while 0x02 flow window was full",
+        rpc_started.elapsed()
+    );
+
+    // Acknowledge delivered bytes and drain the full 4.6-MiB spill/refill stream cleanly.
+    client.send_terminal_ack(tab_id, next_expected_wire).await?;
+    let mut total_bytes = paused_bytes;
+    let mut tail_window = Vec::new();
+    let drain_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < drain_deadline {
+        match client.next_frame(Duration::from_secs(3)).await? {
+            Some(ServerFrame::TerminalOutput {
+                tab_id: tid,
+                stream_offset,
+                data,
+            }) => {
+                assert_eq!(tid, tab_id);
+                assert_eq!(stream_offset, next_expected_wire);
+                next_expected_wire += data.len() as u64;
+                total_bytes += data.len();
+                tail_window.extend_from_slice(&data);
+                if tail_window.len() > 256 {
+                    let drop_n = tail_window.len() - 256;
+                    tail_window.drain(..drop_n);
+                }
+                client.send_terminal_ack(tab_id, next_expected_wire).await?;
+                if tail_window.windows(footer.len()).any(|w| w == footer) {
+                    break;
+                }
+            },
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+            },
+            other => panic!("unexpected frame while draining RingLog spill: {other:?}"),
+        }
+    }
+
+    assert!(
+        tail_window.windows(footer.len()).any(|w| w == footer),
+        "expected RingLog spill/refill to deliver full 4.6-MiB payload ending in footer"
+    );
+    assert!(
+        total_bytes >= payload.len(),
+        "expected at least {} streamed bytes, got {total_bytes}",
+        payload.len()
+    );
+
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(5),
+            op: RequestOp::CloseTerminalTab { tab_id },
+        })
+        .await?;
+    loop {
+        match client.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(5) => break,
+            _ => {},
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_large_paste_crc32_backpressure_and_half_close_after_buffered_input()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("term-paste")?;
+    let home = root.join("home");
+    fs::create_dir_all(&home)?;
+
+    let paste_len: usize = 1_572_864;
+    let paste_payload: Vec<u8> = (0..paste_len).map(|i| b'A' + (i % 26) as u8).collect();
+    let ref_file = root.join("paste.ref");
+    fs::write(&ref_file, &paste_payload)?;
+    let cksum_out = Command::new("cksum").arg(&ref_file).output()?;
+    assert!(cksum_out.status.success());
+    let cksum_str = String::from_utf8(cksum_out.stdout)?;
+    let mut parts = cksum_str.split_whitespace();
+    let expected_crc = parts.next().expect("crc").to_owned();
+    let expected_len = parts.next().expect("len").to_owned();
+    let expected_cksum_pair = format!("{expected_crc} {expected_len}");
+
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("paste-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let opts = terminal_serve_options("boot-term-paste", &[])?;
+
+    let server = DaemonServer::bind(paths, cfg, opts)?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut observer = connect_unix(&sock_path).await?;
+    let (_, mut replica) = observer.handshake_and_subscribe(RequestId::new(1)).await?;
+    let ws_id =
+        create_workspace_via_client(&mut observer, &mut replica, RequestId::new(2), "paste-ws")
+            .await?;
+
+    observer
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::CreateTerminalTab {
+                workspace_id: ws_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 640,
+                pixel_h: 480,
+            },
+        })
+        .await?;
+    let mut tab_id = None;
+    let mut saw_evt = false;
+    while tab_id.is_none() || !saw_evt {
+        match observer.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+                saw_evt = true;
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Tab(tab)),
+            })) if id == RequestId::new(3) => {
+                tab_id = Some(tab.tab_id);
+            },
+            other => panic!("unexpected frame during CreateTerminalTab: {other:?}"),
+        }
+    }
+    let tab_id = tab_id.expect("tab created");
+
+    let setup_cmd = format!(
+        "stty -icanon -echo min 1 time 0; k=RDY; printf '\\n%s=OK:END\\n' \"$k\"; out=$(head -c {paste_len} | cksum); k=CK; printf '\\n%s=%s:END\\n' \"$k\" \"$out\"\n"
+    );
+    observer
+        .send_terminal_input(tab_id, setup_cmd.as_bytes())
+        .await?;
+
+    let mut obs_buf = Vec::new();
+    let rdy_deadline = Instant::now() + Duration::from_secs(5);
+    while extract_marked_value(&obs_buf, "RDY").as_deref() != Some("OK")
+        && Instant::now() < rdy_deadline
+    {
+        if let Some(ServerFrame::TerminalOutput {
+            stream_offset,
+            data,
+            ..
+        }) = observer.next_frame(Duration::from_secs(3)).await?
+        {
+            obs_buf.extend_from_slice(&data);
+            observer
+                .send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                .await?;
+        }
+    }
+    assert_eq!(extract_marked_value(&obs_buf, "RDY").as_deref(), Some("OK"));
+
+    let sock_for_paste = sock_path.clone();
+    let paste_task = tokio::spawn(async move {
+        let mut paster = connect_unix(&sock_for_paste)
+            .await
+            .map_err(|e| e.to_string())?;
+        paster
+            .send_control(&ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                auth_token: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = paster
+            .next_control(Duration::from_secs(3))
+            .await
+            .map_err(|e| e.to_string())?;
+        for chunk in paste_payload.chunks(32_768) {
+            paster
+                .send_terminal_input(tab_id, chunk)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        paster.shutdown_write().await.map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    });
+
+    let ck_deadline = Instant::now() + Duration::from_secs(15);
+    while extract_marked_value(&obs_buf, "CK").is_none() && Instant::now() < ck_deadline {
+        if let Some(ServerFrame::TerminalOutput {
+            stream_offset,
+            data,
+            ..
+        }) = observer.next_frame(Duration::from_secs(5)).await?
+        {
+            obs_buf.extend_from_slice(&data);
+            observer
+                .send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                .await?;
+        }
+    }
+    paste_task.await?.map_err(std::io::Error::other)?;
+
+    let actual_ck = extract_marked_value(&obs_buf, "CK").expect("expected CK marker");
+    let actual_pair = actual_ck
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        actual_pair, expected_cksum_pair,
+        "1.5-MiB multi-frame paste CRC-32 mismatch under backpressure + half-close"
+    );
+
+    observer
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(4),
+            op: RequestOp::CloseTerminalTab { tab_id },
+        })
+        .await?;
+    loop {
+        match observer.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(4) => break,
+            _ => {},
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_sigstop_paused_holder_survives_restart_reattaches_sanitized_and_closes_sighup_job()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("term-sigstop")?;
+    let home = root.join("home");
+    let ws_dir = home.join("stop-ws");
+    fs::create_dir_all(&ws_dir)?;
+    let trigger_file = root.join("emit-offline.trigger");
+    let offline_done_file = root.join("offline-emitted.done");
+
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("stop-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+
+    let opts1 = terminal_serve_options("boot-sigstop", &["-m"])?;
+    let server1 = DaemonServer::bind(paths.clone(), cfg.clone(), opts1)?;
+    let sock_path = server1
+        .bound_unix_socket_path()
+        .expect("unix")
+        .to_path_buf();
+    let (sd1_tx, sd1_rx) = oneshot::channel::<()>();
+    let task1 = tokio::spawn(async move {
+        server1
+            .run_until(async move {
+                let _ = sd1_rx.await;
+            })
+            .await
+    });
+
+    let mut c1 = connect_unix(&sock_path).await?;
+    let (_, mut r1) = c1.handshake_and_subscribe(RequestId::new(1)).await?;
+    let ws_id = create_workspace_via_client(&mut c1, &mut r1, RequestId::new(2), "stop-ws").await?;
+
+    c1.send_control(&ClientControl::Request {
+        id: RequestId::new(3),
+        op: RequestOp::CreateTerminalTab {
+            workspace_id: ws_id,
+            cols: 80,
+            rows: 24,
+            pixel_w: 640,
+            pixel_h: 480,
+        },
+    })
+    .await?;
+    let mut tab_id = None;
+    let mut saw_evt = false;
+    while tab_id.is_none() || !saw_evt {
+        match c1.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                r1.apply(seq, &event)?;
+                saw_evt = true;
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Tab(tab)),
+            })) if id == RequestId::new(3) => {
+                tab_id = Some(tab.tab_id);
+            },
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    let tab_id = tab_id.expect("tab created");
+
+    // Avoid `!` in interactive `/bin/sh -m` (bash 3.2 history expansion): use `until [ -f ... ]`
+    // and let the background job print its own `$$` directly.
+    let cmd = format!(
+        "/bin/sh -c 'trap \"\" HUP; k=BGPID; printf \"\\n%s=%s:END\\n\" \"$k\" \"$$\"; while :; do sleep 1; done' &\n/bin/sh -c 'until [ -f \"{}\" ]; do sleep 0.02; done; printf \"\\033[6nOFFLINE_SANITIZED_OK\\n\"; : > \"{}\"' &\nk=SHPID; printf '\\n%s=%s:END\\n' \"$k\" \"$$\"\n",
+        trigger_file.display(),
+        offline_done_file.display(),
+    );
+    c1.send_terminal_input(tab_id, cmd.as_bytes()).await?;
+
+    let mut out1 = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while (extract_marked_value(&out1, "SHPID").is_none()
+        || extract_marked_value(&out1, "BGPID").is_none())
+        && Instant::now() < dl
+    {
+        match c1.next_frame(Duration::from_secs(3)).await {
+            Ok(Some(ServerFrame::TerminalOutput {
+                stream_offset,
+                data,
+                ..
+            })) => {
+                out1.extend_from_slice(&data);
+                c1.send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                    .await?;
+            },
+            Ok(other) => {
+                return Err(format!(
+                    "stage1 PIDS unexpected frame {other:?}; out1={:?}",
+                    String::from_utf8_lossy(&out1)
+                )
+                .into());
+            },
+            Err(err) => {
+                return Err(format!(
+                    "stage1 PIDS timeout ({err}); out1={:?}",
+                    String::from_utf8_lossy(&out1)
+                )
+                .into());
+            },
+        }
+    }
+    let shell_pid: i32 = extract_marked_value(&out1, "SHPID")
+        .expect("SHPID marker")
+        .parse()?;
+    let bg_pid: i32 = extract_marked_value(&out1, "BGPID")
+        .expect("BGPID marker")
+        .parse()?;
+
+    drop(c1);
+    let _ = sd1_tx.send(());
+    task1.await??;
+
+    let holder_pid = {
+        let store = StateStore::open(&paths.state_db_path)?;
+        store
+            .get_tab(tab_id)?
+            .expect("tab persisted")
+            .holder_pid
+            .expect("holder_pid persisted")
+            .as_raw()
+    };
+
+    // Trigger offline output containing `\x1b[6n` while Daemon #1 is stopped and confirm
+    // `pty-holder` has drained it into on-disk `RingLog` BEFORE pausing `pty-holder` with SIGSTOP.
+    fs::write(&trigger_file, b"go")?;
+    let emit_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < emit_dl {
+        if offline_done_file.exists()
+            && let Ok(retained) =
+                atcd::ring_log::RingLog::read_retained_from_dir(&paths.tab_scrollback_dir(tab_id))
+            && retained
+                .bytes
+                .windows(b"OFFLINE_SANITIZED_OK".len())
+                .any(|w| w == b"OFFLINE_SANITIZED_OK")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        atcd::ring_log::RingLog::read_retained_from_dir(&paths.tab_scrollback_dir(tab_id))?
+            .bytes
+            .windows(b"OFFLINE_SANITIZED_OK".len())
+            .any(|w| w == b"OFFLINE_SANITIZED_OK"),
+        "pty-holder should drain offline output into RingLog while atcd serve is stopped"
+    );
+
+    // Pause `pty-holder` with SIGSTOP BEFORE Daemon #2 starts!
+    kill(Pid::from_raw(holder_pid), Signal::SIGSTOP)?;
+    assert!(wait_until_pid_stopped(holder_pid, Duration::from_secs(2)).await);
+
+    let mut opts2 = terminal_serve_options("boot-sigstop", &["-m"])?;
+    opts2.startup_reattach_timeout = Duration::from_millis(250);
+    let server2 = DaemonServer::bind(paths.clone(), cfg, opts2)?;
+    let sock_path2 = server2
+        .bound_unix_socket_path()
+        .expect("unix")
+        .to_path_buf();
+    let (sd2_tx, sd2_rx) = oneshot::channel::<()>();
+    let task2 = tokio::spawn(async move {
+        server2
+            .run_until(async move {
+                let _ = sd2_rx.await;
+            })
+            .await
+    });
+
+    let mut c2 = connect_unix(&sock_path2).await?;
+    let (_, r2) = c2.handshake_and_subscribe(RequestId::new(1)).await?;
+    assert!(
+        r2.snapshot().tabs.iter().any(|t| t.tab_id == tab_id),
+        "SIGSTOP-paused holder tab must survive startup reattachment timeout"
+    );
+
+    // Attach while holder is still paused, then send SIGCONT so supervisor reconnects and live
+    // I/O resumes alongside sanitized offline scrollback replay.
+    c2.send_control(&ClientControl::Request {
+        id: RequestId::new(2),
+        op: RequestOp::AttachTerminalTab { tab_id },
+    })
+    .await?;
+    match c2.next_frame(Duration::from_secs(3)).await? {
+        Some(ServerFrame::Control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::TerminalAttached { .. }),
+        })) if id == RequestId::new(2) => {},
+        other => panic!("expected TerminalAttached, got {other:?}"),
+    }
+
+    kill(Pid::from_raw(holder_pid), Signal::SIGCONT)?;
+
+    // Send a live marker after SIGCONT to prove the background supervisor reconnected cleanly!
+    c2.send_terminal_input(tab_id, b"k=RESUMED; printf '\\n%s=YES:END\\n' \"$k\"\n")
+        .await?;
+
+    let mut replay_out = Vec::new();
+    let replay_dl = Instant::now() + Duration::from_secs(5);
+    while (!replay_out
+        .windows(b"OFFLINE_SANITIZED_OK".len())
+        .any(|w| w == b"OFFLINE_SANITIZED_OK")
+        || extract_marked_value(&replay_out, "RESUMED").as_deref() != Some("YES"))
+        && Instant::now() < replay_dl
+    {
+        match c2.next_frame(Duration::from_secs(3)).await {
+            Ok(Some(ServerFrame::TerminalOutput {
+                stream_offset,
+                data,
+                ..
+            })) => {
+                replay_out.extend_from_slice(&data);
+                c2.send_terminal_ack(tab_id, stream_offset + data.len() as u64)
+                    .await?;
+            },
+            Ok(other) => {
+                return Err(format!(
+                    "unexpected frame during SIGCONT replay: {other:?}; replay_out={:?}",
+                    String::from_utf8_lossy(&replay_out)
+                )
+                .into());
+            },
+            Err(err) => {
+                return Err(format!(
+                    "SIGCONT replay wait failed ({err}); replay_out={:?}",
+                    String::from_utf8_lossy(&replay_out)
+                )
+                .into());
+            },
+        }
+    }
+    assert!(
+        replay_out
+            .windows(b"OFFLINE_SANITIZED_OK".len())
+            .any(|w| w == b"OFFLINE_SANITIZED_OK"),
+        "reattached client must receive offline scrollback after SIGCONT"
+    );
+    assert_eq!(
+        extract_marked_value(&replay_out, "RESUMED").as_deref(),
+        Some("YES"),
+        "background supervisor must reconnect and forward live input after SIGCONT"
+    );
+    assert!(
+        !replay_out
+            .windows(b"\x1b[6n".len())
+            .any(|w| w == b"\x1b[6n"),
+        "offline scrollback must sanitize \\x1b[6n cursor position queries"
+    );
+
+    // Pause `pty-holder` with SIGSTOP AGAIN, then invoke CloseTerminalTab.
+    kill(Pid::from_raw(holder_pid), Signal::SIGSTOP)?;
+    assert!(wait_until_pid_stopped(holder_pid, Duration::from_secs(2)).await);
+
+    c2.send_control(&ClientControl::Request {
+        id: RequestId::new(3),
+        op: RequestOp::CloseTerminalTab { tab_id },
+    })
+    .await?;
+    loop {
+        match c2.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(3) => break,
+            Some(ServerFrame::Control(ServerControl::Event { .. }))
+            | Some(ServerFrame::TerminalOutput { .. }) => {},
+            other => panic!("unexpected frame closing SIGSTOP-paused tab: {other:?}"),
+        }
+    }
+
+    assert!(
+        wait_for_process_exit(holder_pid, Duration::from_secs(3)).await,
+        "paused pty-holder {holder_pid} must exit after CloseTerminalTab"
+    );
+    assert!(
+        wait_for_process_exit(shell_pid, Duration::from_secs(3)).await,
+        "shell {shell_pid} must exit after CloseTerminalTab"
+    );
+    assert!(
+        wait_for_process_exit(bg_pid, Duration::from_secs(3)).await,
+        "SIGHUP-ignoring background job {bg_pid} must exit after CloseTerminalTab"
+    );
+
+    let _ = sd2_tx.send(());
+    task2.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_same_boot_restart_dead_pruning_orphan_sweep_and_simulated_reboot()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("term-restart")?;
+    let home = root.join("home");
+    fs::create_dir_all(&home)?;
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("restart-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+
+    let server1 = DaemonServer::bind(
+        paths.clone(),
+        cfg.clone(),
+        terminal_serve_options("boot-A", &[])?,
+    )?;
+    let sock1 = server1
+        .bound_unix_socket_path()
+        .expect("unix")
+        .to_path_buf();
+    let (sd1_tx, sd1_rx) = oneshot::channel::<()>();
+    let task1 = tokio::spawn(async move {
+        server1
+            .run_until(async move {
+                let _ = sd1_rx.await;
+            })
+            .await
+    });
+
+    let mut c1 = connect_unix(&sock1).await?;
+    let (_, mut r1) = c1.handshake_and_subscribe(RequestId::new(1)).await?;
+    let ws_id =
+        create_workspace_via_client(&mut c1, &mut r1, RequestId::new(2), "restart-ws").await?;
+
+    let mut created_tabs = Vec::new();
+    for idx in 0..2_u64 {
+        let req_id = RequestId::new(10 + idx);
+        c1.send_control(&ClientControl::Request {
+            id: req_id,
+            op: RequestOp::CreateTerminalTab {
+                workspace_id: ws_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 640,
+                pixel_h: 480,
+            },
+        })
+        .await?;
+        let mut tid = None;
+        let mut saw_evt = false;
+        while tid.is_none() || !saw_evt {
+            match c1.next_frame(Duration::from_secs(5)).await? {
+                Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                    r1.apply(seq, &event)?;
+                    if matches!(event, DaemonEvent::TabUpserted { .. }) {
+                        saw_evt = true;
+                    }
+                },
+                Some(ServerFrame::Control(ServerControl::Response {
+                    id,
+                    result: Ok(ResponseBody::Tab(tab)),
+                })) if id == req_id => {
+                    tid = Some(tab.tab_id);
+                },
+                Some(ServerFrame::TerminalOutput { .. }) => {},
+                other => panic!("unexpected frame creating tab {idx}: {other:?}"),
+            }
+        }
+        created_tabs.push(tid.expect("tab created"));
+    }
+    let tab_alive = created_tabs[0];
+    let tab_dead = created_tabs[1];
+
+    c1.send_terminal_input(
+        tab_alive,
+        b"k=ALIVE; printf '\\n%s=%s:END\\n' \"$k\" \"$$\"\n",
+    )
+    .await?;
+    let mut alive_buf = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while extract_marked_value(&alive_buf, "ALIVE").is_none() && Instant::now() < dl {
+        if let Some(ServerFrame::TerminalOutput {
+            tab_id,
+            stream_offset,
+            data,
+        }) = c1.next_frame(Duration::from_secs(3)).await?
+            && tab_id == tab_alive
+        {
+            alive_buf.extend_from_slice(&data);
+            c1.send_terminal_ack(tab_alive, stream_offset + data.len() as u64)
+                .await?;
+        }
+    }
+    let alive_shell_pid: i32 = extract_marked_value(&alive_buf, "ALIVE")
+        .expect("ALIVE marker")
+        .parse()?;
+
+    drop(c1);
+    let _ = sd1_tx.send(());
+    task1.await??;
+
+    assert!(
+        kill(Pid::from_raw(alive_shell_pid), None).is_ok(),
+        "live shell PID {alive_shell_pid} must survive atcd serve shutdown"
+    );
+
+    let (alive_holder_pid, dead_holder_pid) = {
+        let store = StateStore::open(&paths.state_db_path)?;
+        let h_alive = store
+            .get_tab(tab_alive)?
+            .expect("tab_alive row")
+            .holder_pid
+            .expect("alive holder_pid")
+            .as_raw();
+        let h_dead = store
+            .get_tab(tab_dead)?
+            .expect("tab_dead row")
+            .holder_pid
+            .expect("dead holder_pid")
+            .as_raw();
+        (h_alive, h_dead)
+    };
+    kill(Pid::from_raw(dead_holder_pid), Signal::SIGKILL)?;
+    assert!(wait_for_process_exit(dead_holder_pid, Duration::from_secs(3)).await);
+
+    let orphan_tab_id = TabId::from_bytes([0xde; 16]);
+    let orphan_spec = PtyHolderLaunchSpec {
+        tab_id: orphan_tab_id,
+        workspace_dir: paths.home_dir.join("restart-ws"),
+        holder_socket_path: paths.holder_socket_path(orphan_tab_id),
+        scrollback_dir: paths.tab_scrollback_dir(orphan_tab_id),
+        initial_size: TerminalWindowSize::default(),
+        shell: sh_shell_override(&[]),
+        max_segment_payload_len: 65_536,
+        shutdown_grace_ms: 300,
+    };
+    let mut orphan_spawned = spawn_pty_holder(atcd_bin(), &orphan_spec)?;
+    let orphan_holder_pid = orphan_spawned.holder_pid.as_raw();
+
+    let orphan_dir_only_id = TabId::from_bytes([0xef; 16]);
+    let orphan_dir_only = paths.tab_scrollback_dir(orphan_dir_only_id);
+    fs::create_dir_all(&orphan_dir_only)?;
+
+    // Daemon #2 starts on SAME boot (`boot-A`).
+    let server2 = DaemonServer::bind(
+        paths.clone(),
+        cfg.clone(),
+        terminal_serve_options("boot-A", &[])?,
+    )?;
+    let sock2 = server2
+        .bound_unix_socket_path()
+        .expect("unix")
+        .to_path_buf();
+    let (sd2_tx, sd2_rx) = oneshot::channel::<()>();
+    let task2 = tokio::spawn(async move {
+        server2
+            .run_until(async move {
+                let _ = sd2_rx.await;
+            })
+            .await
+    });
+
+    let mut c2 = connect_unix(&sock2).await?;
+    let (_, r2) = c2.handshake_and_subscribe(RequestId::new(1)).await?;
+    assert_eq!(r2.snapshot().workspaces.len(), 1);
+    assert_eq!(r2.snapshot().tabs.len(), 1);
+    assert_eq!(r2.snapshot().tabs[0].tab_id, tab_alive);
+    assert!(!paths.holder_socket_path(tab_dead).exists());
+    assert!(!paths.tab_scrollback_dir(tab_dead).exists());
+    assert!(!paths.holder_socket_path(orphan_tab_id).exists());
+    assert!(!paths.tab_scrollback_dir(orphan_tab_id).exists());
+    assert!(!orphan_dir_only.exists());
+
+    let _ = tokio::task::spawn_blocking(move || orphan_spawned.child.wait()).await?;
+    assert!(wait_for_process_exit(orphan_holder_pid, Duration::from_secs(3)).await);
+
+    c2.send_control(&ClientControl::Request {
+        id: RequestId::new(2),
+        op: RequestOp::AttachTerminalTab { tab_id: tab_alive },
+    })
+    .await?;
+    match c2.next_frame(Duration::from_secs(3)).await? {
+        Some(ServerFrame::Control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::TerminalAttached { ring_offset }),
+        })) if id == RequestId::new(2) => {
+            assert!(
+                ring_offset > 0,
+                "expected non-empty retained scrollback offset"
+            );
+        },
+        other => panic!("expected TerminalAttached, got {other:?}"),
+    }
+
+    c2.send_terminal_input(
+        tab_alive,
+        b"k=STILL; printf '\\n%s=%s:END\\n' \"$k\" \"$$\"\n",
+    )
+    .await?;
+    let mut reattach_buf = Vec::new();
+    let dl = Instant::now() + Duration::from_secs(5);
+    while (extract_marked_value(&reattach_buf, "ALIVE").is_none()
+        || extract_marked_value(&reattach_buf, "STILL").is_none())
+        && Instant::now() < dl
+    {
+        if let Some(ServerFrame::TerminalOutput {
+            stream_offset,
+            data,
+            ..
+        }) = c2.next_frame(Duration::from_secs(3)).await?
+        {
+            reattach_buf.extend_from_slice(&data);
+            c2.send_terminal_ack(tab_alive, stream_offset + data.len() as u64)
+                .await?;
+        }
+    }
+    assert_eq!(
+        extract_marked_value(&reattach_buf, "ALIVE").as_deref(),
+        Some(alive_shell_pid.to_string().as_str()),
+        "historical scrollback marker must replay after same-boot restart"
+    );
+    assert_eq!(
+        extract_marked_value(&reattach_buf, "STILL").as_deref(),
+        Some(alive_shell_pid.to_string().as_str()),
+        "reattached terminal must talk to the exact same surviving shell PID"
+    );
+
+    drop(c2);
+    let _ = sd2_tx.send(());
+    task2.await??;
+
+    // Daemon #3 starts with a NEW boot ID (`boot-B`), simulating an OS reboot.
+    let server3 = DaemonServer::bind(paths.clone(), cfg, terminal_serve_options("boot-B", &[])?)?;
+    let sock3 = server3
+        .bound_unix_socket_path()
+        .expect("unix")
+        .to_path_buf();
+    let (sd3_tx, sd3_rx) = oneshot::channel::<()>();
+    let task3 = tokio::spawn(async move {
+        server3
+            .run_until(async move {
+                let _ = sd3_rx.await;
+            })
+            .await
+    });
+
+    let mut c3 = connect_unix(&sock3).await?;
+    let (_, r3) = c3.handshake_and_subscribe(RequestId::new(1)).await?;
+    assert_eq!(r3.snapshot().workspaces.len(), 1);
+    assert_eq!(r3.snapshot().workspaces[0].workspace_id, ws_id);
+    assert!(
+        r3.snapshot().tabs.is_empty(),
+        "simulated OS reboot must restore persisted workspace with 0 open tabs"
+    );
+    assert_eq!(fs::read_dir(&paths.holders_dir)?.count(), 0);
+    assert_eq!(fs::read_dir(&paths.scrollback_dir)?.count(), 0);
+
+    drop(c3);
+    let _ = sd3_tx.send(());
+    task3.await??;
+
+    // Clean up host test processes from `tab_alive` (since reboot was simulated).
+    let _ = kill(Pid::from_raw(alive_holder_pid), Signal::SIGKILL);
+    tokio::task::spawn_blocking(move || {
+        terminate_session_process_groups(
+            Pid::from_raw(alive_shell_pid),
+            &[],
+            Duration::from_millis(200),
+        );
+    })
+    .await?;
+
     fs::remove_dir_all(&root)?;
     Ok(())
 }

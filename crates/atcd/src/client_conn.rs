@@ -4,9 +4,13 @@ use {
         encode_terminal_output,
     },
     core::time::Duration,
+    std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-        sync::{mpsc, watch},
+        sync::{mpsc, oneshot, watch},
         task::JoinSet,
     },
 };
@@ -40,6 +44,19 @@ pub enum ClientConnEvent {
         client_id: ClientId,
         frame: ClientFrame,
     },
+    /// Inbound `0x03` terminal input frame paired with a per-client backpressure gate: dropping or
+    /// signaling `backpressure_ack` allows the client reader to decode subsequent frames.
+    TerminalInput {
+        client_id: ClientId,
+        tab_id: TabId,
+        data: Vec<u8>,
+        backpressure_ack: oneshot::Sender<()>,
+    },
+    /// Emitted once after [`ClientChannel::arm_terminal_writable_notify`] when the writer drains
+    /// a `0x02` terminal frame and frees capacity on `terminal_tx`.
+    TerminalWritable {
+        client_id: ClientId,
+    },
     ReadEof {
         client_id: ClientId,
     },
@@ -60,12 +77,38 @@ pub enum TerminalSendStatus {
     Closed,
 }
 
+/// Reason [`ClientChannel::try_reserve_terminal`] could not reserve a `0x02` channel slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalReserveError {
+    Full,
+    Closed,
+}
+
+/// Reserved slot on a client's bounded `0x02` terminal output channel.
+pub struct TerminalOutputPermit<'a> {
+    permit: mpsc::Permit<'a, Vec<u8>>,
+}
+
+impl TerminalOutputPermit<'_> {
+    /// Encodes and commits one `0x02` terminal output frame onto the reserved channel slot.
+    pub fn send(self, tab_id: TabId, stream_offset: u64, data: &[u8]) -> bool {
+        let mut encoded = Vec::new();
+        if let Err(err) = encode_terminal_output(tab_id, stream_offset, data, &mut encoded) {
+            tracing::warn!(%err, "failed to encode 0x02 terminal output frame");
+            return false;
+        }
+        self.permit.send(encoded);
+        true
+    }
+}
+
 /// Coordinator-side handle for transmitting prioritized `0x01` control frames and `0x02` terminal
 /// output frames to a single client writer task, or cancelling its reader task.
 #[derive(Debug)]
 pub struct ClientChannel {
     control_tx: mpsc::Sender<Vec<u8>>,
     terminal_tx: mpsc::Sender<Vec<u8>>,
+    terminal_writable_notify: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
 }
 
@@ -101,6 +144,28 @@ impl ClientChannel {
             Err(mpsc::error::TrySendError::Full(_)) => TerminalSendStatus::Full,
             Err(mpsc::error::TrySendError::Closed(_)) => TerminalSendStatus::Closed,
         }
+    }
+
+    /// Non-blockingly reserves one slot on the `0x02` terminal output channel so callers pop from
+    /// [`crate::terminal_attach::TerminalSubscription`] solely when capacity is guaranteed.
+    pub fn try_reserve_terminal(&self) -> Result<TerminalOutputPermit<'_>, TerminalReserveError> {
+        match self.terminal_tx.try_reserve() {
+            Ok(permit) => Ok(TerminalOutputPermit { permit }),
+            Err(mpsc::error::TrySendError::Full(())) => Err(TerminalReserveError::Full),
+            Err(mpsc::error::TrySendError::Closed(())) => Err(TerminalReserveError::Closed),
+        }
+    }
+
+    /// Requests a one-shot [`ClientConnEvent::TerminalWritable`] notification when the writer task
+    /// next drains a `0x02` terminal frame. Returns `true` if capacity is already available now.
+    pub fn arm_terminal_writable_notify(&self) -> bool {
+        self.terminal_writable_notify.store(true, Ordering::Release);
+        if self.terminal_tx.capacity() > 0 {
+            self.terminal_writable_notify
+                .store(false, Ordering::Release);
+            return true;
+        }
+        false
     }
 
     /// Signals both the reader and writer tasks to abort immediately without waiting to flush
@@ -165,6 +230,7 @@ where
 {
     let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAPACITY);
     let (terminal_tx, terminal_rx) = mpsc::channel::<Vec<u8>>(TERMINAL_CHANNEL_CAPACITY);
+    let terminal_writable_notify = Arc::new(AtomicBool::new(false));
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     tasks.spawn(run_client_reader(
@@ -178,6 +244,7 @@ where
         writer,
         control_rx,
         terminal_rx,
+        Arc::clone(&terminal_writable_notify),
         event_tx,
         cancel_rx,
         graceful_drain_timeout,
@@ -186,6 +253,7 @@ where
     ClientChannel {
         control_tx,
         terminal_tx,
+        terminal_writable_notify,
         cancel_tx,
     }
 }
@@ -232,6 +300,28 @@ async fn run_client_reader<R>(
                 decoder.extend_from_slice(&scratch[..n]);
                 loop {
                     match decoder.decode_client_frame() {
+                        Ok(Some(ClientFrame::TerminalInput { tab_id, data })) => {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            if !send_or_cancel(
+                                &event_tx,
+                                &mut cancel_rx,
+                                ClientConnEvent::TerminalInput {
+                                    client_id,
+                                    tab_id,
+                                    data,
+                                    backpressure_ack: ack_tx,
+                                },
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.wait_for(|&cancelled| cancelled) => return,
+                                _ = ack_rx => {},
+                            }
+                        },
                         Ok(Some(frame)) => {
                             if !send_or_cancel(&event_tx, &mut cancel_rx, ClientConnEvent::Frame {
                                 client_id,
@@ -347,11 +437,13 @@ async fn wait_abort_or_drain_deadline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_client_writer<W>(
     client_id: ClientId,
     mut writer: W,
     mut control_rx: mpsc::Receiver<Vec<u8>>,
     mut terminal_rx: mpsc::Receiver<Vec<u8>>,
+    terminal_writable_notify: Arc<AtomicBool>,
     event_tx: mpsc::Sender<ClientConnEvent>,
     mut abort_rx: watch::Receiver<bool>,
     graceful_drain_timeout: Duration,
@@ -366,18 +458,18 @@ async fn run_client_writer<W>(
             return;
         }
 
-        let next_bytes = tokio::select! {
+        let (next_bytes, drained_terminal) = tokio::select! {
             biased;
             () = wait_until_aborted(&mut abort_rx) => return,
             ctrl = control_rx.recv() => {
                 match ctrl {
-                    Some(bytes) => bytes,
+                    Some(bytes) => (bytes, false),
                     None => break,
                 }
             }
             term = terminal_rx.recv(), if !terminal_closed => {
                 match term {
-                    Some(bytes) => bytes,
+                    Some(bytes) => (bytes, true),
                     None => {
                         terminal_closed = true;
                         continue;
@@ -385,6 +477,21 @@ async fn run_client_writer<W>(
                 }
             }
         };
+
+        if drained_terminal && terminal_writable_notify.swap(false, Ordering::AcqRel) {
+            let sent = tokio::select! {
+                biased;
+                _ = wait_abort_or_drain_deadline(
+                    &mut abort_rx,
+                    &mut drain_deadline,
+                    graceful_drain_timeout,
+                ) => return,
+                res = event_tx.send(ClientConnEvent::TerminalWritable { client_id }) => res.is_ok(),
+            };
+            if !sent {
+                return;
+            }
+        }
 
         // Once the coordinator drops `ClientChannel` (graceful close), arm a bounded drain
         // deadline so a peer that stopped reading cannot pin this writer task indefinitely.

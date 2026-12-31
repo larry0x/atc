@@ -2,17 +2,38 @@ use {
     crate::{
         boot_id::read_current_boot_id,
         client_conn::{
-            ClientChannel, ClientConnEvent, ClientId, spawn_client_io_tasks, wait_until_aborted,
+            ClientChannel, ClientConnEvent, ClientId, TerminalReserveError, spawn_client_io_tasks,
+            wait_until_aborted,
         },
         config::{AtcdConfig, load_atcd_config},
         error::DaemonError,
         fd_util::set_fd_cloexec,
         harnesses::{DEFAULT_VERSION_PROBE_TIMEOUT, list_harnesses, list_harnesses_with_env},
+        holder_client::HolderClient,
         paths::AtcdPaths,
-        rpc_dispatch::{
-            RequestDispatch, classify_request, commit_close_workspace, commit_create_workspace,
+        pty_flow::HolderHello,
+        pty_holder::{
+            DEFAULT_SHUTDOWN_GRACE_TIMEOUT, HolderShellCommand, PtyHolderLaunchSpec,
+            SpawnedPtyHolder, spawn_pty_holder,
         },
-        store::{BootReconciliationReport, CanonicalWorkspacePath, StateStore},
+        ring_log::{MAX_SEGMENT_PAYLOAD_LEN, RetainedScrollback, RingLog},
+        rpc_dispatch::{
+            RequestDispatch, classify_request, commit_close_workspace, commit_create_terminal_tab,
+            commit_create_workspace, commit_remove_terminal_tab, commit_update_terminal_tab_title,
+            map_daemon_error_to_rpc,
+        },
+        store::{
+            BootReconciliationReport, CanonicalWorkspacePath, StateStore, current_utc_timestamp,
+            generate_tab_id,
+        },
+        terminal_attach::TerminalAttachConfig,
+        terminal_stream::DEFAULT_TERMINAL_TAB_TITLE,
+        terminal_tab::{
+            ActiveTerminalTab, ClosingTerminalTab, CreatingTerminalTab, HolderEventEffects,
+            HolderSupervisorEvent, STARTUP_REATTACH_DEADLINE, StartupReattachOutcome,
+            TerminalTabPhase, cleanup_tab_artifacts, reattach_persisted_tabs_in_parallel,
+            spawn_holder_supervisor, sweep_same_boot_orphans, terminate_holder_and_cleanup,
+        },
         transport::{
             DaemonInstanceLock, bind_private_unix_listener_under_lock,
             bind_validated_tcp_listeners, validate_peer_ip, verify_peer_uid_value,
@@ -22,16 +43,17 @@ use {
     atc_protocol::{
         BootId, ClientControl, ClientFrame, DaemonEvent, HarnessAvailability, HomeSubPath,
         PROTOCOL_VERSION, RequestId, ResponseBody, RpcError, RpcErrorCode, SeqNo,
-        SequencedSnapshot, ServerControl,
+        SequencedSnapshot, ServerControl, TabDetails, TabId,
     },
     core::{future::Future, time::Duration},
     std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         ffi::OsString,
         fs,
         net::SocketAddr,
         path::{Path, PathBuf},
         sync::Arc,
+        time::Instant,
     },
     tokio::{
         net::{TcpListener, TcpStream, UnixListener, UnixStream},
@@ -41,10 +63,14 @@ use {
 };
 
 const COORDINATOR_CHANNEL_CAPACITY: usize = 512;
+const TAB_SUPERVISOR_CHANNEL_CAPACITY: usize = 512;
 const MAX_IN_FLIGHT_RPCS_PER_CLIENT: usize = 32;
 const MAX_CONCURRENT_ASYNC_RPCS: usize = 64;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const SHUTDOWN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const CREATE_TAB_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const CREATE_TAB_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOSE_TAB_HANDOFF_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Optional runtime overrides for [`DaemonServer::bind`], primarily used for deterministic tests
 /// without mutating process-global environment variables.
@@ -54,6 +80,12 @@ pub struct ServeOptions {
     pub harness_probe_timeout: Duration,
     pub harness_path_env_override: Option<Option<OsString>>,
     pub harness_cwd_override: Option<PathBuf>,
+    pub atcd_executable_override: Option<PathBuf>,
+    pub terminal_shell_override: Option<HolderShellCommand>,
+    pub terminal_shutdown_grace: Duration,
+    pub terminal_max_segment_payload_len: usize,
+    pub terminal_attach_config: TerminalAttachConfig,
+    pub startup_reattach_timeout: Duration,
 }
 
 impl Default for ServeOptions {
@@ -63,6 +95,12 @@ impl Default for ServeOptions {
             harness_probe_timeout: DEFAULT_VERSION_PROBE_TIMEOUT,
             harness_path_env_override: None,
             harness_cwd_override: None,
+            atcd_executable_override: None,
+            terminal_shell_override: None,
+            terminal_shutdown_grace: DEFAULT_SHUTDOWN_GRACE_TIMEOUT,
+            terminal_max_segment_payload_len: MAX_SEGMENT_PAYLOAD_LEN,
+            terminal_attach_config: TerminalAttachConfig::default(),
+            startup_reattach_timeout: STARTUP_REATTACH_DEADLINE,
         }
     }
 }
@@ -98,6 +136,7 @@ struct ClientEntry {
     channel: ClientChannel,
     read_eof: bool,
     in_flight_rpcs: usize,
+    attached_tabs: HashSet<TabId>,
 }
 
 enum AcceptedPeer {
@@ -123,6 +162,18 @@ enum CoordinatorEvent {
         request_id: RequestId,
         outcome: AsyncRpcOutcome,
     },
+    RingRefillCompleted {
+        tab_id: TabId,
+        client_id: ClientId,
+        result: Result<RetainedScrollback, DaemonError>,
+    },
+}
+
+struct CreateTabSpawnResult {
+    tab_id: TabId,
+    holder_socket_path: PathBuf,
+    scrollback_dir: PathBuf,
+    outcome: Result<(SpawnedPtyHolder, HolderClient, HolderHello), RpcError>,
 }
 
 /// Headless asynchronous `atcd serve` coordinator server.
@@ -272,8 +323,9 @@ impl DaemonServer {
         .await
     }
 
-    /// Runs the coordinator actor and all listener/client/worker tasks until `shutdown` resolves,
-    /// then performs bounded structured graceful shutdown and releases listeners and `atcd.lock`.
+    /// Runs startup same-boot holder reattachment and orphan sweep, then drives the coordinator
+    /// actor and all listener/client/tab/worker tasks until `shutdown` resolves, followed by
+    /// bounded structured graceful shutdown preserving live `pty-holder` sessions.
     pub async fn run_until<F>(mut self, shutdown: F) -> Result<(), DaemonError>
     where
         F: Future<Output = ()>,
@@ -282,68 +334,159 @@ impl DaemonServer {
             mpsc::channel::<CoordinatorEvent>(COORDINATOR_CHANNEL_CAPACITY);
         let (client_evt_tx, mut client_evt_rx) =
             mpsc::channel::<ClientConnEvent>(COORDINATOR_CHANNEL_CAPACITY);
+        let (tab_evt_tx, mut tab_evt_rx) =
+            mpsc::channel::<HolderSupervisorEvent>(TAB_SUPERVISOR_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let mut listener_tasks = JoinSet::new();
         let mut client_tasks = JoinSet::new();
         let mut rpc_tasks = JoinSet::new();
-
-        if let Some(unix_listener) = self.unix_listener.take() {
-            let tx = coord_tx.clone();
-            let rx = shutdown_rx.clone();
-            listener_tasks.spawn(run_unix_accept_loop(unix_listener, tx, rx));
-        }
-
-        for tcp_listener in self.tcp_listeners.drain(..) {
-            let tx = coord_tx.clone();
-            let rx = shutdown_rx.clone();
-            listener_tasks.spawn(run_tcp_accept_loop(tcp_listener, tx, rx));
-        }
+        let mut tab_supervisor_tasks = JoinSet::new();
+        let mut ring_refill_tasks = JoinSet::new();
+        let mut create_tab_tasks: JoinSet<CreateTabSpawnResult> = JoinSet::new();
+        let mut close_tab_tasks: JoinSet<TabId> = JoinSet::new();
 
         let mut clients: HashMap<ClientId, ClientEntry> = HashMap::new();
+        let mut tabs: HashMap<TabId, TerminalTabPhase> = HashMap::new();
         let mut next_client_id: u64 = 1;
         let rpc_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_ASYNC_RPCS));
 
         tokio::pin!(shutdown);
 
-        loop {
-            tokio::select! {
-                () = &mut shutdown => {
-                    break;
-                }
-                Some(join_res) = client_tasks.join_next(), if !client_tasks.is_empty() => {
-                    if let Err(err) = join_res {
-                        tracing::debug!(%err, "client I/O task terminated abnormally");
+        // Step 0: Parallel same-boot Terminal tab reattachment (one shared 500-ms deadline),
+        // confirmed-dead pruning, and same-boot orphan sweep BEFORE accepting client connections
+        // so initial `GetSnapshot` reflects exact surviving tabs deterministically.
+        let startup_aborted = tokio::select! {
+            biased;
+            () = &mut shutdown => true,
+            res = self.reattach_and_sweep_at_startup(
+                &mut tabs,
+                &tab_evt_tx,
+                &mut tab_supervisor_tasks,
+            ) => {
+                res?;
+                false
+            }
+        };
+
+        if !startup_aborted {
+            if let Some(unix_listener) = self.unix_listener.take() {
+                let tx = coord_tx.clone();
+                let rx = shutdown_rx.clone();
+                listener_tasks.spawn(run_unix_accept_loop(unix_listener, tx, rx));
+            }
+
+            for tcp_listener in self.tcp_listeners.drain(..) {
+                let tx = coord_tx.clone();
+                let rx = shutdown_rx.clone();
+                listener_tasks.spawn(run_tcp_accept_loop(tcp_listener, tx, rx));
+            }
+
+            loop {
+                let next_spill_backoff = earliest_spill_backoff_deadline(&tabs);
+
+                tokio::select! {
+                    () = &mut shutdown => {
+                        break;
                     }
-                }
-                Some(join_res) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {
-                    if let Err(err) = join_res {
-                        tracing::debug!(%err, "async RPC worker task terminated abnormally");
+                    () = sleep_until_optional_instant(next_spill_backoff) => {
+                        self.pump_due_spill_refills(
+                            &mut tabs,
+                            &mut clients,
+                            &coord_tx,
+                            &mut ring_refill_tasks,
+                        );
                     }
-                }
-                Some(client_evt) = client_evt_rx.recv() => {
-                    self.handle_coordinator_event(
-                        CoordinatorEvent::Client(client_evt),
-                        &mut clients,
-                        &mut next_client_id,
-                        &coord_tx,
-                        &client_evt_tx,
-                        &rpc_permits,
-                        &mut client_tasks,
-                        &mut rpc_tasks,
-                    );
-                }
-                Some(event) = coord_rx.recv() => {
-                    self.handle_coordinator_event(
-                        event,
-                        &mut clients,
-                        &mut next_client_id,
-                        &coord_tx,
-                        &client_evt_tx,
-                        &rpc_permits,
-                        &mut client_tasks,
-                        &mut rpc_tasks,
-                    );
+                    Some(join_res) = client_tasks.join_next(), if !client_tasks.is_empty() => {
+                        if let Err(err) = join_res {
+                            tracing::debug!(%err, "client I/O task terminated abnormally");
+                        }
+                    }
+                    Some(join_res) = rpc_tasks.join_next(), if !rpc_tasks.is_empty() => {
+                        if let Err(err) = join_res {
+                            tracing::debug!(%err, "async RPC worker task terminated abnormally");
+                        }
+                    }
+                    Some(join_res) = tab_supervisor_tasks.join_next(), if !tab_supervisor_tasks.is_empty() => {
+                        if let Err(err) = join_res {
+                            tracing::debug!(%err, "holder supervisor task terminated abnormally");
+                        }
+                    }
+                    Some(join_res) = ring_refill_tasks.join_next(), if !ring_refill_tasks.is_empty() => {
+                        if let Err(err) = join_res {
+                            tracing::debug!(%err, "RingLog spill refill task terminated abnormally");
+                        }
+                    }
+                    Some(join_res) = create_tab_tasks.join_next(), if !create_tab_tasks.is_empty() => {
+                        match join_res {
+                            Ok(result) => {
+                                self.handle_create_tab_spawned(
+                                    result,
+                                    &mut tabs,
+                                    &mut clients,
+                                    &coord_tx,
+                                    &tab_evt_tx,
+                                    &mut tab_supervisor_tasks,
+                                    &mut ring_refill_tasks,
+                                    &mut close_tab_tasks,
+                                );
+                            },
+                            Err(err) => {
+                                tracing::debug!(%err, "CreateTerminalTab spawn task failed");
+                            },
+                        }
+                    }
+                    Some(join_res) = close_tab_tasks.join_next(), if !close_tab_tasks.is_empty() => {
+                        match join_res {
+                            Ok(tab_id) => {
+                                self.handle_close_tab_completed(tab_id, &mut tabs, &mut clients);
+                            },
+                            Err(err) => {
+                                tracing::debug!(%err, "CloseTerminalTab teardown task failed");
+                            },
+                        }
+                    }
+                    Some(sup_evt) = tab_evt_rx.recv() => {
+                        self.handle_supervisor_event(
+                            sup_evt,
+                            &mut tabs,
+                            &mut clients,
+                            &coord_tx,
+                            &mut ring_refill_tasks,
+                        );
+                    }
+                    Some(client_evt) = client_evt_rx.recv() => {
+                        self.handle_coordinator_event(
+                            CoordinatorEvent::Client(client_evt),
+                            &mut clients,
+                            &mut tabs,
+                            &mut next_client_id,
+                            &coord_tx,
+                            &client_evt_tx,
+                            &rpc_permits,
+                            &mut client_tasks,
+                            &mut rpc_tasks,
+                            &mut ring_refill_tasks,
+                            &mut create_tab_tasks,
+                            &mut close_tab_tasks,
+                        );
+                    }
+                    Some(event) = coord_rx.recv() => {
+                        self.handle_coordinator_event(
+                            event,
+                            &mut clients,
+                            &mut tabs,
+                            &mut next_client_id,
+                            &coord_tx,
+                            &client_evt_tx,
+                            &rpc_permits,
+                            &mut client_tasks,
+                            &mut rpc_tasks,
+                            &mut ring_refill_tasks,
+                            &mut create_tab_tasks,
+                            &mut close_tab_tasks,
+                        );
+                    }
                 }
             }
         }
@@ -355,14 +498,216 @@ impl DaemonServer {
         for (_, entry) in clients.drain() {
             entry.channel.abort();
         }
-        // 3. Abort any in-flight async RPC workers (drops `ProcessGroupChild` -> `killpg(SIGKILL)`).
+        // 3. Disconnect all active tab supervisors WITHOUT sending `HolderCommand::Shutdown` so
+        //    surviving `pty-holder` sessions continue uninterrupted across same-boot restart.
+        for phase in tabs.values() {
+            if let TerminalTabPhase::Active(tab) = phase {
+                tab.disconnect_for_restart();
+            }
+        }
+        // 4. Abort cancellable async RPCs and RingLog refill readers.
         rpc_tasks.abort_all();
-        // 4. Drain all JoinSets within a bounded deadline, aborting stragglers if needed.
+        ring_refill_tasks.abort_all();
+
+        // 5. Drain in-flight `CreateTerminalTab` spawn tasks cleanly so any holder spawned right
+        //    as shutdown arrived (before SQLite persistence) is terminated instead of orphaned.
+        let create_drain_grace = self.options.terminal_shutdown_grace;
+        if tokio::time::timeout(CREATE_TAB_SHUTDOWN_DRAIN_TIMEOUT, async {
+            while let Some(res) = create_tab_tasks.join_next().await {
+                if let Ok(CreateTabSpawnResult {
+                    tab_id,
+                    holder_socket_path,
+                    scrollback_dir,
+                    outcome: Ok((spawned, client, hello)),
+                }) = res
+                {
+                    terminate_holder_and_cleanup(
+                        tab_id,
+                        holder_socket_path,
+                        scrollback_dir,
+                        Some(spawned.holder_pid),
+                        Some(hello.shell_pid),
+                        Some(client),
+                        Some(spawned.child),
+                        create_drain_grace,
+                    )
+                    .await;
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            tracing::debug!("timed out draining in-flight CreateTerminalTab tasks during shutdown");
+        }
+        create_tab_tasks.abort_all();
+
+        // 6. Drain any in-flight `CloseTerminalTab` teardown tasks so completed closes remove
+        //    their SQLite rows cleanly before the next same-boot restart.
+        let close_drain_timeout = self.options.terminal_shutdown_grace + Duration::from_secs(2);
+        if tokio::time::timeout(close_drain_timeout, async {
+            while let Some(res) = close_tab_tasks.join_next().await {
+                if let Ok(tab_id) = res
+                    && matches!(tabs.get(&tab_id), Some(TerminalTabPhase::Closing(_)))
+                {
+                    let _ = tabs.remove(&tab_id);
+                    if let Err(err) = commit_remove_terminal_tab(
+                        &mut self.store,
+                        &mut self.sequenced_snapshot,
+                        tab_id,
+                    ) {
+                        tracing::debug!(%tab_id, ?err, "failed to delete closing tab row during shutdown");
+                    }
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            tracing::debug!("timed out draining in-flight CloseTerminalTab tasks during shutdown");
+        }
+        close_tab_tasks.abort_all();
+
+        // 7. Drain remaining JoinSets within a bounded deadline, aborting stragglers if needed.
+        drain_join_set(&mut tab_supervisor_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut rpc_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
+        drain_join_set(&mut ring_refill_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut listener_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut client_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
 
         // `self` drops here: `unix_socket_guard` unlinks `atcd.sock` BEFORE `_instance_lock` unlocks `atcd.lock`.
+        Ok(())
+    }
+
+    async fn reattach_and_sweep_at_startup(
+        &mut self,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
+        tab_evt_tx: &mpsc::Sender<HolderSupervisorEvent>,
+        tab_supervisor_tasks: &mut JoinSet<()>,
+    ) -> Result<(), DaemonError> {
+        let persisted_terminal_tabs: Vec<_> = self
+            .store
+            .list_tabs()?
+            .into_iter()
+            .filter(|tab| matches!(tab.record.details, TabDetails::Terminal))
+            .collect();
+
+        let outcomes = reattach_persisted_tabs_in_parallel(
+            &self.paths,
+            persisted_terminal_tabs,
+            self.options.startup_reattach_timeout,
+        )
+        .await;
+
+        for outcome in outcomes {
+            match outcome {
+                StartupReattachOutcome::ConfirmedDead { tab } => {
+                    let tab_id = tab.record.tab_id;
+                    if let Err(err) = commit_remove_terminal_tab(
+                        &mut self.store,
+                        &mut self.sequenced_snapshot,
+                        tab_id,
+                    ) {
+                        tracing::warn!(%tab_id, ?err, "failed to prune confirmed-dead terminal tab at startup");
+                    }
+                    cleanup_tab_artifacts(&self.paths, tab_id);
+                },
+                StartupReattachOutcome::Connected { tab, client, hello } => {
+                    let tab_id = tab.record.tab_id;
+                    let mut effective_title = tab.record.title.clone();
+                    if let Ok(new_pid) = crate::store::HolderPid::try_new(hello.holder_pid)
+                        && tab.holder_pid != Some(new_pid)
+                        && let Ok(now) = current_utc_timestamp()
+                        && let Err(err) =
+                            self.store
+                                .update_tab_holder_pid(tab_id, Some(new_pid), &now)
+                    {
+                        tracing::debug!(%tab_id, %err, "failed to refresh reattached holder_pid");
+                    }
+                    if !hello.current_title.is_empty() && hello.current_title != effective_title {
+                        match commit_update_terminal_tab_title(
+                            &mut self.store,
+                            &mut self.sequenced_snapshot,
+                            tab_id,
+                            &hello.current_title,
+                        ) {
+                            Ok(Some(_)) => {
+                                effective_title = hello.current_title.clone();
+                            },
+                            Ok(None) => {},
+                            Err(err) => {
+                                tracing::debug!(%tab_id, ?err, "failed to persist reattached title update");
+                            },
+                        }
+                    }
+
+                    let sock_path = self.paths.holder_socket_path(tab_id);
+                    let scrollback_dir = self.paths.tab_scrollback_dir(tab_id);
+                    let holder_pid = crate::store::HolderPid::try_new(hello.holder_pid)
+                        .ok()
+                        .or(tab.holder_pid);
+                    let sup_tx = spawn_holder_supervisor(
+                        tab_id,
+                        sock_path.clone(),
+                        holder_pid,
+                        Some((client, hello.clone())),
+                        tab_evt_tx.clone(),
+                        tab_supervisor_tasks,
+                    );
+                    let active = ActiveTerminalTab::new_from_hello(
+                        tab_id,
+                        tab.record.workspace_id,
+                        scrollback_dir,
+                        sock_path,
+                        effective_title,
+                        &hello,
+                        None,
+                        sup_tx,
+                    );
+                    tabs.insert(tab_id, TerminalTabPhase::Active(active));
+                },
+                StartupReattachOutcome::Deferred { tab } => {
+                    let tab_id = tab.record.tab_id;
+                    let sock_path = self.paths.holder_socket_path(tab_id);
+                    let scrollback_dir = self.paths.tab_scrollback_dir(tab_id);
+                    let (disk_start, disk_end) =
+                        RingLog::inspect_retained_range_from_dir(&scrollback_dir).unwrap_or((0, 0));
+                    let sup_tx = spawn_holder_supervisor(
+                        tab_id,
+                        sock_path.clone(),
+                        tab.holder_pid,
+                        None,
+                        tab_evt_tx.clone(),
+                        tab_supervisor_tasks,
+                    );
+                    let active = ActiveTerminalTab::new_disconnected(
+                        tab_id,
+                        tab.record.workspace_id,
+                        scrollback_dir,
+                        sock_path,
+                        tab.record.title,
+                        tab.holder_pid,
+                        disk_start,
+                        disk_end,
+                        sup_tx,
+                    );
+                    tabs.insert(tab_id, TerminalTabPhase::Active(active));
+                },
+            }
+        }
+
+        let known_tabs: HashSet<TabId> = self
+            .store
+            .list_tabs()?
+            .into_iter()
+            .map(|tab| tab.record.tab_id)
+            .collect();
+        sweep_same_boot_orphans(
+            &self.paths,
+            &known_tabs,
+            self.options.terminal_shutdown_grace,
+        )
+        .await;
         Ok(())
     }
 
@@ -371,12 +716,16 @@ impl DaemonServer {
         &mut self,
         event: CoordinatorEvent,
         clients: &mut HashMap<ClientId, ClientEntry>,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
         next_client_id: &mut u64,
         coord_tx: &mpsc::Sender<CoordinatorEvent>,
         client_evt_tx: &mpsc::Sender<ClientConnEvent>,
         rpc_permits: &Arc<Semaphore>,
         client_tasks: &mut JoinSet<()>,
         rpc_tasks: &mut JoinSet<()>,
+        ring_refill_tasks: &mut JoinSet<()>,
+        create_tab_tasks: &mut JoinSet<CreateTabSpawnResult>,
+        close_tab_tasks: &mut JoinSet<TabId>,
     ) {
         match event {
             CoordinatorEvent::Accepted(peer) => {
@@ -397,6 +746,7 @@ impl DaemonServer {
                     channel,
                     read_eof: false,
                     in_flight_rpcs: 0,
+                    attached_tabs: HashSet::new(),
                 });
             },
             CoordinatorEvent::Client(client_evt) => match client_evt {
@@ -405,28 +755,68 @@ impl DaemonServer {
                         client_id,
                         frame,
                         clients,
+                        tabs,
                         coord_tx,
                         rpc_permits,
                         rpc_tasks,
+                        ring_refill_tasks,
+                        create_tab_tasks,
+                        close_tab_tasks,
                     );
                 },
-                ClientConnEvent::ReadEof { client_id } => {
-                    let should_remove = if let Some(entry) = clients.get_mut(&client_id) {
-                        entry.read_eof = true;
-                        entry.in_flight_rpcs == 0
-                    } else {
-                        false
+                ClientConnEvent::TerminalInput {
+                    client_id,
+                    tab_id,
+                    data,
+                    backpressure_ack,
+                } => {
+                    let Some(phase) = clients.get(&client_id).map(|e| e.phase) else {
+                        drop(backpressure_ack);
+                        return;
                     };
-                    if should_remove {
-                        clients.remove(&client_id);
+                    if matches!(phase, ClientPhase::AwaitingHello) {
+                        drop(backpressure_ack);
+                        disconnect_client(clients, tabs, client_id);
+                        return;
                     }
+                    if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                        tab.enqueue_input(data, backpressure_ack);
+                    } else {
+                        drop(backpressure_ack);
+                    }
+                },
+                ClientConnEvent::TerminalWritable { client_id } => {
+                    let tab_ids: Vec<TabId> = clients
+                        .get(&client_id)
+                        .map(|entry| entry.attached_tabs.iter().copied().collect())
+                        .unwrap_or_default();
+                    for tab_id in tab_ids {
+                        if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id)
+                            && !pump_tab_for_client(
+                                tab,
+                                client_id,
+                                clients,
+                                coord_tx,
+                                ring_refill_tasks,
+                            )
+                        {
+                            disconnect_client(clients, tabs, client_id);
+                            break;
+                        }
+                    }
+                },
+                ClientConnEvent::ReadEof { client_id } => {
+                    if let Some(entry) = clients.get_mut(&client_id) {
+                        entry.read_eof = true;
+                    }
+                    finalize_half_closed_client_if_ready(clients, tabs, client_id);
                 },
                 ClientConnEvent::ProtocolError { client_id, detail } => {
                     tracing::debug!(client_id = client_id.as_u64(), %detail, "disconnecting client after protocol error");
-                    disconnect_client(clients, client_id);
+                    disconnect_client(clients, tabs, client_id);
                 },
                 ClientConnEvent::WriteFailed { client_id } => {
-                    disconnect_client(clients, client_id);
+                    disconnect_client(clients, tabs, client_id);
                 },
             },
             CoordinatorEvent::AsyncRpcCompleted {
@@ -434,19 +824,36 @@ impl DaemonServer {
                 request_id,
                 outcome,
             } => {
-                self.handle_async_rpc_completed(client_id, request_id, outcome, clients);
+                self.handle_async_rpc_completed(client_id, request_id, outcome, clients, tabs);
+            },
+            CoordinatorEvent::RingRefillCompleted {
+                tab_id,
+                client_id,
+                result,
+            } => {
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                    tab.complete_spill_refill(client_id, result, Instant::now());
+                    if !pump_tab_for_client(tab, client_id, clients, coord_tx, ring_refill_tasks) {
+                        disconnect_client(clients, tabs, client_id);
+                    }
+                }
             },
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_client_frame(
         &mut self,
         client_id: ClientId,
         frame: ClientFrame,
         clients: &mut HashMap<ClientId, ClientEntry>,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
         coord_tx: &mpsc::Sender<CoordinatorEvent>,
         rpc_permits: &Arc<Semaphore>,
         rpc_tasks: &mut JoinSet<()>,
+        ring_refill_tasks: &mut JoinSet<()>,
+        create_tab_tasks: &mut JoinSet<CreateTabSpawnResult>,
+        close_tab_tasks: &mut JoinSet<TabId>,
     ) {
         let Some(phase) = clients.get(&client_id).map(|entry| entry.phase) else {
             return;
@@ -466,7 +873,7 @@ impl DaemonServer {
                         expected = PROTOCOL_VERSION,
                         "rejecting client with unsupported protocol version"
                     );
-                    disconnect_client(clients, client_id);
+                    disconnect_client(clients, tabs, client_id);
                     return;
                 }
                 let hello = ServerControl::Hello {
@@ -477,7 +884,7 @@ impl DaemonServer {
                 if let Some(entry) = clients.get_mut(&client_id) {
                     entry.phase = ClientPhase::Handshaked { subscribed: false };
                     if !entry.channel.try_send_control(&hello) {
-                        disconnect_client(clients, client_id);
+                        disconnect_client(clients, tabs, client_id);
                     }
                 }
             },
@@ -486,14 +893,14 @@ impl DaemonServer {
                     client_id = client_id.as_u64(),
                     "disconnecting client sending non-Hello frame before handshake"
                 );
-                disconnect_client(clients, client_id);
+                disconnect_client(clients, tabs, client_id);
             },
             (ClientPhase::Handshaked { .. }, ClientFrame::Control(ClientControl::Hello { .. })) => {
                 tracing::debug!(
                     client_id = client_id.as_u64(),
                     "disconnecting client sending duplicate Hello after handshake"
                 );
-                disconnect_client(clients, client_id);
+                disconnect_client(clients, tabs, client_id);
             },
             (
                 ClientPhase::Handshaked { .. },
@@ -504,17 +911,31 @@ impl DaemonServer {
                     id,
                     op,
                     clients,
+                    tabs,
                     coord_tx,
                     rpc_permits,
                     rpc_tasks,
+                    ring_refill_tasks,
+                    create_tab_tasks,
+                    close_tab_tasks,
                 );
             },
             (
                 ClientPhase::Handshaked { .. },
-                ClientFrame::TerminalInput { .. } | ClientFrame::TerminalAck { .. },
+                ClientFrame::TerminalAck {
+                    tab_id,
+                    consumed_offset,
+                },
             ) => {
-                // Terminal streaming frames (`0x03`/`0x04`) are wired in PR 2.8; ignore safely for
-                // unknown/unattached tabs without disconnecting the control connection.
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                    tab.on_client_ack(client_id, consumed_offset);
+                    if !pump_tab_for_client(tab, client_id, clients, coord_tx, ring_refill_tasks) {
+                        disconnect_client(clients, tabs, client_id);
+                    }
+                }
+            },
+            (ClientPhase::Handshaked { .. }, ClientFrame::TerminalInput { .. }) => {
+                // `run_client_reader` routes `0x03` frames via `ClientConnEvent::TerminalInput`.
             },
         }
     }
@@ -526,9 +947,13 @@ impl DaemonServer {
         request_id: RequestId,
         op: atc_protocol::RequestOp,
         clients: &mut HashMap<ClientId, ClientEntry>,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
         coord_tx: &mpsc::Sender<CoordinatorEvent>,
         rpc_permits: &Arc<Semaphore>,
         rpc_tasks: &mut JoinSet<()>,
+        ring_refill_tasks: &mut JoinSet<()>,
+        create_tab_tasks: &mut JoinSet<CreateTabSpawnResult>,
+        close_tab_tasks: &mut JoinSet<TabId>,
     ) {
         match classify_request(op, &self.config.harnesses) {
             RequestDispatch::GetSnapshot => {
@@ -542,54 +967,59 @@ impl DaemonServer {
                         }),
                     };
                     if !entry.channel.try_send_control(&resp) {
-                        disconnect_client(clients, client_id);
+                        disconnect_client(clients, tabs, client_id);
                     }
                 }
             },
             RequestDispatch::CloseWorkspace { workspace_id } => {
+                let creating_tabs = tabs
+                    .values()
+                    .filter(|phase| {
+                        matches!(
+                            phase,
+                            TerminalTabPhase::Creating(creating)
+                                if creating.workspace_id == workspace_id
+                        )
+                    })
+                    .count();
+                if creating_tabs > 0 {
+                    let persisted_tabs = self.store.count_workspace_tabs(workspace_id).unwrap_or(0);
+                    let total_open = persisted_tabs.saturating_add(creating_tabs);
+                    send_response(
+                        clients,
+                        tabs,
+                        client_id,
+                        request_id,
+                        Err(RpcError::workspace_has_open_tabs(
+                            u32::try_from(total_open).unwrap_or(u32::MAX),
+                            &format!(
+                                "workspace '{workspace_id}' cannot be closed while {total_open} tab(s) remain open or starting"
+                            ),
+                        )),
+                    );
+                    return;
+                }
+
                 match commit_close_workspace(
                     &mut self.store,
                     &mut self.sequenced_snapshot,
                     workspace_id,
                 ) {
                     Ok((body, (seq, event))) => {
-                        self.broadcast_event(clients, seq, event);
-                        send_response(clients, client_id, request_id, Ok(body));
+                        self.broadcast_event(clients, tabs, seq, event);
+                        send_response(clients, tabs, client_id, request_id, Ok(body));
                     },
                     Err(rpc_err) => {
-                        send_response(clients, client_id, request_id, Err(rpc_err));
+                        send_response(clients, tabs, client_id, request_id, Err(rpc_err));
                     },
                 }
             },
             RequestDispatch::AsyncCreateWorkspace { sub_path } => {
-                let Some(entry) = clients.get_mut(&client_id) else {
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
                     return;
                 };
-                if entry.in_flight_rpcs >= MAX_IN_FLIGHT_RPCS_PER_CLIENT {
-                    send_response(
-                        clients,
-                        client_id,
-                        request_id,
-                        Err(RpcError::new(
-                            RpcErrorCode::IoError,
-                            "too many concurrent in-flight asynchronous RPC requests",
-                        )),
-                    );
-                    return;
-                }
-                let Ok(permit) = Arc::clone(rpc_permits).try_acquire_owned() else {
-                    send_response(
-                        clients,
-                        client_id,
-                        request_id,
-                        Err(RpcError::new(
-                            RpcErrorCode::IoError,
-                            "daemon asynchronous request capacity exhausted",
-                        )),
-                    );
-                    return;
-                };
-                entry.in_flight_rpcs += 1;
 
                 let home_dir = self.paths.home_dir.clone();
                 let tx = coord_tx.clone();
@@ -624,36 +1054,18 @@ impl DaemonServer {
                 });
             },
             RequestDispatch::AsyncListHarnesses => {
-                let Some(entry) = clients.get_mut(&client_id) else {
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
                     return;
                 };
-                if entry.in_flight_rpcs >= MAX_IN_FLIGHT_RPCS_PER_CLIENT {
-                    send_response(
-                        clients,
-                        client_id,
-                        request_id,
-                        Err(RpcError::new(
-                            RpcErrorCode::IoError,
-                            "too many concurrent in-flight asynchronous RPC requests",
-                        )),
-                    );
-                    return;
-                }
-                let Ok(permit) = Arc::clone(rpc_permits).try_acquire_owned() else {
-                    send_response(
-                        clients,
-                        client_id,
-                        request_id,
-                        Err(RpcError::new(
-                            RpcErrorCode::IoError,
-                            "daemon asynchronous request capacity exhausted",
-                        )),
-                    );
+                let Some(mut abort_rx) = clients
+                    .get(&client_id)
+                    .map(|entry| entry.channel.subscribe_abort())
+                else {
                     return;
                 };
-                entry.in_flight_rpcs += 1;
 
-                let mut abort_rx = entry.channel.subscribe_abort();
                 let harnesses_cfg = self.config.harnesses.clone();
                 let timeout = self.options.harness_probe_timeout;
                 let path_override = self.options.harness_path_env_override.clone();
@@ -718,9 +1130,677 @@ impl DaemonServer {
                     }
                 });
             },
-            RequestDispatch::ImmediateError(rpc_err) => {
-                send_response(clients, client_id, request_id, Err(rpc_err));
+            RequestDispatch::AsyncCreateTerminalTab { workspace_id, size } => {
+                let workspace = match self.store.get_workspace(workspace_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(RpcError::new(
+                                RpcErrorCode::NotFound,
+                                &format!("workspace '{workspace_id}' not found"),
+                            )),
+                        );
+                        return;
+                    },
+                    Err(err) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(map_daemon_error_to_rpc(&err)),
+                        );
+                        return;
+                    },
+                };
+
+                let atcd_executable = match &self.options.atcd_executable_override {
+                    Some(path) => path.clone(),
+                    None => match std::env::current_exe() {
+                        Ok(exe) => exe,
+                        Err(err) => {
+                            send_response(
+                                clients,
+                                tabs,
+                                client_id,
+                                request_id,
+                                Err(RpcError::new(
+                                    RpcErrorCode::IoError,
+                                    &format!("failed to locate current atcd executable: {err}"),
+                                )),
+                            );
+                            return;
+                        },
+                    },
+                };
+
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
+                    return;
+                };
+
+                let tab_id = generate_tab_id();
+                let holder_socket_path = self.paths.holder_socket_path(tab_id);
+                let scrollback_dir = self.paths.tab_scrollback_dir(tab_id);
+                let shutdown_grace = self.options.terminal_shutdown_grace;
+                let mut spec = PtyHolderLaunchSpec::new_login_shell(
+                    tab_id,
+                    workspace.canonical_path.as_path().to_path_buf(),
+                    holder_socket_path.clone(),
+                    scrollback_dir.clone(),
+                    size,
+                );
+                if let Some(shell_override) = &self.options.terminal_shell_override {
+                    spec.shell = shell_override.clone();
+                }
+                spec.max_segment_payload_len = self.options.terminal_max_segment_payload_len;
+                spec.shutdown_grace_ms = u64::try_from(shutdown_grace.as_millis()).unwrap_or(2_000);
+
+                tabs.insert(
+                    tab_id,
+                    TerminalTabPhase::Creating(CreatingTerminalTab {
+                        workspace_id,
+                        requesting_client_id: client_id,
+                        request_id,
+                        initial_size: size,
+                    }),
+                );
+
+                create_tab_tasks.spawn(async move {
+                    let _permit = permit;
+                    let spawn_socket = holder_socket_path.clone();
+                    let spawn_scrollback = scrollback_dir.clone();
+                    let spawned = match tokio::task::spawn_blocking(move || {
+                        spawn_pty_holder(&atcd_executable, &spec)
+                    })
+                    .await
+                    {
+                        Ok(Ok(spawned)) => spawned,
+                        Ok(Err(err)) => {
+                            return CreateTabSpawnResult {
+                                tab_id,
+                                holder_socket_path,
+                                scrollback_dir,
+                                outcome: Err(map_daemon_error_to_rpc(&err)),
+                            };
+                        },
+                        Err(err) => {
+                            return CreateTabSpawnResult {
+                                tab_id,
+                                holder_socket_path,
+                                scrollback_dir,
+                                outcome: Err(RpcError::new(
+                                    RpcErrorCode::IoError,
+                                    &format!("pty-holder spawn task failed: {err}"),
+                                )),
+                            };
+                        },
+                    };
+
+                    match tokio::time::timeout(
+                        CREATE_TAB_HANDSHAKE_TIMEOUT,
+                        HolderClient::connect(&spawn_socket),
+                    )
+                    .await
+                    {
+                        Ok(Ok((client, hello))) => CreateTabSpawnResult {
+                            tab_id,
+                            holder_socket_path,
+                            scrollback_dir,
+                            outcome: Ok((spawned, client, hello)),
+                        },
+                        Ok(Err(err)) => {
+                            terminate_holder_and_cleanup(
+                                tab_id,
+                                spawn_socket,
+                                spawn_scrollback,
+                                Some(spawned.holder_pid),
+                                None,
+                                None,
+                                Some(spawned.child),
+                                shutdown_grace,
+                            )
+                            .await;
+                            CreateTabSpawnResult {
+                                tab_id,
+                                holder_socket_path,
+                                scrollback_dir,
+                                outcome: Err(map_daemon_error_to_rpc(&err)),
+                            }
+                        },
+                        Err(_) => {
+                            terminate_holder_and_cleanup(
+                                tab_id,
+                                spawn_socket,
+                                spawn_scrollback,
+                                Some(spawned.holder_pid),
+                                None,
+                                None,
+                                Some(spawned.child),
+                                shutdown_grace,
+                            )
+                            .await;
+                            CreateTabSpawnResult {
+                                tab_id,
+                                holder_socket_path,
+                                scrollback_dir,
+                                outcome: Err(RpcError::new(
+                                    RpcErrorCode::IoError,
+                                    "timed out completing initial pty-holder handshake",
+                                )),
+                            }
+                        },
+                    }
+                });
             },
+            RequestDispatch::AttachTerminalTab { tab_id } => {
+                let attach_cfg = self.options.terminal_attach_config;
+                let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) else {
+                    send_response(
+                        clients,
+                        tabs,
+                        client_id,
+                        request_id,
+                        Err(RpcError::new(
+                            RpcErrorCode::NotFound,
+                            &format!("terminal tab '{tab_id}' not found"),
+                        )),
+                    );
+                    return;
+                };
+
+                let ring_offset = tab.attach_client(client_id, attach_cfg);
+                if let Some(entry) = clients.get_mut(&client_id) {
+                    entry.attached_tabs.insert(tab_id);
+                }
+
+                // Order `0x01` `TerminalAttached` strictly ahead of `0x02` output chunks.
+                let resp = ServerControl::Response {
+                    id: request_id,
+                    result: Ok(ResponseBody::TerminalAttached { ring_offset }),
+                };
+                let sent_ok = clients
+                    .get(&client_id)
+                    .is_some_and(|entry| entry.channel.try_send_control(&resp));
+                if !sent_ok {
+                    disconnect_client(clients, tabs, client_id);
+                    return;
+                }
+
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id)
+                    && !pump_tab_for_client(tab, client_id, clients, coord_tx, ring_refill_tasks)
+                {
+                    disconnect_client(clients, tabs, client_id);
+                }
+            },
+            RequestDispatch::DetachTerminalTab { tab_id } => {
+                let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) else {
+                    send_response(
+                        clients,
+                        tabs,
+                        client_id,
+                        request_id,
+                        Err(RpcError::new(
+                            RpcErrorCode::NotFound,
+                            &format!("terminal tab '{tab_id}' not found"),
+                        )),
+                    );
+                    return;
+                };
+                tab.detach_client(client_id);
+                if let Some(entry) = clients.get_mut(&client_id) {
+                    entry.attached_tabs.remove(&tab_id);
+                }
+                send_response(clients, tabs, client_id, request_id, Ok(ResponseBody::Ack));
+            },
+            RequestDispatch::ResizeTerminalTab { tab_id, size } => {
+                let Some(TerminalTabPhase::Active(tab)) = tabs.get(&tab_id) else {
+                    send_response(
+                        clients,
+                        tabs,
+                        client_id,
+                        request_id,
+                        Err(RpcError::new(
+                            RpcErrorCode::NotFound,
+                            &format!("terminal tab '{tab_id}' not found"),
+                        )),
+                    );
+                    return;
+                };
+                tab.send_resize(size);
+                send_response(clients, tabs, client_id, request_id, Ok(ResponseBody::Ack));
+            },
+            RequestDispatch::AsyncCloseTerminalTab { tab_id } => match tabs.get_mut(&tab_id) {
+                Some(TerminalTabPhase::Closing(closing)) => {
+                    if let Some(entry) = clients.get_mut(&client_id) {
+                        if entry.in_flight_rpcs >= MAX_IN_FLIGHT_RPCS_PER_CLIENT {
+                            send_response(
+                                clients,
+                                tabs,
+                                client_id,
+                                request_id,
+                                Err(RpcError::new(
+                                    RpcErrorCode::IoError,
+                                    "too many concurrent in-flight asynchronous RPC requests",
+                                )),
+                            );
+                            return;
+                        }
+                        entry.in_flight_rpcs += 1;
+                        closing.waiters.push((client_id, request_id));
+                    }
+                },
+                Some(TerminalTabPhase::Active(_)) => {
+                    let Some(permit) =
+                        admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                    else {
+                        return;
+                    };
+                    let Some(TerminalTabPhase::Active(active)) = tabs.remove(&tab_id) else {
+                        return;
+                    };
+                    for cid in active.attached_client_ids() {
+                        if let Some(entry) = clients.get_mut(&cid) {
+                            entry.attached_tabs.remove(&tab_id);
+                        }
+                    }
+                    let plan = active.into_close_plan();
+                    tabs.insert(
+                        tab_id,
+                        TerminalTabPhase::Closing(ClosingTerminalTab {
+                            workspace_id: plan.workspace_id,
+                            waiters: vec![(client_id, request_id)],
+                        }),
+                    );
+                    let shutdown_grace = self.options.terminal_shutdown_grace;
+                    close_tab_tasks.spawn(async move {
+                        let _permit = permit;
+                        let handed_off =
+                            tokio::time::timeout(CLOSE_TAB_HANDOFF_TIMEOUT, plan.handoff_rx)
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .flatten();
+                        terminate_holder_and_cleanup(
+                            plan.tab_id,
+                            plan.holder_socket_path,
+                            plan.scrollback_dir,
+                            plan.holder_pid,
+                            plan.shell_pid,
+                            handed_off,
+                            plan.spawned_child,
+                            shutdown_grace,
+                        )
+                        .await;
+                        plan.tab_id
+                    });
+                },
+                Some(TerminalTabPhase::Creating(_)) | None => {
+                    send_response(
+                        clients,
+                        tabs,
+                        client_id,
+                        request_id,
+                        Err(RpcError::new(
+                            RpcErrorCode::NotFound,
+                            &format!("terminal tab '{tab_id}' not found"),
+                        )),
+                    );
+                },
+            },
+            RequestDispatch::ImmediateError(rpc_err) => {
+                send_response(clients, tabs, client_id, request_id, Err(rpc_err));
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_create_tab_spawned(
+        &mut self,
+        result: CreateTabSpawnResult,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
+        clients: &mut HashMap<ClientId, ClientEntry>,
+        coord_tx: &mpsc::Sender<CoordinatorEvent>,
+        tab_evt_tx: &mpsc::Sender<HolderSupervisorEvent>,
+        tab_supervisor_tasks: &mut JoinSet<()>,
+        ring_refill_tasks: &mut JoinSet<()>,
+        close_tab_tasks: &mut JoinSet<TabId>,
+    ) {
+        if !matches!(
+            tabs.get(&result.tab_id),
+            Some(TerminalTabPhase::Creating(_))
+        ) {
+            return;
+        }
+        let Some(TerminalTabPhase::Creating(creating)) = tabs.remove(&result.tab_id) else {
+            return;
+        };
+        let client_id = creating.requesting_client_id;
+        let request_id = creating.request_id;
+        if let Some(entry) = clients.get_mut(&client_id) {
+            entry.in_flight_rpcs = entry.in_flight_rpcs.saturating_sub(1);
+        }
+
+        match result.outcome {
+            Ok((spawned, client, hello)) => {
+                let initial_title = if hello.current_title.is_empty() {
+                    DEFAULT_TERMINAL_TAB_TITLE
+                } else {
+                    hello.current_title.as_str()
+                };
+                match commit_create_terminal_tab(
+                    &mut self.store,
+                    &mut self.sequenced_snapshot,
+                    result.tab_id,
+                    creating.workspace_id,
+                    initial_title,
+                    Some(spawned.holder_pid),
+                ) {
+                    Ok((body, (seq, event))) => {
+                        let sup_tx = spawn_holder_supervisor(
+                            result.tab_id,
+                            result.holder_socket_path.clone(),
+                            Some(spawned.holder_pid),
+                            Some((client, hello.clone())),
+                            tab_evt_tx.clone(),
+                            tab_supervisor_tasks,
+                        );
+                        let mut active = ActiveTerminalTab::new_from_hello(
+                            result.tab_id,
+                            creating.workspace_id,
+                            result.scrollback_dir,
+                            result.holder_socket_path,
+                            initial_title.to_owned(),
+                            &hello,
+                            Some(spawned.child),
+                            sup_tx,
+                        );
+
+                        // 1. Broadcast `0x01` `Event::TabUpserted` FIRST.
+                        self.broadcast_event(clients, tabs, seq, event);
+                        // 2. Send `0x01` `Response(Tab)` to requesting client SECOND.
+                        send_response(clients, tabs, client_id, request_id, Ok(body));
+
+                        // 3. Auto-attach requesting client (if still live and not half-closed)
+                        //    and pump `0x02` frames THIRD (strictly behind `0x01` frames).
+                        let should_attach =
+                            clients.get(&client_id).is_some_and(|entry| !entry.read_eof);
+                        if should_attach {
+                            let _ = active
+                                .attach_client(client_id, self.options.terminal_attach_config);
+                            if let Some(entry) = clients.get_mut(&client_id) {
+                                entry.attached_tabs.insert(result.tab_id);
+                            }
+                            let keep_client = pump_tab_for_client(
+                                &mut active,
+                                client_id,
+                                clients,
+                                coord_tx,
+                                ring_refill_tasks,
+                            );
+                            tabs.insert(result.tab_id, TerminalTabPhase::Active(active));
+                            if !keep_client {
+                                disconnect_client(clients, tabs, client_id);
+                            }
+                        } else {
+                            tabs.insert(result.tab_id, TerminalTabPhase::Active(active));
+                        }
+                    },
+                    Err(rpc_err) => {
+                        let shutdown_grace = self.options.terminal_shutdown_grace;
+                        let tab_id = result.tab_id;
+                        close_tab_tasks.spawn(async move {
+                            terminate_holder_and_cleanup(
+                                tab_id,
+                                result.holder_socket_path,
+                                result.scrollback_dir,
+                                Some(spawned.holder_pid),
+                                Some(hello.shell_pid),
+                                Some(client),
+                                Some(spawned.child),
+                                shutdown_grace,
+                            )
+                            .await;
+                            tab_id
+                        });
+                        send_response(clients, tabs, client_id, request_id, Err(rpc_err));
+                    },
+                }
+            },
+            Err(rpc_err) => {
+                send_response(clients, tabs, client_id, request_id, Err(rpc_err));
+            },
+        }
+
+        finalize_half_closed_client_if_ready(clients, tabs, client_id);
+    }
+
+    fn handle_close_tab_completed(
+        &mut self,
+        tab_id: TabId,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
+        clients: &mut HashMap<ClientId, ClientEntry>,
+    ) {
+        if !matches!(tabs.get(&tab_id), Some(TerminalTabPhase::Closing(_))) {
+            return;
+        }
+        let Some(TerminalTabPhase::Closing(closing)) = tabs.remove(&tab_id) else {
+            return;
+        };
+        let commit_res =
+            commit_remove_terminal_tab(&mut self.store, &mut self.sequenced_snapshot, tab_id);
+        match commit_res {
+            Ok((_workspace_id, (seq, event))) => {
+                self.broadcast_event(clients, tabs, seq, event);
+                for (cid, rid) in closing.waiters {
+                    if let Some(entry) = clients.get_mut(&cid) {
+                        entry.in_flight_rpcs = entry.in_flight_rpcs.saturating_sub(1);
+                    }
+                    send_response(clients, tabs, cid, rid, Ok(ResponseBody::Ack));
+                    finalize_half_closed_client_if_ready(clients, tabs, cid);
+                }
+            },
+            Err(rpc_err) => {
+                for (cid, rid) in closing.waiters {
+                    if let Some(entry) = clients.get_mut(&cid) {
+                        entry.in_flight_rpcs = entry.in_flight_rpcs.saturating_sub(1);
+                    }
+                    send_response(clients, tabs, cid, rid, Err(rpc_err.clone()));
+                    finalize_half_closed_client_if_ready(clients, tabs, cid);
+                }
+            },
+        }
+    }
+
+    fn handle_supervisor_event(
+        &mut self,
+        sup_evt: HolderSupervisorEvent,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
+        clients: &mut HashMap<ClientId, ClientEntry>,
+        coord_tx: &mpsc::Sender<CoordinatorEvent>,
+        ring_refill_tasks: &mut JoinSet<()>,
+    ) {
+        match sup_evt {
+            HolderSupervisorEvent::Reconnected { tab_id, hello } => {
+                let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                let effects = tab.ingest_holder_hello(&hello);
+                let attached = tab.attached_client_ids();
+
+                if let Some(new_pid) = effects.holder_pid_changed
+                    && let Ok(now) = current_utc_timestamp()
+                    && let Err(err) = self
+                        .store
+                        .update_tab_holder_pid(tab_id, Some(new_pid), &now)
+                {
+                    tracing::debug!(%tab_id, %err, "failed to persist refreshed holder_pid");
+                }
+
+                if let Some(new_title) = effects.title_changed {
+                    self.apply_title_change(tab_id, &new_title, tabs, clients);
+                }
+
+                for cid in attached {
+                    if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id)
+                        && !pump_tab_for_client(tab, cid, clients, coord_tx, ring_refill_tasks)
+                    {
+                        disconnect_client(clients, tabs, cid);
+                    }
+                }
+            },
+            HolderSupervisorEvent::HolderEvent { tab_id, event } => {
+                let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                let effects = tab.ingest_holder_event(event);
+                match effects {
+                    HolderEventEffects::None => {},
+                    HolderEventEffects::OutputAvailable => {
+                        let attached = tab.attached_client_ids();
+                        for cid in attached {
+                            if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id)
+                                && !pump_tab_for_client(
+                                    tab,
+                                    cid,
+                                    clients,
+                                    coord_tx,
+                                    ring_refill_tasks,
+                                )
+                            {
+                                disconnect_client(clients, tabs, cid);
+                            }
+                        }
+                    },
+                    HolderEventEffects::TitleChanged(new_title) => {
+                        self.apply_title_change(tab_id, &new_title, tabs, clients);
+                    },
+                    HolderEventEffects::Hello(hello_effects) => {
+                        let attached = tab.attached_client_ids();
+                        if let Some(new_pid) = hello_effects.holder_pid_changed
+                            && let Ok(now) = current_utc_timestamp()
+                            && let Err(err) =
+                                self.store
+                                    .update_tab_holder_pid(tab_id, Some(new_pid), &now)
+                        {
+                            tracing::debug!(%tab_id, %err, "failed to persist refreshed holder_pid");
+                        }
+                        if let Some(new_title) = hello_effects.title_changed {
+                            self.apply_title_change(tab_id, &new_title, tabs, clients);
+                        }
+                        for cid in attached {
+                            if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id)
+                                && !pump_tab_for_client(
+                                    tab,
+                                    cid,
+                                    clients,
+                                    coord_tx,
+                                    ring_refill_tasks,
+                                )
+                            {
+                                disconnect_client(clients, tabs, cid);
+                            }
+                        }
+                    },
+                }
+            },
+            HolderSupervisorEvent::InputDrained {
+                tab_id,
+                bytes,
+                frames,
+            } => {
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                    tab.on_input_drained(bytes, frames);
+                }
+            },
+            HolderSupervisorEvent::Disconnected { tab_id } => {
+                tracing::debug!(%tab_id, "pty-holder connection dropped; supervisor retrying with backoff");
+            },
+            HolderSupervisorEvent::ConfirmedDead { tab_id } => {
+                if !matches!(tabs.get(&tab_id), Some(TerminalTabPhase::Active(_))) {
+                    return;
+                }
+                let Some(TerminalTabPhase::Active(mut tab)) = tabs.remove(&tab_id) else {
+                    return;
+                };
+                tab.try_reap_spawned_child();
+                for cid in tab.attached_client_ids() {
+                    if let Some(entry) = clients.get_mut(&cid) {
+                        entry.attached_tabs.remove(&tab_id);
+                    }
+                }
+                cleanup_tab_artifacts(&self.paths, tab_id);
+                match commit_remove_terminal_tab(
+                    &mut self.store,
+                    &mut self.sequenced_snapshot,
+                    tab_id,
+                ) {
+                    Ok((_workspace_id, (seq, event))) => {
+                        self.broadcast_event(clients, tabs, seq, event);
+                    },
+                    Err(err) => {
+                        tracing::debug!(%tab_id, ?err, "failed to prune confirmed-dead tab at runtime");
+                    },
+                }
+            },
+        }
+    }
+
+    fn apply_title_change(
+        &mut self,
+        tab_id: TabId,
+        new_title: &str,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
+        clients: &mut HashMap<ClientId, ClientEntry>,
+    ) {
+        match commit_update_terminal_tab_title(
+            &mut self.store,
+            &mut self.sequenced_snapshot,
+            tab_id,
+            new_title,
+        ) {
+            Ok(Some((seq, event))) => {
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                    tab.set_persisted_title(new_title.to_owned());
+                }
+                self.broadcast_event(clients, tabs, seq, event);
+            },
+            Ok(None) => {
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                    tab.set_persisted_title(new_title.to_owned());
+                }
+            },
+            Err(err) => {
+                tracing::debug!(%tab_id, ?err, "failed to persist terminal title update");
+            },
+        }
+    }
+
+    fn pump_due_spill_refills(
+        &self,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
+        clients: &mut HashMap<ClientId, ClientEntry>,
+        coord_tx: &mpsc::Sender<CoordinatorEvent>,
+        ring_refill_tasks: &mut JoinSet<()>,
+    ) {
+        let tab_ids: Vec<TabId> = tabs.keys().copied().collect();
+        for tab_id in tab_ids {
+            let attached: Vec<ClientId> = match tabs.get(&tab_id) {
+                Some(TerminalTabPhase::Active(tab)) => tab.attached_client_ids(),
+                _ => continue,
+            };
+            for cid in attached {
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id)
+                    && !pump_tab_for_client(tab, cid, clients, coord_tx, ring_refill_tasks)
+                {
+                    disconnect_client(clients, tabs, cid);
+                }
+            }
         }
     }
 
@@ -730,6 +1810,7 @@ impl DaemonServer {
         request_id: RequestId,
         outcome: AsyncRpcOutcome,
         clients: &mut HashMap<ClientId, ClientEntry>,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
     ) {
         if let Some(entry) = clients.get_mut(&client_id) {
             entry.in_flight_rpcs = entry.in_flight_rpcs.saturating_sub(1);
@@ -745,21 +1826,22 @@ impl DaemonServer {
                         &canonical_path,
                     ) {
                         Ok((body, (seq, event))) => {
-                            self.broadcast_event(clients, seq, event);
-                            send_response(clients, client_id, request_id, Ok(body));
+                            self.broadcast_event(clients, tabs, seq, event);
+                            send_response(clients, tabs, client_id, request_id, Ok(body));
                         },
                         Err(rpc_err) => {
-                            send_response(clients, client_id, request_id, Err(rpc_err));
+                            send_response(clients, tabs, client_id, request_id, Err(rpc_err));
                         },
                     }
                 },
                 Err(rpc_err) => {
-                    send_response(clients, client_id, request_id, Err(rpc_err));
+                    send_response(clients, tabs, client_id, request_id, Err(rpc_err));
                 },
             },
             AsyncRpcOutcome::ListHarnesses { harnesses } => {
                 send_response(
                     clients,
+                    tabs,
                     client_id,
                     request_id,
                     Ok(ResponseBody::Harnesses { harnesses }),
@@ -767,19 +1849,13 @@ impl DaemonServer {
             },
         }
 
-        // If the client had half-closed its read side and this was its final in-flight async RPC,
-        // drop `ClientEntry` now so the writer flushes the queued response and sends clean `FIN`.
-        let should_finalize_half_close = clients
-            .get(&client_id)
-            .is_some_and(|entry| entry.read_eof && entry.in_flight_rpcs == 0);
-        if should_finalize_half_close {
-            clients.remove(&client_id);
-        }
+        finalize_half_closed_client_if_ready(clients, tabs, client_id);
     }
 
     fn broadcast_event(
         &self,
         clients: &mut HashMap<ClientId, ClientEntry>,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
         seq: SeqNo,
         event: DaemonEvent,
     ) {
@@ -793,13 +1869,147 @@ impl DaemonServer {
             }
         }
         for client_id in slow_clients {
-            disconnect_client(clients, client_id);
+            disconnect_client(clients, tabs, client_id);
         }
+    }
+}
+
+fn admit_async_rpc(
+    clients: &mut HashMap<ClientId, ClientEntry>,
+    tabs: &mut HashMap<TabId, TerminalTabPhase>,
+    client_id: ClientId,
+    request_id: RequestId,
+    rpc_permits: &Arc<Semaphore>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let entry = clients.get_mut(&client_id)?;
+    if entry.in_flight_rpcs >= MAX_IN_FLIGHT_RPCS_PER_CLIENT {
+        send_response(
+            clients,
+            tabs,
+            client_id,
+            request_id,
+            Err(RpcError::new(
+                RpcErrorCode::IoError,
+                "too many concurrent in-flight asynchronous RPC requests",
+            )),
+        );
+        return None;
+    }
+    let Ok(permit) = Arc::clone(rpc_permits).try_acquire_owned() else {
+        send_response(
+            clients,
+            tabs,
+            client_id,
+            request_id,
+            Err(RpcError::new(
+                RpcErrorCode::IoError,
+                "daemon asynchronous request capacity exhausted",
+            )),
+        );
+        return None;
+    };
+    entry.in_flight_rpcs += 1;
+    Some(permit)
+}
+
+fn pump_tab_for_client(
+    tab: &mut ActiveTerminalTab,
+    client_id: ClientId,
+    clients: &HashMap<ClientId, ClientEntry>,
+    coord_tx: &mpsc::Sender<CoordinatorEvent>,
+    ring_refill_tasks: &mut JoinSet<()>,
+) -> bool {
+    let Some(entry) = clients.get(&client_id) else {
+        return true;
+    };
+
+    while tab.has_emittable_output(client_id) {
+        match entry.channel.try_reserve_terminal() {
+            Ok(permit) => {
+                let Some(chunk) = tab.pop_next_output_chunk(client_id) else {
+                    break;
+                };
+                if !permit.send(tab.tab_id(), chunk.stream_offset, &chunk.data) {
+                    return false;
+                }
+            },
+            Err(TerminalReserveError::Full) => {
+                if entry.channel.arm_terminal_writable_notify() {
+                    continue;
+                }
+                break;
+            },
+            Err(TerminalReserveError::Closed) => {
+                return false;
+            },
+        }
+    }
+
+    if let Some((from_offset, max_bytes)) = tab.take_due_spill_refill(client_id, Instant::now()) {
+        let scrollback_dir = tab.scrollback_dir().to_path_buf();
+        let tab_id = tab.tab_id();
+        let max_end_offset = Some(tab.live_end_offset());
+        let tx = coord_tx.clone();
+        ring_refill_tasks.spawn(async move {
+            let result = match tokio::task::spawn_blocking(move || {
+                RingLog::read_range_from_dir(
+                    &scrollback_dir,
+                    from_offset,
+                    max_bytes,
+                    max_end_offset,
+                )
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => Err(DaemonError::Io {
+                    context: "joining RingLog spill refill task",
+                    source: std::io::Error::other(err.to_string()),
+                }),
+            };
+            if let Err(err) = tx
+                .send(CoordinatorEvent::RingRefillCompleted {
+                    tab_id,
+                    client_id,
+                    result,
+                })
+                .await
+            {
+                tracing::debug!(
+                    %tab_id,
+                    client_id = client_id.as_u64(),
+                    %err,
+                    "coordinator closed before RingRefillCompleted delivery"
+                );
+            }
+        });
+    }
+
+    true
+}
+
+fn earliest_spill_backoff_deadline(
+    tabs: &HashMap<TabId, TerminalTabPhase>,
+) -> Option<tokio::time::Instant> {
+    tabs.values()
+        .filter_map(|phase| match phase {
+            TerminalTabPhase::Active(tab) => tab.earliest_backoff_deadline(),
+            TerminalTabPhase::Creating(_) | TerminalTabPhase::Closing(_) => None,
+        })
+        .min()
+        .map(tokio::time::Instant::from_std)
+}
+
+async fn sleep_until_optional_instant(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => core::future::pending::<()>().await,
     }
 }
 
 fn send_response(
     clients: &mut HashMap<ClientId, ClientEntry>,
+    tabs: &mut HashMap<TabId, TerminalTabPhase>,
     client_id: ClientId,
     request_id: RequestId,
     result: Result<ResponseBody, RpcError>,
@@ -812,13 +2022,39 @@ fn send_response(
         .get(&client_id)
         .is_some_and(|entry| entry.channel.try_send_control(&resp));
     if !send_ok {
-        disconnect_client(clients, client_id);
+        disconnect_client(clients, tabs, client_id);
     }
 }
 
-fn disconnect_client(clients: &mut HashMap<ClientId, ClientEntry>, client_id: ClientId) {
+fn finalize_half_closed_client_if_ready(
+    clients: &mut HashMap<ClientId, ClientEntry>,
+    tabs: &mut HashMap<TabId, TerminalTabPhase>,
+    client_id: ClientId,
+) {
+    let should_finalize = clients
+        .get(&client_id)
+        .is_some_and(|entry| entry.read_eof && entry.in_flight_rpcs == 0);
+    if should_finalize && let Some(entry) = clients.remove(&client_id) {
+        for tab_id in entry.attached_tabs {
+            if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                tab.detach_client(client_id);
+            }
+        }
+    }
+}
+
+fn disconnect_client(
+    clients: &mut HashMap<ClientId, ClientEntry>,
+    tabs: &mut HashMap<TabId, TerminalTabPhase>,
+    client_id: ClientId,
+) {
     if let Some(entry) = clients.remove(&client_id) {
         entry.channel.abort();
+        for tab_id in entry.attached_tabs {
+            if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
+                tab.detach_client(client_id);
+            }
+        }
     }
 }
 

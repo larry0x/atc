@@ -420,6 +420,28 @@ impl TerminalSubscription {
         }
     }
 
+    /// Advances the historical sanitization watermark $o_{\text{san}}$ when `atcd serve`
+    /// reattaches to a `pty-holder` whose `RingLog` advanced offline up to `new_ring_end_offset`.
+    ///
+    /// Every unread offline byte at raw offset $o < \text{new\_ring\_end\_offset}$ is routed
+    /// through [`ReplaySanitizer`] (preventing offline queries such as `\x1b[6n` from triggering
+    /// spurious terminal replies on reconnect), while subsequent live output at
+    /// $o \ge \text{new\_ring\_end\_offset}$ passes verbatim.
+    pub fn notify_holder_reattached(&mut self, new_ring_end_offset: u64, child_exited: bool) {
+        self.child_exited_at_attach = self.child_exited_at_attach || child_exited;
+        if new_ring_end_offset > self.live_raw_end_offset {
+            let prev_live_end = self.live_raw_end_offset;
+            self.sanitization_watermark = self.sanitization_watermark.max(new_ring_end_offset);
+            let _ = self.sanitizer.get_or_insert_with(ReplaySanitizer::new);
+            if matches!(self.spill, SpillState::None) {
+                self.spill = SpillState::Ready {
+                    next_raw_offset: prev_live_end,
+                };
+            }
+            self.live_raw_end_offset = new_ring_end_offset;
+        }
+    }
+
     /// Accepts a live `HolderEvent::Output { stream_offset, data }` chunk from `pty-holder`.
     ///
     /// - While spilling or replaying (`!matches!(self.spill, SpillState::None)`), updates
@@ -776,6 +798,49 @@ mod tests {
                 .any(|w| w == EXITED_REPLAY_RESET_SUFFIX),
             "live child rotation gap must not emit exited-child alt-screen reset suffix"
         );
+    }
+
+    #[test]
+    fn holder_reattach_sanitizes_offline_scrollback_and_passes_subsequent_live_bytes_verbatim() {
+        let mut sub = TerminalSubscription::new(TerminalAttachConfig::default(), 0, 0, false);
+
+        // Initial live output before holder disconnect.
+        let before = b"BEFORE:";
+        sub.on_live_output(0, before);
+        let c1 = sub.pop_next_output_chunk().expect("before chunk");
+        assert_eq!(c1.data, before);
+        sub.on_client_ack(c1.stream_offset + c1.data.len() as u64);
+
+        // Holder was disconnected while shell produced offline output containing `\x1b[6n` query.
+        let offline = b"OFFLINE:\x1b[6n\x1b[cDONE";
+        let after_reattach = b":LIVE:\x1b[6n";
+        let o_before = before.len() as u64;
+        let o_reattach = o_before + offline.len() as u64;
+
+        sub.notify_holder_reattached(o_reattach, false);
+        assert_eq!(sub.sanitization_watermark(), o_reattach);
+        assert_eq!(sub.spill_state(), SpillState::Ready {
+            next_raw_offset: o_before,
+        });
+
+        let mut disk = Vec::new();
+        disk.extend_from_slice(before);
+        disk.extend_from_slice(offline);
+        disk.extend_from_slice(after_reattach);
+
+        sub.on_live_output(o_reattach, after_reattach);
+        let outcome = sub.ingest_ring_slice(o_before, &disk[before.len()..]);
+        assert!(outcome.caught_up);
+
+        let mut out = Vec::new();
+        while let Some(chunk) = sub.pop_next_output_chunk() {
+            out.extend_from_slice(&chunk.data);
+            sub.on_client_ack(chunk.stream_offset + chunk.data.len() as u64);
+        }
+
+        let mut expected = sanitize_replay_bytes(offline, false);
+        expected.extend_from_slice(after_reattach);
+        assert_eq!(out, expected);
     }
 
     #[derive(Default)]
