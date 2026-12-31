@@ -9,6 +9,7 @@ use {
         error::DaemonError,
         fd_util::set_fd_cloexec,
         file_ops::{FileWriteLocks, read_workspace_file, write_workspace_file},
+        git_ops::{DEFAULT_GIT_COMMAND_TIMEOUT, GitEnv, compute_workspace_git_summary},
         harnesses::{DEFAULT_VERSION_PROBE_TIMEOUT, list_harnesses, list_harnesses_with_env},
         holder_client::HolderClient,
         paths::AtcdPaths,
@@ -41,12 +42,14 @@ use {
             DaemonInstanceLock, bind_private_unix_listener_under_lock,
             bind_validated_tcp_listeners, validate_peer_ip, verify_peer_uid_value,
         },
+        tree_ops::read_workspace_tree_cancellable,
         workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
     },
     atc_protocol::{
         BootId, ClientControl, ClientFrame, DaemonEvent, FileReadResult, HarnessAvailability,
         HomeSubPath, PROTOCOL_VERSION, RequestId, ResponseBody, RpcError, RpcErrorCode, SeqNo,
-        SequencedSnapshot, ServerControl, TabDetails, TabId, WorkspacePathMatches, WriteFileResult,
+        SequencedSnapshot, ServerControl, TabDetails, TabId, WorkspaceGitSummary,
+        WorkspacePathMatches, WorkspaceTree, WriteFileResult,
     },
     core::{future::Future, time::Duration},
     std::{
@@ -73,6 +76,7 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const SHUTDOWN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CREATE_TAB_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_TAB_HANDOFF_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_CONCURRENT_STARTUP_GIT_PROBES: usize = 8;
 
 /// Optional runtime overrides for [`DaemonServer::bind`], primarily used for deterministic tests
 /// without mutating process-global environment variables.
@@ -89,6 +93,8 @@ pub struct ServeOptions {
     pub terminal_max_segment_payload_len: usize,
     pub terminal_attach_config: TerminalAttachConfig,
     pub startup_reattach_timeout: Duration,
+    pub git_env: GitEnv,
+    pub git_command_timeout: Duration,
 }
 
 impl Default for ServeOptions {
@@ -105,6 +111,8 @@ impl Default for ServeOptions {
             terminal_max_segment_payload_len: MAX_SEGMENT_PAYLOAD_LEN,
             terminal_attach_config: TerminalAttachConfig::default(),
             startup_reattach_timeout: STARTUP_REATTACH_DEADLINE,
+            git_env: GitEnv::default(),
+            git_command_timeout: DEFAULT_GIT_COMMAND_TIMEOUT,
         }
     }
 }
@@ -154,10 +162,13 @@ enum AsyncRpcOutcome {
     },
     CreateWorkspace {
         sub_path: HomeSubPath,
-        result: Result<CanonicalWorkspacePath, RpcError>,
+        result: Result<(CanonicalWorkspacePath, Option<WorkspaceGitSummary>), RpcError>,
     },
     ListHarnesses {
         harnesses: Vec<HarnessAvailability>,
+    },
+    ReadWorkspaceTree {
+        result: Result<WorkspaceTree, RpcError>,
     },
     ReadFile {
         result: Result<FileReadResult, RpcError>,
@@ -727,6 +738,64 @@ impl DaemonServer {
             self.options.terminal_shutdown_grace,
         )
         .await;
+
+        self.populate_startup_git_summaries().await?;
+        Ok(())
+    }
+
+    /// Computes initial offline [`WorkspaceGitSummary`] values for all persisted workspaces in
+    /// parallel prior to accepting client connections so the first `GetSnapshot` includes live
+    /// Git branch and ahead/behind metadata without bumping the initial `SeqNo`.
+    async fn populate_startup_git_summaries(&mut self) -> Result<(), DaemonError> {
+        let workspaces = self.store.list_workspaces()?;
+        if workspaces.is_empty() {
+            return Ok(());
+        }
+
+        let probe_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_STARTUP_GIT_PROBES));
+        let git_env = self.options.git_env.clone();
+        let git_timeout = self.options.git_command_timeout;
+        let mut probe_tasks = JoinSet::new();
+
+        for ws in workspaces {
+            let permits = Arc::clone(&probe_permits);
+            let env = git_env.clone();
+            probe_tasks.spawn(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return (ws.record.workspace_id, None);
+                };
+                let summary =
+                    compute_workspace_git_summary(&ws.canonical_path, &env, git_timeout).await;
+                (ws.record.workspace_id, summary)
+            });
+        }
+
+        let mut summaries: HashMap<atc_protocol::WorkspaceId, Option<WorkspaceGitSummary>> =
+            HashMap::new();
+        while let Some(res) = probe_tasks.join_next().await {
+            match res {
+                Ok((ws_id, summary)) => {
+                    summaries.insert(ws_id, summary);
+                },
+                Err(err) => {
+                    tracing::debug!(%err, "startup git summary probe task failed");
+                },
+            }
+        }
+
+        let seq = self.sequenced_snapshot.seq();
+        let mut updated = self.sequenced_snapshot.snapshot().clone();
+        for ws in &mut updated.workspaces {
+            if let Some(summary) = summaries.remove(&ws.workspace_id) {
+                ws.git_summary = summary;
+            }
+        }
+        self.sequenced_snapshot = SequencedSnapshot::try_new(seq, updated).map_err(|source| {
+            DaemonError::InvalidPersistedProtocolValue {
+                context: "rebuilding DaemonSnapshot with startup git summaries",
+                source,
+            }
+        })?;
         Ok(())
     }
 
@@ -1101,11 +1170,13 @@ impl DaemonServer {
                 };
 
                 let home_dir = self.paths.home_dir.clone();
+                let git_env = self.options.git_env.clone();
+                let git_timeout = self.options.git_command_timeout;
                 let tx = coord_tx.clone();
                 rpc_tasks.spawn(async move {
                     let _permit = permit;
                     let sub_clone = sub_path.clone();
-                    let result = match tokio::task::spawn_blocking(move || {
+                    let dir_result = match tokio::task::spawn_blocking(move || {
                         resolve_or_create_workspace_dir(&home_dir, &sub_clone)
                     })
                     .await
@@ -1115,6 +1186,18 @@ impl DaemonServer {
                             RpcErrorCode::IoError,
                             &format!("workspace resolution task failed: {err}"),
                         )),
+                    };
+                    let result = match dir_result {
+                        Ok(canonical_path) => {
+                            let git_summary = compute_workspace_git_summary(
+                                &canonical_path,
+                                &git_env,
+                                git_timeout,
+                            )
+                            .await;
+                            Ok((canonical_path, git_summary))
+                        },
+                        Err(rpc_err) => Err(rpc_err),
                     };
                     if let Err(err) = tx
                         .send(CoordinatorEvent::AsyncRpcCompleted {
@@ -1601,6 +1684,79 @@ impl DaemonServer {
                         )),
                     );
                 },
+            },
+            RequestDispatch::AsyncReadWorkspaceTree { workspace_id } => {
+                let workspace = match self.store.get_workspace(workspace_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(RpcError::new(
+                                RpcErrorCode::NotFound,
+                                &format!("workspace '{workspace_id}' not found"),
+                            )),
+                        );
+                        return;
+                    },
+                    Err(err) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(map_daemon_error_to_rpc(&err)),
+                        );
+                        return;
+                    },
+                };
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
+                    return;
+                };
+                let Some(mut abort_rx) = clients
+                    .get(&client_id)
+                    .map(|entry| entry.channel.subscribe_abort())
+                else {
+                    return;
+                };
+
+                let canonical_path = workspace.canonical_path;
+                let git_env = self.options.git_env.clone();
+                let git_timeout = self.options.git_command_timeout;
+                let tx = coord_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let _permit = permit;
+                    let result = match read_workspace_tree_cancellable(
+                        &canonical_path,
+                        &git_env,
+                        git_timeout,
+                        wait_until_aborted(&mut abort_rx),
+                    )
+                    .await
+                    {
+                        Ok(Some(tree)) => Ok(tree),
+                        Ok(None) => return,
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = tx
+                        .send(CoordinatorEvent::AsyncRpcCompleted {
+                            client_id,
+                            request_id,
+                            outcome: AsyncRpcOutcome::ReadWorkspaceTree { result },
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            client_id = client_id.as_u64(),
+                            %err,
+                            "coordinator closed before ReadWorkspaceTree completion"
+                        );
+                    }
+                });
             },
             RequestDispatch::AsyncReadFile {
                 workspace_id,
@@ -2124,12 +2280,13 @@ impl DaemonServer {
                 );
             },
             AsyncRpcOutcome::CreateWorkspace { sub_path, result } => match result {
-                Ok(canonical_path) => {
+                Ok((canonical_path, git_summary)) => {
                     match commit_create_workspace(
                         &mut self.store,
                         &mut self.sequenced_snapshot,
                         &sub_path,
                         &canonical_path,
+                        git_summary,
                     ) {
                         Ok((body, (seq, event))) => {
                             self.broadcast_event(clients, tabs, seq, event);
@@ -2151,6 +2308,15 @@ impl DaemonServer {
                     client_id,
                     request_id,
                     Ok(ResponseBody::Harnesses { harnesses }),
+                );
+            },
+            AsyncRpcOutcome::ReadWorkspaceTree { result } => {
+                send_response(
+                    clients,
+                    tabs,
+                    client_id,
+                    request_id,
+                    result.map(ResponseBody::WorkspaceTree),
                 );
             },
             AsyncRpcOutcome::ReadFile { result } => {

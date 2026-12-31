@@ -10,7 +10,7 @@ use {
     },
     atc_protocol::{
         DaemonEvent, HomeSubPath, RelFilePath, RequestOp, ResponseBody, RpcError, RpcErrorCode,
-        SeqNo, SequencedSnapshot, Sha256Digest, TabId, WorkspaceId,
+        SeqNo, SequencedSnapshot, Sha256Digest, TabId, WorkspaceGitSummary, WorkspaceId,
     },
     std::io::ErrorKind,
 };
@@ -46,6 +46,9 @@ pub enum RequestDispatch {
     },
     AsyncCloseTerminalTab {
         tab_id: TabId,
+    },
+    AsyncReadWorkspaceTree {
+        workspace_id: WorkspaceId,
     },
     AsyncReadFile {
         workspace_id: WorkspaceId,
@@ -107,6 +110,9 @@ pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDi
             },
         },
         RequestOp::CloseTerminalTab { tab_id } => RequestDispatch::AsyncCloseTerminalTab { tab_id },
+        RequestOp::ReadWorkspaceTree { workspace_id } => {
+            RequestDispatch::AsyncReadWorkspaceTree { workspace_id }
+        },
         RequestOp::ReadFile {
             workspace_id,
             rel_path,
@@ -148,11 +154,9 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
                 )
             }
         },
-        RequestOp::ReadWorkspaceTree { .. }
-        | RequestOp::ReadGitChanges { .. }
-        | RequestOp::ReadGitDiff { .. } => RpcError::new(
+        RequestOp::ReadGitChanges { .. } | RequestOp::ReadGitDiff { .. } => RpcError::new(
             RpcErrorCode::IoError,
-            "workspace tree and Git diff RPCs are not yet implemented (planned for Phase 3)",
+            "workspace Git change and diff RPCs are not yet implemented (planned for Phase 3)",
         ),
         RequestOp::GetAgentTabState { .. }
         | RequestOp::SendAgentPrompt { .. }
@@ -171,6 +175,7 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
         | RequestOp::DetachTerminalTab { .. }
         | RequestOp::ResizeTerminalTab { .. }
         | RequestOp::CloseTerminalTab { .. }
+        | RequestOp::ReadWorkspaceTree { .. }
         | RequestOp::ReadFile { .. }
         | RequestOp::WriteFile { .. } => RpcError::new(
             RpcErrorCode::IoError,
@@ -216,6 +221,7 @@ pub fn commit_create_workspace(
     sequenced: &mut SequencedSnapshot,
     sub_path: &HomeSubPath,
     canonical_path: &CanonicalWorkspacePath,
+    git_summary: Option<WorkspaceGitSummary>,
 ) -> Result<(ResponseBody, (SeqNo, DaemonEvent)), RpcError> {
     let next_seq = sequenced.seq().next().ok_or_else(|| {
         RpcError::new(
@@ -226,9 +232,10 @@ pub fn commit_create_workspace(
     let now = current_utc_timestamp().map_err(|err| map_daemon_error_to_rpc(&err))?;
     let workspace_id = generate_workspace_id();
 
-    let persisted = store
+    let mut persisted = store
         .insert_workspace_with_event_seq(workspace_id, canonical_path, sub_path, &now, next_seq)
         .map_err(|err| map_daemon_error_to_rpc(&err))?;
+    persisted.record.git_summary = git_summary;
     let event = DaemonEvent::WorkspaceUpserted {
         workspace: persisted.record.clone(),
     };
@@ -538,10 +545,21 @@ mod tests {
             })
         ));
 
-        // Phase 3 and unimplemented Phase 4 ops return deterministic `IoError`.
-        assert!(matches!(
+        assert_eq!(
             classify_request(
                 RequestOp::ReadWorkspaceTree {
+                    workspace_id: ws_id,
+                },
+                &cfg,
+            ),
+            RequestDispatch::AsyncReadWorkspaceTree {
+                workspace_id: ws_id,
+            }
+        );
+        // Phase 3 remaining Git ops and unimplemented Phase 4 ops return deterministic `IoError`.
+        assert!(matches!(
+            classify_request(
+                RequestOp::ReadGitChanges {
                     workspace_id: ws_id
                 },
                 &cfg
@@ -571,7 +589,7 @@ mod tests {
         let canon = CanonicalWorkspacePath::try_new("/home/alice/workspace/atc")?;
 
         let (body, (seq1, evt1)) =
-            commit_create_workspace(&mut store, &mut sequenced, &sub, &canon)
+            commit_create_workspace(&mut store, &mut sequenced, &sub, &canon, None)
                 .map_err(|err| format!("create failed: {err:?}"))?;
         assert_eq!(seq1, SeqNo::new(1));
         assert_eq!(sequenced.seq(), SeqNo::new(1));
@@ -585,7 +603,7 @@ mod tests {
         });
 
         // Duplicate canonical path maps cleanly to `WorkspaceAlreadyOpen`.
-        let dup_err = commit_create_workspace(&mut store, &mut sequenced, &sub, &canon)
+        let dup_err = commit_create_workspace(&mut store, &mut sequenced, &sub, &canon, None)
             .expect_err("duplicate workspace must fail");
         assert_eq!(dup_err.code, RpcErrorCode::WorkspaceAlreadyOpen);
         assert_eq!(sequenced.seq(), SeqNo::new(1));
