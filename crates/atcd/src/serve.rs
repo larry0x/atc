@@ -13,8 +13,8 @@ use {
             decode_holder_event, encode_holder_command_parts,
         },
         pty_holder::{
-            DEFAULT_SHUTDOWN_GRACE_TIMEOUT, HolderShellCommand, PtyHolderClient,
-            PtyHolderLaunchSpec, SpawnedPtyHolder, spawn_pty_holder,
+            DEFAULT_SHUTDOWN_GRACE_TIMEOUT, HolderConnectAttempt, HolderShellCommand,
+            PtyHolderClient, PtyHolderLaunchSpec, SpawnedPtyHolder, spawn_pty_holder,
         },
         ring_log::{MAX_SEGMENT_PAYLOAD_LEN, RingLog},
         store::{
@@ -112,6 +112,8 @@ pub struct ServeOptions {
     pub max_subscription_live_buffer_bytes: usize,
     pub tab_input_soft_backpressure_bytes: usize,
     pub startup_holder_connect_timeout: Duration,
+    pub worker_threads: usize,
+    pub max_queued_worker_tasks: usize,
 }
 
 impl ServeOptions {
@@ -134,6 +136,8 @@ impl ServeOptions {
             max_subscription_live_buffer_bytes: DEFAULT_MAX_SUBSCRIPTION_LIVE_BUFFER_BYTES,
             tab_input_soft_backpressure_bytes: DEFAULT_TAB_INPUT_SOFT_BACKPRESSURE_BYTES,
             startup_holder_connect_timeout: DEFAULT_STARTUP_HOLDER_CONNECT_TIMEOUT,
+            worker_threads: DEFAULT_WORKER_THREADS,
+            max_queued_worker_tasks: MAX_QUEUED_WORKER_TASKS,
         }
     }
 }
@@ -168,9 +172,10 @@ impl DaemonShutdownHandle {
 
 enum ReconnectProbeOutcome {
     Connected {
-        client: PtyHolderClient,
+        client: Box<PtyHolderClient>,
         hello: HolderHello,
     },
+    AwaitingHello(Box<PtyHolderClient>),
     StillAliveRetryLater,
     HolderConfirmedDead,
 }
@@ -210,10 +215,11 @@ struct LiveTerminalTab {
     child_exit_code: Option<i32>,
 }
 
-/// Surviving or transiently stalled `pty-holder` whose coordinator socket is awaiting off-thread reconnection.
+/// Surviving or transiently stalled `pty-holder` whose coordinator socket is awaiting reconnection.
 struct ReconnectingTerminalTab {
     holder_pid: Option<HolderPid>,
     spawned_child: Option<Child>,
+    awaiting_hello: Option<Box<PtyHolderClient>>,
     pending_input: VecDeque<u8>,
     pending_resize: Option<TerminalWindowSize>,
     retry_delay: Duration,
@@ -225,12 +231,14 @@ impl ReconnectingTerminalTab {
     fn new(
         holder_pid: Option<HolderPid>,
         spawned_child: Option<Child>,
+        awaiting_hello: Option<Box<PtyHolderClient>>,
         pending_input: VecDeque<u8>,
         now: Instant,
     ) -> Self {
         Self {
             holder_pid,
             spawned_child,
+            awaiting_hello,
             pending_input,
             pending_resize: None,
             retry_delay: INITIAL_RECONNECT_BACKOFF,
@@ -632,7 +640,7 @@ impl DaemonServer {
         }
 
         let worker_pool =
-            match AsyncWorkerPool::new(DEFAULT_WORKER_THREADS, MAX_QUEUED_WORKER_TASKS) {
+            match AsyncWorkerPool::new(options.worker_threads, options.max_queued_worker_tasks) {
                 Ok(pool) => pool,
                 Err(err) => {
                     cleanup_unix_socket_identity(&bound_unix_socket_identity);
@@ -748,7 +756,7 @@ impl DaemonServer {
         let any_buffered_client_frames = self
             .clients
             .values()
-            .any(ClientConnection::has_unpaused_buffered_input);
+            .any(ClientConnection::needs_immediate_decode_poll);
 
         let timeout = if immediate || any_buffered_client_frames {
             PollTimeout::ZERO
@@ -756,7 +764,11 @@ impl DaemonServer {
             PollTimeout::from(self.compute_poll_timeout_ms())
         };
 
-        let cap = 3 + self.tcp_listeners.len() + self.terminals.len() + self.clients.len();
+        let cap = 3
+            + self.tcp_listeners.len()
+            + self.terminals.len()
+            + self.reconnecting_terminals.len()
+            + self.clients.len();
         let mut poll_fds = Vec::with_capacity(cap);
 
         poll_fds.push(PollFd::new(self.shutdown_rx.as_fd(), PollFlags::POLLIN));
@@ -774,6 +786,11 @@ impl DaemonServer {
                 flags |= PollFlags::POLLOUT;
             }
             poll_fds.push(PollFd::new(term.conn.as_fd(), flags));
+        }
+        for rec in self.reconnecting_terminals.values() {
+            if let Some(pending) = &rec.awaiting_hello {
+                poll_fds.push(PollFd::new(pending.as_fd(), PollFlags::POLLIN));
+            }
         }
         for client in self.clients.values() {
             let mut flags = PollFlags::empty();
@@ -801,7 +818,7 @@ impl DaemonServer {
         let now = Instant::now();
         let mut min_ms = SERVE_POLL_TIMEOUT_MS;
         for entry in self.reconnecting_terminals.values() {
-            if !entry.probe_in_flight {
+            if !entry.probe_in_flight && entry.awaiting_hello.is_none() {
                 if entry.next_retry_at <= now {
                     return 0;
                 }
@@ -844,6 +861,7 @@ impl DaemonServer {
                     harnesses,
                 } => {
                     if let Some(client) = self.clients.get_mut(&client_id) {
+                        client.decrement_pending_async_requests(Instant::now());
                         client.enqueue_control(&ServerControl::Response {
                             id: request_id,
                             result: Ok(ResponseBody::Harnesses { harnesses }),
@@ -858,6 +876,9 @@ impl DaemonServer {
                     tab_id,
                     outcome,
                 } => {
+                    if let Some(client) = self.clients.get_mut(&client_id) {
+                        client.decrement_pending_async_requests(Instant::now());
+                    }
                     self.decrement_pending_tab_creation(workspace_id);
                     self.finish_create_terminal_tab_task(
                         client_id,
@@ -873,6 +894,9 @@ impl DaemonServer {
                     request_id,
                     tab_id,
                 } => {
+                    if let Some(client) = self.clients.get_mut(&client_id) {
+                        client.decrement_pending_async_requests(Instant::now());
+                    }
                     self.closing_tabs.remove(&tab_id);
                     let result = if self.store.get_tab(tab_id)?.is_some() {
                         match self.store.delete_tab(tab_id).and_then(|()| {
@@ -1010,45 +1034,12 @@ impl DaemonServer {
 
         match outcome {
             ReconnectProbeOutcome::Connected { client, hello } if hello.tab_id == tab_id => {
-                let (mut live_term, extra_titles) = LiveTerminalTab::from_connected(
-                    entry.holder_pid,
-                    entry.spawned_child,
-                    client,
-                    &hello,
-                )?;
-                if !live_term.input_flow.is_closed() {
-                    live_term.pending_input = entry.pending_input;
-                }
-                if let Some(size) = entry.pending_resize {
-                    let _ = live_term.enqueue_resize(size);
-                }
-                live_term.flush_pending_pty_input();
+                self.promote_reconnected_holder(tab_id, entry, *client, &hello)?;
+            },
 
-                let new_end = live_term.live_end_offset;
-                let input_unblocked = live_term.input_flow.is_closed()
-                    || live_term.pending_input.len()
-                        < self.options.tab_input_soft_backpressure_bytes;
-                let updated_pid = live_term.holder_pid;
-                self.terminals.insert(tab_id, live_term);
-
-                if let Ok(now) = current_utc_timestamp()
-                    && let Ok(Some(persisted)) = self.store.get_tab(tab_id)
-                    && persisted.holder_pid != updated_pid
-                {
-                    let _ = self.store.update_tab_holder_pid(tab_id, updated_pid, &now);
-                }
-
-                for client_conn in self.clients.values_mut() {
-                    client_conn.notify_holder_reconnected(tab_id, new_end);
-                    if input_unblocked {
-                        let _ = client_conn.remove_input_backpressure(tab_id);
-                    }
-                }
-
-                self.persist_and_broadcast_terminal_title(tab_id, &hello.current_title)?;
-                for title in extra_titles {
-                    self.persist_and_broadcast_terminal_title(tab_id, &title)?;
-                }
+            ReconnectProbeOutcome::AwaitingHello(pending_client) => {
+                entry.awaiting_hello = Some(pending_client);
+                self.reconnecting_terminals.insert(tab_id, entry);
             },
 
             ReconnectProbeOutcome::Connected { .. }
@@ -1067,6 +1058,50 @@ impl DaemonServer {
         Ok(())
     }
 
+    fn promote_reconnected_holder(
+        &mut self,
+        tab_id: TabId,
+        entry: ReconnectingTerminalTab,
+        client: PtyHolderClient,
+        hello: &HolderHello,
+    ) -> Result<(), DaemonError> {
+        let (mut live_term, extra_titles) =
+            LiveTerminalTab::from_connected(entry.holder_pid, entry.spawned_child, client, hello)?;
+        if !live_term.input_flow.is_closed() {
+            live_term.pending_input = entry.pending_input;
+        }
+        if let Some(size) = entry.pending_resize {
+            let _ = live_term.enqueue_resize(size);
+        }
+        live_term.flush_pending_pty_input();
+
+        let new_end = live_term.live_end_offset;
+        let input_unblocked = live_term.input_flow.is_closed()
+            || live_term.pending_input.len() < self.options.tab_input_soft_backpressure_bytes;
+        let updated_pid = live_term.holder_pid;
+        self.terminals.insert(tab_id, live_term);
+
+        if let Ok(now) = current_utc_timestamp()
+            && let Ok(Some(persisted)) = self.store.get_tab(tab_id)
+            && persisted.holder_pid != updated_pid
+        {
+            let _ = self.store.update_tab_holder_pid(tab_id, updated_pid, &now);
+        }
+
+        for client_conn in self.clients.values_mut() {
+            client_conn.notify_holder_reconnected(tab_id, new_end);
+            if input_unblocked {
+                let _ = client_conn.remove_input_backpressure(tab_id);
+            }
+        }
+
+        self.persist_and_broadcast_terminal_title(tab_id, &hello.current_title)?;
+        for title in extra_titles {
+            self.persist_and_broadcast_terminal_title(tab_id, &title)?;
+        }
+        Ok(())
+    }
+
     fn dispatch_due_holder_reconnects(&mut self) {
         let now = Instant::now();
         let due_tabs: Vec<(TabId, Option<HolderPid>)> = self
@@ -1078,7 +1113,10 @@ impl DaemonServer {
                 {
                     return Some((tab_id, entry.holder_pid));
                 }
-                if !entry.probe_in_flight && entry.next_retry_at <= now {
+                if !entry.probe_in_flight
+                    && entry.awaiting_hello.is_none()
+                    && entry.next_retry_at <= now
+                {
                     Some((tab_id, entry.holder_pid))
                 } else {
                     None
@@ -1234,8 +1272,69 @@ impl DaemonServer {
         for tab_id in tab_ids {
             self.pump_single_terminal_holder(tab_id, &mut any_budget_exhausted)?;
         }
+        self.pump_awaiting_hello_holders(&mut any_budget_exhausted)?;
 
         Ok(any_budget_exhausted)
+    }
+
+    fn pump_awaiting_hello_holders(
+        &mut self,
+        any_budget_exhausted: &mut bool,
+    ) -> Result<(), DaemonError> {
+        let waiting_ids: Vec<TabId> = self
+            .reconnecting_terminals
+            .iter()
+            .filter_map(|(&tab_id, entry)| entry.awaiting_hello.as_ref().map(|_| tab_id))
+            .collect();
+
+        let mut need_probe = false;
+        for tab_id in waiting_ids {
+            let direct_exited = self
+                .reconnecting_terminals
+                .get_mut(&tab_id)
+                .and_then(|e| e.spawned_child.as_mut())
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+            if direct_exited {
+                self.reconnecting_terminals.remove(&tab_id);
+                self.prune_confirmed_dead_tab(tab_id)?;
+                continue;
+            }
+
+            let poll_res = self
+                .reconnecting_terminals
+                .get_mut(&tab_id)
+                .and_then(|e| e.awaiting_hello.as_mut())
+                .map(|pending| pending.try_poll_initial_hello_nonblocking());
+
+            match poll_res {
+                Some(Ok(Some(hello))) => {
+                    let Some(mut entry) = self.reconnecting_terminals.remove(&tab_id) else {
+                        continue;
+                    };
+                    if hello.tab_id == tab_id
+                        && let Some(client) = entry.awaiting_hello.take()
+                    {
+                        self.promote_reconnected_holder(tab_id, entry, *client, &hello)?;
+                        self.pump_single_terminal_holder(tab_id, any_budget_exhausted)?;
+                    } else {
+                        self.prune_confirmed_dead_tab(tab_id)?;
+                    }
+                },
+                Some(Ok(None)) | None => {},
+                Some(Err(_)) => {
+                    if let Some(entry) = self.reconnecting_terminals.get_mut(&tab_id) {
+                        entry.awaiting_hello = None;
+                        entry.next_retry_at = Instant::now();
+                        need_probe = true;
+                    }
+                },
+            }
+        }
+
+        if need_probe {
+            self.dispatch_due_holder_reconnects();
+        }
+        Ok(())
     }
 
     fn pump_single_terminal_holder(
@@ -1296,6 +1395,7 @@ impl DaemonServer {
         let reconnecting = ReconnectingTerminalTab::new(
             removed.holder_pid,
             removed.spawned_child,
+            None,
             removed.pending_input,
             Instant::now(),
         );
@@ -1397,10 +1497,9 @@ impl DaemonServer {
                 }
             }
 
-            let still_unpaused = self
-                .clients
-                .get(&client_id)
-                .is_some_and(|c| !c.is_input_backpressured() && !c.has_protocol_error());
+            let still_unpaused = self.clients.get(&client_id).is_some_and(|c| {
+                !c.is_read_closed() && !c.is_input_backpressured() && !c.has_protocol_error()
+            });
             if still_unpaused && (rem_chunks == 0 || frames_decoded == MAX_CLIENT_FRAMES_PER_TURN) {
                 any_budget_exhausted = true;
             }
@@ -1671,27 +1770,30 @@ impl DaemonServer {
     }
 
     fn dispatch_list_harnesses(
-        &self,
+        &mut self,
         client_id: ClientId,
         request_id: RequestId,
     ) -> Result<Option<Result<ResponseBody, RpcError>>, DaemonError> {
+        let Some(permit) = self.worker_pool.try_reserve()? else {
+            return Ok(Some(Err(RpcError::new(
+                RpcErrorCode::IoError,
+                "daemon background worker queue is saturated",
+            ))));
+        };
+
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.increment_pending_async_requests();
+        }
         let harnesses_cfg = self.options.config.harnesses.clone();
-        let submitted = self.worker_pool.try_submit(move || {
+        permit.submit(move || {
             let harnesses = list_harness_availability(&harnesses_cfg);
             CompletedWorkerTask::ListHarnesses {
                 client_id,
                 request_id,
                 harnesses,
             }
-        })?;
-        if submitted {
-            Ok(None)
-        } else {
-            Ok(Some(Err(RpcError::new(
-                RpcErrorCode::IoError,
-                "daemon background worker queue is saturated",
-            ))))
-        }
+        });
+        Ok(None)
     }
 
     fn dispatch_create_terminal_tab(
@@ -1740,13 +1842,20 @@ impl DaemonServer {
             ))));
         }
 
+        let Some(permit) = self.worker_pool.try_reserve()? else {
+            return Ok(Some(Err(RpcError::new(
+                RpcErrorCode::IoError,
+                "daemon background worker queue is saturated",
+            ))));
+        };
+
         let tab_id = generate_tab_id();
         let holder_socket_path = self.options.paths.holder_socket_path(tab_id);
         let scrollback_dir = self.options.paths.tab_scrollback_dir(tab_id);
         let launch_spec = PtyHolderLaunchSpec {
             tab_id,
             workspace_dir: persisted_ws.canonical_path.as_path().to_path_buf(),
-            holder_socket_path: holder_socket_path.clone(),
+            holder_socket_path,
             scrollback_dir,
             initial_size,
             shell: self.options.default_shell.clone(),
@@ -1760,8 +1869,11 @@ impl DaemonServer {
             .pending_tab_creations_by_workspace
             .entry(workspace_id)
             .or_insert(0) += 1;
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.increment_pending_async_requests();
+        }
 
-        let submitted = self.worker_pool.try_submit(move || {
+        permit.submit(move || {
             let outcome =
                 spawn_and_connect_holder_off_thread(&launch_mode, &paths_for_cleanup, &launch_spec);
             CompletedWorkerTask::CreateTerminalTab {
@@ -1771,17 +1883,8 @@ impl DaemonServer {
                 tab_id,
                 outcome,
             }
-        })?;
-
-        if submitted {
-            Ok(None)
-        } else {
-            self.decrement_pending_tab_creation(workspace_id);
-            Ok(Some(Err(RpcError::new(
-                RpcErrorCode::IoError,
-                "daemon background worker queue is saturated",
-            ))))
-        }
+        });
+        Ok(None)
     }
 
     fn decrement_pending_tab_creation(&mut self, workspace_id: WorkspaceId) {
@@ -1827,8 +1930,15 @@ impl DaemonServer {
             ))));
         }
 
-        // Check worker queue capacity before detaching runtime state if possible; if queue is full,
-        // avoid mutating tab state and report transient overload cleanly.
+        // Reserve worker queue capacity BEFORE detaching subscriptions or removing runtime tab
+        // entries so transient worker saturation leaves the running terminal completely intact.
+        let Some(permit) = self.worker_pool.try_reserve()? else {
+            return Ok(Some(Err(RpcError::new(
+                RpcErrorCode::IoError,
+                "daemon background worker queue is saturated",
+            ))));
+        };
+
         self.release_client_input_backpressure(tab_id);
         for client in self.clients.values_mut() {
             client.remove_subscription(tab_id);
@@ -1839,6 +1949,7 @@ impl DaemonServer {
         let mut effective_pid = persisted.holder_pid;
         let mut extra_spawned_child = None;
         if let Some(rec) = reconnecting_term {
+            drop(rec.awaiting_hello);
             effective_pid = rec.holder_pid.or(effective_pid);
             extra_spawned_child = rec.spawned_child;
         }
@@ -1849,10 +1960,13 @@ impl DaemonServer {
         }
 
         self.closing_tabs.insert(tab_id);
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.increment_pending_async_requests();
+        }
         let paths = self.options.paths.clone();
         let grace_ms = self.options.shutdown_grace_ms;
 
-        let submitted = self.worker_pool.try_submit(move || {
+        permit.submit(move || {
             shutdown_and_cleanup_holder_with_child(
                 &paths,
                 grace_ms,
@@ -1866,17 +1980,8 @@ impl DaemonServer {
                 request_id,
                 tab_id,
             }
-        })?;
-
-        if submitted {
-            Ok(None)
-        } else {
-            self.closing_tabs.remove(&tab_id);
-            Ok(Some(Err(RpcError::new(
-                RpcErrorCode::IoError,
-                "daemon background worker queue is saturated",
-            ))))
-        }
+        });
+        Ok(None)
     }
 
     fn rpc_create_workspace(
@@ -2208,8 +2313,13 @@ fn probe_holder_reconnect_off_thread(
     holder_sock: &Path,
     holder_pid: Option<HolderPid>,
 ) -> ReconnectProbeOutcome {
-    match PtyHolderClient::connect(holder_sock, Some(HOLDER_RECONNECT_PROBE_TIMEOUT)) {
-        Ok((client, hello)) => ReconnectProbeOutcome::Connected { client, hello },
+    match PtyHolderClient::connect_or_pending(holder_sock, Some(HOLDER_RECONNECT_PROBE_TIMEOUT)) {
+        Ok(HolderConnectAttempt::Ready { client, hello }) => {
+            ReconnectProbeOutcome::Connected { client, hello }
+        },
+        Ok(HolderConnectAttempt::AwaitingHello(pending_client)) => {
+            ReconnectProbeOutcome::AwaitingHello(pending_client)
+        },
         Err(err) => {
             if is_holder_confirmed_dead_after_error(&err, holder_sock, holder_pid, None) {
                 ReconnectProbeOutcome::HolderConfirmedDead
@@ -2448,12 +2558,12 @@ fn reattach_or_prune_same_boot_tabs(
         match &persisted.record.details {
             TabDetails::Terminal => {
                 let holder_sock = paths.holder_socket_path(tab_id);
-                match PtyHolderClient::connect(&holder_sock, Some(connect_timeout)) {
-                    Ok((client, hello)) if hello.tab_id == tab_id => {
+                match PtyHolderClient::connect_or_pending(&holder_sock, Some(connect_timeout)) {
+                    Ok(HolderConnectAttempt::Ready { client, hello }) if hello.tab_id == tab_id => {
                         let (live_term, extra_titles) = LiveTerminalTab::from_connected(
                             persisted.holder_pid,
                             None,
-                            client,
+                            *client,
                             &hello,
                         )?;
                         let latest_title = extra_titles
@@ -2470,9 +2580,21 @@ fn reattach_or_prune_same_boot_tabs(
                         }
                         terminals.insert(tab_id, live_term);
                     },
-                    Ok(_) => {
+                    Ok(HolderConnectAttempt::Ready { .. }) => {
                         // A different tab's holder bound this path; delete only the stale DB row.
                         let _ = store.delete_tab(tab_id);
+                    },
+                    Ok(HolderConnectAttempt::AwaitingHello(pending_client)) => {
+                        reconnecting_terminals.insert(
+                            tab_id,
+                            ReconnectingTerminalTab::new(
+                                persisted.holder_pid,
+                                None,
+                                Some(pending_client),
+                                VecDeque::new(),
+                                Instant::now(),
+                            ),
+                        );
                     },
                     Err(err) => {
                         if is_holder_confirmed_dead_after_error(
@@ -2490,6 +2612,7 @@ fn reattach_or_prune_same_boot_tabs(
                                 tab_id,
                                 ReconnectingTerminalTab::new(
                                     persisted.holder_pid,
+                                    None,
                                     None,
                                     VecDeque::new(),
                                     Instant::now(),
@@ -2902,6 +3025,8 @@ mod tests {
             max_subscription_live_buffer_bytes: DEFAULT_MAX_SUBSCRIPTION_LIVE_BUFFER_BYTES,
             tab_input_soft_backpressure_bytes: DEFAULT_TAB_INPUT_SOFT_BACKPRESSURE_BYTES,
             startup_holder_connect_timeout: DEFAULT_STARTUP_HOLDER_CONNECT_TIMEOUT,
+            worker_threads: DEFAULT_WORKER_THREADS,
+            max_queued_worker_tasks: MAX_QUEUED_WORKER_TASKS,
         })
     }
 
@@ -3786,6 +3911,262 @@ mod tests {
 
         let _ = c2.request(RequestOp::CloseTerminalTab { tab_id })?;
         daemon2.stop()?;
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_close_under_saturated_worker_pool_keeps_terminal_live_and_closable_later()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-sv7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = AtcdPaths::from_roots(root.join("h"), root.join("c"), root.join("s"));
+        fs::create_dir_all(&paths.home_dir)?;
+
+        let gate_file = root.join("release-harnesses");
+        let gated_agy = root.join("gated-agy");
+        fs::write(
+            &gated_agy,
+            format!(
+                "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nprintf 'agy 1.2.3\\n'\n",
+                gate_file.display()
+            ),
+        )?;
+        fs::set_permissions(&gated_agy, fs::Permissions::from_mode(0o755))?;
+
+        let mut opts = test_serve_options(paths.clone(), "boot-sv7", None)?;
+        opts.config.harnesses.agy = Some(gated_agy.to_string_lossy().into_owned());
+        opts.worker_threads = 1;
+        opts.max_queued_worker_tasks = 1;
+
+        let daemon = RunningTestDaemon::start(opts)?;
+        let sock_path = daemon
+            .endpoints
+            .unix_socket_path
+            .clone()
+            .expect("unix_socket_path");
+
+        let mut c_main = BlockingTestClient::connect_unix(&sock_path)?;
+        c_main.handshake()?;
+        let ResponseBody::Workspace(ws) = c_main
+            .request(RequestOp::CreateWorkspace {
+                sub_path: HomeSubPath::try_new("sat-ws")?,
+            })?
+            .expect("CreateWorkspace")
+        else {
+            panic!("expected Workspace");
+        };
+        let ResponseBody::Tab(tab) = c_main
+            .request(RequestOp::CreateTerminalTab {
+                workspace_id: ws.workspace_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 640,
+                pixel_h: 384,
+            })?
+            .expect("CreateTerminalTab")
+        else {
+            panic!("expected Tab");
+        };
+        let tab_id = tab.tab_id;
+
+        // Occupy the 1 running worker thread + 1 queued task slot using two gated `ListHarnesses` calls.
+        let s1 = sock_path.clone();
+        let t1 = std::thread::spawn(move || -> Result<(), String> {
+            let mut cl = BlockingTestClient::connect_unix(&s1).map_err(|e| e.to_string())?;
+            cl.handshake().map_err(|e| e.to_string())?;
+            let _ = cl
+                .request(RequestOp::ListHarnesses)
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.message)?;
+            Ok(())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        let s2 = sock_path.clone();
+        let t2 = std::thread::spawn(move || -> Result<(), String> {
+            let mut cl = BlockingTestClient::connect_unix(&s2).map_err(|e| e.to_string())?;
+            cl.handshake().map_err(|e| e.to_string())?;
+            let _ = cl
+                .request(RequestOp::ListHarnesses)
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.message)?;
+            Ok(())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Now `CloseTerminalTab` must be rejected with `IoError` WITHOUT disconnecting `tab_id`!
+        let rejected = c_main
+            .request(RequestOp::CloseTerminalTab { tab_id })?
+            .expect_err("CloseTerminalTab must reject when 1-worker + 1-slot pool is saturated");
+        assert_eq!(rejected.code, RpcErrorCode::IoError);
+
+        // Verify `c_main` is STILL subscribed and `tab_id` STILL accepts live shell input & streams output!
+        c_main.send_input(
+            tab_id,
+            b"stty -echo\nk=STILL_CONNECTED; printf '\\n%s_OK:END\\n' \"$k\"\n",
+        )?;
+        c_main.pump_until(Instant::now() + Duration::from_secs(5), |cl| {
+            cl.outputs
+                .get(&tab_id)
+                .is_some_and(|b| b.windows(22).any(|w| w == b"STILL_CONNECTED_OK:END"))
+        })?;
+
+        // Release the two gated `ListHarnesses` workers, then verify `CloseTerminalTab` succeeds cleanly.
+        fs::write(&gate_file, b"go")?;
+        t1.join().expect("t1 join").expect("t1 ListHarnesses");
+        t2.join().expect("t2 join").expect("t2 ListHarnesses");
+
+        let closed = c_main
+            .request(RequestOp::CloseTerminalTab { tab_id })?
+            .expect("CloseTerminalTab after worker queue drains");
+        assert_eq!(closed, ResponseBody::Ack);
+
+        daemon.stop()?;
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn half_closed_client_receives_async_list_harnesses_and_close_tab_responses()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-sv8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = AtcdPaths::from_roots(root.join("h"), root.join("c"), root.join("s"));
+        fs::create_dir_all(&paths.home_dir)?;
+
+        let slow_agy = root.join("slow-halfclose-agy");
+        fs::write(&slow_agy, "#!/bin/sh\nsleep 0.2\nprintf 'agy 9.9.9\\n'\n")?;
+        fs::set_permissions(&slow_agy, fs::Permissions::from_mode(0o755))?;
+
+        let mut opts = test_serve_options(paths.clone(), "boot-sv8", None)?;
+        opts.config.harnesses.agy = Some(slow_agy.to_string_lossy().into_owned());
+        opts.config.harnesses.opencode = None;
+        opts.shutdown_grace_ms = 200;
+
+        let daemon = RunningTestDaemon::start(opts)?;
+        let sock_path = daemon
+            .endpoints
+            .unix_socket_path
+            .clone()
+            .expect("unix_socket_path");
+
+        // 1. Pipeline `[Hello, Request(1, ListHarnesses)]` and immediately half-close our write side!
+        let mut raw = UnixStream::connect(&sock_path)?;
+        raw.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        raw.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+
+        let mut pipelined = ClientFrame::Control(ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: None,
+        })
+        .encode_to_vec()?;
+        pipelined.extend_from_slice(
+            &ClientFrame::Control(ClientControl::Request {
+                id: RequestId::new(1),
+                op: RequestOp::ListHarnesses,
+            })
+            .encode_to_vec()?,
+        );
+        raw.write_all(&pipelined)?;
+        raw.shutdown(std::net::Shutdown::Write)?;
+
+        let mut reply_bytes = Vec::new();
+        raw.read_to_end(&mut reply_bytes)?;
+
+        let mut dec = WireFrameDecoder::new();
+        dec.extend_from_slice(&reply_bytes);
+        let f1 = dec
+            .decode_server_frame()?
+            .expect("expected ServerControl::Hello before EOF");
+        assert!(matches!(
+            f1,
+            ServerFrame::Control(ServerControl::Hello { .. })
+        ));
+
+        let f2 = dec
+            .decode_server_frame()?
+            .expect("expected off-thread ListHarnesses Response before half-close EOF");
+        match f2 {
+            ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Harnesses { harnesses }),
+            }) => {
+                assert_eq!(id, RequestId::new(1));
+                assert_eq!(harnesses.len(), 2);
+                assert_eq!(harnesses[0].version.as_deref(), Some("agy 9.9.9"));
+                assert!(!harnesses[1].configured);
+            },
+            other => panic!("expected ListHarnesses response, got {other:?}"),
+        }
+        assert_eq!(dec.decode_server_frame()?, None);
+
+        // 2. Create a terminal tab, then close it via a separate client that immediately half-closes!
+        let mut setup = BlockingTestClient::connect_unix(&sock_path)?;
+        setup.handshake()?;
+        let ResponseBody::Workspace(ws) = setup
+            .request(RequestOp::CreateWorkspace {
+                sub_path: HomeSubPath::try_new("hc-ws")?,
+            })?
+            .expect("CreateWorkspace")
+        else {
+            panic!("expected Workspace");
+        };
+        let ResponseBody::Tab(tab) = setup
+            .request(RequestOp::CreateTerminalTab {
+                workspace_id: ws.workspace_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 640,
+                pixel_h: 384,
+            })?
+            .expect("CreateTerminalTab")
+        else {
+            panic!("expected Tab");
+        };
+        drop(setup);
+
+        let mut raw_close = UnixStream::connect(&sock_path)?;
+        raw_close.set_read_timeout(Some(CLIENT_IO_TIMEOUT))?;
+        raw_close.set_write_timeout(Some(CLIENT_IO_TIMEOUT))?;
+
+        let mut close_pipe = ClientFrame::Control(ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: None,
+        })
+        .encode_to_vec()?;
+        close_pipe.extend_from_slice(
+            &ClientFrame::Control(ClientControl::Request {
+                id: RequestId::new(2),
+                op: RequestOp::CloseTerminalTab { tab_id: tab.tab_id },
+            })
+            .encode_to_vec()?,
+        );
+        raw_close.write_all(&close_pipe)?;
+        raw_close.shutdown(std::net::Shutdown::Write)?;
+
+        let mut close_reply_bytes = Vec::new();
+        raw_close.read_to_end(&mut close_reply_bytes)?;
+
+        let mut close_dec = WireFrameDecoder::new();
+        close_dec.extend_from_slice(&close_reply_bytes);
+        let mut saw_close_ack = false;
+        while let Some(frame) = close_dec.decode_server_frame()? {
+            if frame
+                == ServerFrame::Control(ServerControl::Response {
+                    id: RequestId::new(2),
+                    result: Ok(ResponseBody::Ack),
+                })
+            {
+                saw_close_ack = true;
+            }
+        }
+        assert!(
+            saw_close_ack,
+            "half-closed client must receive off-thread CloseTerminalTab Ack before EOF"
+        );
+
+        daemon.stop()?;
         fs::remove_dir_all(&root)?;
         Ok(())
     }

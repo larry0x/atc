@@ -2,7 +2,7 @@ use {
     crate::{
         cli::SPEC_JSON_FLAG,
         error::DaemonError,
-        holder_ipc::{FrameDecoder, NonblockingFramedConn},
+        holder_ipc::{FrameDecoder, NonblockingFramedConn, poll_fd_until},
         pty_flow::{
             ClientInputFlow, HolderCommand, HolderEvent, HolderHello, HolderInputFlow,
             MAX_HOLDER_OUTBOUND_EVENT_BYTES, MAX_PTY_INPUT_QUEUE_BYTES, TerminalWindowSize,
@@ -21,7 +21,12 @@ use {
         fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
         poll::{PollFd, PollFlags, PollTimeout, poll},
         pty::{OpenptyResult, openpty},
-        sys::signal::{Signal, killpg},
+        sys::{
+            signal::{Signal, killpg},
+            socket::{
+                AddressFamily, SockFlag, SockType, UnixAddr, connect, getsockopt, socket, sockopt,
+            },
+        },
         unistd::{Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getsid, setsid, tcgetpgrp},
     },
     rustix::{process::ioctl_tiocsctty, termios::tcsetwinsize},
@@ -31,7 +36,7 @@ use {
         fs::{self, OpenOptions},
         io::{BufRead, BufReader, ErrorKind, Write},
         os::{
-            fd::{AsFd, OwnedFd},
+            fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
             unix::{
                 fs::{MetadataExt, PermissionsExt},
                 net::{UnixListener, UnixStream},
@@ -1260,6 +1265,102 @@ pub struct PtyHolderClientParts {
     pub child_exit_code: Option<i32>,
 }
 
+/// Outcome of a non-blocking, deadline-bounded connection attempt to `holders/<tab_id>.sock`.
+pub enum HolderConnectAttempt {
+    /// Connected, peer UID verified, and initial [`HolderHello`] decoded within the deadline.
+    Ready {
+        client: Box<PtyHolderClient>,
+        hello: HolderHello,
+    },
+    /// Connected and peer UID verified, while [`HolderHello`] did not arrive before the deadline
+    /// (for instance when `pty-holder` is `SIGSTOP`ped); retaining this single non-blocking socket
+    /// avoids filling the paused listener's accept queue with repeated probe sockets.
+    AwaitingHello(Box<PtyHolderClient>),
+}
+
+/// Opens a non-blocking, `FD_CLOEXEC` `AF_UNIX` stream connection to `socket_path` bounded by
+/// `deadline`, never blocking in-kernel if a paused peer listener's backlog queue is full.
+fn connect_unix_stream_nonblocking(
+    socket_path: &Path,
+    deadline: Option<Instant>,
+) -> Result<UnixStream, DaemonError> {
+    let unix_addr = UnixAddr::new(socket_path).map_err(|source| DaemonError::PathIo {
+        context: "constructing Unix domain socket address",
+        path: socket_path.to_path_buf(),
+        source: std::io::Error::from_raw_os_error(source as i32),
+    })?;
+
+    loop {
+        let sock: OwnedFd = socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .map_err(|source| DaemonError::Nix {
+            context: "creating non-blocking AF_UNIX client socket",
+            source,
+        })?;
+        set_fd_cloexec(&sock)?;
+        set_fd_nonblocking(&sock)?;
+
+        match connect(sock.as_raw_fd(), &unix_addr) {
+            Ok(()) => return Ok(UnixStream::from(sock)),
+            Err(Errno::EINTR) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(DaemonError::Io {
+                        context: "connecting to pty-holder Unix domain socket",
+                        source: std::io::Error::from(ErrorKind::TimedOut),
+                    });
+                }
+            },
+            Err(Errno::EINPROGRESS) | Err(Errno::EALREADY) => {
+                if !poll_fd_until(sock.as_fd(), PollFlags::POLLOUT, deadline)? {
+                    return Err(DaemonError::Io {
+                        context: "connecting to pty-holder Unix domain socket",
+                        source: std::io::Error::from(ErrorKind::TimedOut),
+                    });
+                }
+                let so_err =
+                    getsockopt(&sock, sockopt::SocketError).map_err(|source| DaemonError::Nix {
+                        context: "reading SO_ERROR after non-blocking AF_UNIX connect",
+                        source,
+                    })?;
+                if so_err == 0 {
+                    return Ok(UnixStream::from(sock));
+                }
+                return Err(DaemonError::PathIo {
+                    context: "connecting to pty-holder Unix domain socket",
+                    path: socket_path.to_path_buf(),
+                    source: std::io::Error::from_raw_os_error(so_err),
+                });
+            },
+            Err(Errno::EAGAIN) => {
+                let now = Instant::now();
+                let sleep_dur = match deadline {
+                    Some(dl) if now >= dl => {
+                        return Err(DaemonError::Io {
+                            context: "connecting to pty-holder Unix domain socket (listen backlog saturated)",
+                            source: std::io::Error::from(ErrorKind::TimedOut),
+                        });
+                    },
+                    Some(dl) => dl.duration_since(now).min(Duration::from_millis(10)),
+                    None => Duration::from_millis(10),
+                };
+                drop(sock);
+                std::thread::sleep(sleep_dur);
+            },
+            Err(errno) => {
+                return Err(DaemonError::PathIo {
+                    context: "connecting to pty-holder Unix domain socket",
+                    path: socket_path.to_path_buf(),
+                    source: std::io::Error::from_raw_os_error(errno as i32),
+                });
+            },
+        }
+    }
+}
+
 /// Client connection used by `atcd serve` (and integration tests) to control and stream a `pty-holder`.
 pub struct PtyHolderClient {
     conn: NonblockingFramedConn,
@@ -1271,17 +1372,30 @@ pub struct PtyHolderClient {
 }
 
 impl PtyHolderClient {
-    /// Connects to `holders/<tab_id>.sock`, verifies peer effective UID matches `geteuid()`,
-    /// configures `O_NONBLOCK`, and reads the initial [`HolderHello`] frame.
+    /// Connects to `holders/<tab_id>.sock` non-blockingly under a single end-to-end `io_timeout`,
+    /// verifies peer effective UID matches `geteuid()`, and reads the initial [`HolderHello`] frame.
     pub fn connect(
         socket_path: &Path,
         io_timeout: Option<Duration>,
     ) -> Result<(Self, HolderHello), DaemonError> {
-        let stream = UnixStream::connect(socket_path).map_err(|source| DaemonError::PathIo {
-            context: "connecting to pty-holder Unix domain socket",
-            path: socket_path.to_path_buf(),
-            source,
-        })?;
+        match Self::connect_or_pending(socket_path, io_timeout)? {
+            HolderConnectAttempt::Ready { client, hello } => Ok((*client, hello)),
+            HolderConnectAttempt::AwaitingHello(_) => Err(DaemonError::Io {
+                context: "reading HolderEvent from pty-holder socket",
+                source: std::io::Error::from(ErrorKind::TimedOut),
+            }),
+        }
+    }
+
+    /// Performs a non-blocking, deadline-bounded connect and [`HolderHello`] probe, returning
+    /// [`HolderConnectAttempt::AwaitingHello`] if `connect(2)` succeeded and only [`HolderHello`]
+    /// timed out so callers can retain the single open socket without queueing extra connections.
+    pub fn connect_or_pending(
+        socket_path: &Path,
+        io_timeout: Option<Duration>,
+    ) -> Result<HolderConnectAttempt, DaemonError> {
+        let deadline = io_timeout.map(|d| Instant::now() + d);
+        let stream = connect_unix_stream_nonblocking(socket_path, deadline)?;
         let _ = verify_unix_peer_uid(&stream)?;
         let conn = NonblockingFramedConn::new(stream, MAX_CLIENT_OUT_BUF_BYTES)?;
 
@@ -1297,24 +1411,71 @@ impl PtyHolderClient {
             input_queue_capacity: u32::try_from(MAX_PTY_INPUT_QUEUE_BYTES).unwrap_or(u32::MAX),
             input_queue_available: 0,
         };
-        let mut client = Self {
+        let mut client = Box::new(Self {
             conn,
             io_timeout,
             pending_events: VecDeque::new(),
             pending_event_bytes: 0,
             input_flow: ClientInputFlow::from_hello(&placeholder_hello),
             child_exit_code: None,
-        };
-        match client.read_next_event()? {
-            Some(HolderEvent::Hello(hello)) => Ok((client, hello)),
-            Some(other) => Err(DaemonError::HolderProtocol {
-                context: "reading initial HolderHello",
-                detail: format!("expected HolderEvent::Hello, received {other:?}"),
-            }),
-            None => Err(DaemonError::HolderProtocol {
-                context: "reading initial HolderHello",
-                detail: "pty-holder closed connection before sending HolderHello".to_owned(),
-            }),
+        });
+
+        loop {
+            if let Some(hello) = client.try_poll_initial_hello_nonblocking()? {
+                return Ok(HolderConnectAttempt::Ready { client, hello });
+            }
+            if !client.conn.poll_until(PollFlags::POLLIN, deadline)? {
+                return Ok(HolderConnectAttempt::AwaitingHello(client));
+            }
+        }
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.conn.as_fd()
+    }
+
+    /// Non-blockingly reads and decodes the initial [`HolderHello`] frame if ready on the socket.
+    pub fn try_poll_initial_hello_nonblocking(
+        &mut self,
+    ) -> Result<Option<HolderHello>, DaemonError> {
+        loop {
+            self.drain_decoded_wire_events()?;
+            if let Some(event) = self.pop_pending_event() {
+                return match event {
+                    HolderEvent::Hello(hello) => Ok(Some(hello)),
+                    other => Err(DaemonError::HolderProtocol {
+                        context: "reading initial HolderHello",
+                        detail: format!("expected HolderEvent::Hello, received {other:?}"),
+                    }),
+                };
+            }
+            if self.conn.is_read_closed() {
+                return Err(DaemonError::HolderProtocol {
+                    context: "reading initial HolderHello",
+                    detail: "pty-holder closed connection before sending HolderHello".to_owned(),
+                });
+            }
+            let outcome = self.conn.read_available_chunks(1)?;
+            if outcome.chunks_read == 0 {
+                self.drain_decoded_wire_events()?;
+                if let Some(event) = self.pop_pending_event() {
+                    return match event {
+                        HolderEvent::Hello(hello) => Ok(Some(hello)),
+                        other => Err(DaemonError::HolderProtocol {
+                            context: "reading initial HolderHello",
+                            detail: format!("expected HolderEvent::Hello, received {other:?}"),
+                        }),
+                    };
+                }
+                if self.conn.is_read_closed() {
+                    return Err(DaemonError::HolderProtocol {
+                        context: "reading initial HolderHello",
+                        detail: "pty-holder closed connection before sending HolderHello"
+                            .to_owned(),
+                    });
+                }
+                return Ok(None);
+            }
         }
     }
 
@@ -2863,6 +3024,54 @@ mod tests {
         drop(client);
 
         assert!(holder_child.wait()?.success());
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nonblocking_connect_with_saturated_listener_backlog_returns_within_timeout()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/atc-ph-bklg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let sock_path = root.join("saturated.sock");
+
+        let listener = bind_private_unix_listener(&sock_path)?;
+        let addr = UnixAddr::new(&sock_path)?;
+        let mut queued_peers = Vec::new();
+
+        // Fill the non-accepting listener's kernel accept queue until non-blocking `connect` rejects.
+        for _ in 0..8_192 {
+            let fd = socket(
+                AddressFamily::Unix,
+                SockType::Stream,
+                SockFlag::empty(),
+                None,
+            )?;
+            set_fd_cloexec(&fd)?;
+            set_fd_nonblocking(&fd)?;
+            match connect(fd.as_raw_fd(), &addr) {
+                Ok(()) => queued_peers.push(fd),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !queued_peers.is_empty(),
+            "expected at least one connection queued before saturating listener backlog"
+        );
+
+        let start = Instant::now();
+        let outcome = PtyHolderClient::connect(&sock_path, Some(Duration::from_millis(80)));
+        let elapsed = start.elapsed();
+        assert!(outcome.is_err());
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "PtyHolderClient::connect must bound saturated-backlog connect by io_timeout, took {elapsed:?}"
+        );
+
+        drop(queued_peers);
+        drop(listener);
         fs::remove_dir_all(&root)?;
         Ok(())
     }

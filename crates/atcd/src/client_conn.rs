@@ -40,6 +40,9 @@ const CLIENT_READ_SCRATCH_LEN: usize = 16 * 1_024;
 /// cleanly half-closed its write side (`shutdown(Shutdown::Write)`).
 const HALF_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Upper safety bound (`30` seconds) for a half-closed client awaiting off-thread RPC execution.
+const MAX_HALF_CLOSE_ASYNC_WAIT: Duration = Duration::from_secs(30);
+
 /// Underlying verified non-blocking socket of a connected `atc` client.
 #[derive(Debug)]
 pub enum ClientTransport {
@@ -115,16 +118,19 @@ pub struct ClientConnection {
     transport: ClientTransport,
     phase: HandshakePhase,
     decoder: FrameDecoder,
+    decoder_may_have_complete_frame: bool,
     control_queue: VecDeque<Vec<u8>>,
     control_queued_bytes: usize,
     out_buf: VecDeque<u8>,
     subscriptions: BTreeMap<TabId, TerminalSubscription>,
     rr_last_tab: Option<TabId>,
     blocked_on_input_tabs: BTreeSet<TabId>,
+    pending_async_requests: usize,
     read_closed: bool,
     write_broken: bool,
     protocol_error: bool,
     half_close_deadline: Option<Instant>,
+    half_close_max_deadline: Option<Instant>,
 }
 
 impl ClientConnection {
@@ -133,16 +139,19 @@ impl ClientConnection {
             transport,
             phase: HandshakePhase::AwaitingHello,
             decoder: FrameDecoder::new(),
+            decoder_may_have_complete_frame: false,
             control_queue: VecDeque::new(),
             control_queued_bytes: 0,
             out_buf: VecDeque::new(),
             subscriptions: BTreeMap::new(),
             rr_last_tab: None,
             blocked_on_input_tabs: BTreeSet::new(),
+            pending_async_requests: 0,
             read_closed: false,
             write_broken: false,
             protocol_error: false,
             half_close_deadline: None,
+            half_close_max_deadline: None,
         }
     }
 
@@ -184,16 +193,31 @@ impl ClientConnection {
         self.blocked_on_input_tabs.remove(&tab_id)
     }
 
-    /// Returns `true` when unconsumed bytes already sit in `decoder` while the client is not paused,
-    /// requiring an immediate decode pass without waiting for a fresh OS `POLLIN` readiness edge.
-    pub fn has_unpaused_buffered_input(&self) -> bool {
-        !self.protocol_error
-            && !self.write_broken
-            && !self.is_input_backpressured()
-            && self.decoder.buffered_len() > 0
+    pub fn increment_pending_async_requests(&mut self) {
+        self.pending_async_requests = self.pending_async_requests.saturating_add(1);
     }
 
-    #[cfg(test)]
+    pub fn decrement_pending_async_requests(&mut self, now: Instant) {
+        self.pending_async_requests = self.pending_async_requests.saturating_sub(1);
+        if self.read_closed {
+            self.half_close_deadline = Some(now + HALF_CLOSE_FLUSH_TIMEOUT);
+        }
+    }
+
+    /// Returns `true` solely when bytes left in `decoder` after a completed frame have not yet
+    /// been tested for another complete frame (for example across per-turn frame budgets or after
+    /// per-tab input backpressure clears).
+    ///
+    /// Incomplete partial frames that already returned `Ok(None)` from `FrameDecoder` clear this
+    /// flag immediately so `poll(2)` sleeps until new socket bytes arrive.
+    pub fn needs_immediate_decode_poll(&self) -> bool {
+        !self.protocol_error
+            && !self.write_broken
+            && !self.read_closed
+            && !self.is_input_backpressured()
+            && self.decoder_may_have_complete_frame
+    }
+
     pub const fn is_read_closed(&self) -> bool {
         self.read_closed
     }
@@ -224,6 +248,15 @@ impl ClientConnection {
             return true;
         }
         if self.read_closed {
+            if self
+                .half_close_max_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                return true;
+            }
+            if self.pending_async_requests > 0 {
+                return false;
+            }
             if self.out_buf.is_empty() && self.control_queue.is_empty() {
                 return true;
             }
@@ -313,15 +346,21 @@ impl ClientConnection {
     /// per-tab input backpressure, subsequent frames stay untouched in `decoder` and the OS socket
     /// receive buffer with zero dropped bytes.
     pub fn poll_next_frame(&mut self, remaining_read_chunks: &mut usize) -> Option<ClientFrame> {
-        if self.protocol_error || self.is_input_backpressured() {
+        if self.protocol_error || self.write_broken || self.is_input_backpressured() {
             return None;
         }
 
         match self.decoder.decode_client_frame() {
-            Ok(Some(frame)) => return Some(frame),
-            Ok(None) => {},
+            Ok(Some(frame)) => {
+                self.decoder_may_have_complete_frame = self.decoder.buffered_len() > 0;
+                return Some(frame);
+            },
+            Ok(None) => {
+                self.decoder_may_have_complete_frame = false;
+            },
             Err(_) => {
                 self.protocol_error = true;
+                self.decoder_may_have_complete_frame = false;
                 return None;
             },
         }
@@ -331,13 +370,16 @@ impl ClientConnection {
             match self.transport.read(&mut scratch) {
                 Ok(0) => {
                     self.read_closed = true;
+                    self.decoder_may_have_complete_frame = false;
                     self.subscriptions.clear();
                     self.rr_last_tab = None;
                     self.blocked_on_input_tabs.clear();
                     if self.decoder.buffered_len() > 0 {
                         self.protocol_error = true;
                     } else {
-                        self.half_close_deadline = Some(Instant::now() + HALF_CLOSE_FLUSH_TIMEOUT);
+                        let now = Instant::now();
+                        self.half_close_deadline = Some(now + HALF_CLOSE_FLUSH_TIMEOUT);
+                        self.half_close_max_deadline = Some(now + MAX_HALF_CLOSE_ASYNC_WAIT);
                     }
                     return None;
                 },
@@ -345,8 +387,12 @@ impl ClientConnection {
                     *remaining_read_chunks -= 1;
                     self.decoder.extend_from_slice(&scratch[..n]);
                     match self.decoder.decode_client_frame() {
-                        Ok(Some(frame)) => return Some(frame),
+                        Ok(Some(frame)) => {
+                            self.decoder_may_have_complete_frame = self.decoder.buffered_len() > 0;
+                            return Some(frame);
+                        },
                         Ok(None) => {
+                            self.decoder_may_have_complete_frame = false;
                             if self.decoder.buffered_len()
                                 > MAX_FRAME_PAYLOAD_LEN + FRAME_HEADER_LEN + CLIENT_READ_SCRATCH_LEN
                             {
@@ -356,6 +402,7 @@ impl ClientConnection {
                         },
                         Err(_) => {
                             self.protocol_error = true;
+                            self.decoder_may_have_complete_frame = false;
                             return None;
                         },
                     }
@@ -365,6 +412,7 @@ impl ClientConnection {
                 Err(_) => {
                     self.read_closed = true;
                     self.write_broken = true;
+                    self.decoder_may_have_complete_frame = false;
                     return None;
                 },
             }
@@ -582,6 +630,124 @@ mod tests {
         assert_eq!(conn.poll_next_frame(&mut rem_chunks), None);
         assert!(conn.is_read_closed());
         assert!(!conn.protocol_error);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_frames_clear_immediate_decode_flag_while_buffered_second_frame_retains_it()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_sock, mut client_sock) = UnixStream::pair()?;
+        let mut conn = ClientConnection::new(ClientTransport::new_unix(server_sock)?);
+
+        let hello_wire = ClientFrame::Control(atc_protocol::ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: None,
+        })
+        .encode_to_vec()?;
+        let snap_wire = ClientFrame::Control(atc_protocol::ClientControl::Request {
+            id: RequestId::new(1),
+            op: atc_protocol::RequestOp::GetSnapshot,
+        })
+        .encode_to_vec()?;
+
+        // 1. Send only 3 bytes of the 5-byte frame header: must NOT trigger a zero-timeout spin.
+        client_sock.write_all(&hello_wire[..3])?;
+        let mut rem_chunks = 8_usize;
+        assert_eq!(conn.poll_next_frame(&mut rem_chunks), None);
+        assert!(
+            !conn.needs_immediate_decode_poll(),
+            "3-byte partial header must not request immediate zero-timeout poll"
+        );
+
+        // 2. Send header + half payload: still incomplete, must NOT request immediate poll.
+        let mid = 5 + (hello_wire.len() - 5) / 2;
+        client_sock.write_all(&hello_wire[3..mid])?;
+        let mut rem_chunks = 8_usize;
+        assert_eq!(conn.poll_next_frame(&mut rem_chunks), None);
+        assert!(
+            !conn.needs_immediate_decode_poll(),
+            "partial frame payload must not request immediate zero-timeout poll"
+        );
+
+        // 3. Complete frame 1 and append complete frame 2 in a single socket write.
+        let mut combined = Vec::from(&hello_wire[mid..]);
+        combined.extend_from_slice(&snap_wire);
+        client_sock.write_all(&combined)?;
+
+        let mut rem_chunks = 8_usize;
+        assert!(conn.poll_next_frame(&mut rem_chunks).is_some());
+        assert!(
+            conn.needs_immediate_decode_poll(),
+            "unconsumed bytes after frame 1 must request immediate decode pass"
+        );
+
+        // While paused on input backpressure, immediate poll is suppressed; once unpaused, restored!
+        let tab_id = TabId::from_bytes([0x11; 16]);
+        conn.add_input_backpressure(tab_id);
+        assert!(!conn.needs_immediate_decode_poll());
+        assert!(conn.remove_input_backpressure(tab_id));
+        assert!(conn.needs_immediate_decode_poll());
+
+        // Decoding frame 2 drains `decoder`, clearing `needs_immediate_decode_poll`.
+        assert!(conn.poll_next_frame(&mut rem_chunks).is_some());
+        assert!(!conn.needs_immediate_decode_poll());
+        Ok(())
+    }
+
+    #[test]
+    fn half_closed_client_waits_for_pending_async_requests_before_closing()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_sock, mut client_sock) = UnixStream::pair()?;
+        let mut conn = ClientConnection::new(ClientTransport::new_unix(server_sock)?);
+
+        let hello_wire = ClientFrame::Control(atc_protocol::ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: None,
+        })
+        .encode_to_vec()?;
+        let req_wire = ClientFrame::Control(atc_protocol::ClientControl::Request {
+            id: RequestId::new(9),
+            op: atc_protocol::RequestOp::ListHarnesses,
+        })
+        .encode_to_vec()?;
+
+        client_sock.write_all(&hello_wire)?;
+        client_sock.write_all(&req_wire)?;
+        client_sock.shutdown(std::net::Shutdown::Write)?;
+
+        let mut rem = 8_usize;
+        assert!(conn.poll_next_frame(&mut rem).is_some());
+        conn.complete_handshake();
+        conn.enqueue_control(&ServerControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            machine_name: atc_protocol::MachineName::try_new("m1")?,
+            boot_id: "b1".to_owned(),
+        })?;
+
+        assert!(conn.poll_next_frame(&mut rem).is_some());
+        conn.increment_pending_async_requests();
+
+        // Hit EOF (`read_closed = true`) and flush `Hello` so `out_buf` and `control_queue` are empty.
+        assert_eq!(conn.poll_next_frame(&mut rem), None);
+        assert!(conn.is_read_closed());
+        let _ = conn.pump_outbound(|_, _| {});
+        assert!(
+            !conn.should_close(Instant::now()),
+            "half-closed client must stay open while off-thread RPC response is pending"
+        );
+
+        // Once the off-thread RPC finishes and enqueues its response, flush it before closing.
+        let finish_now = Instant::now();
+        conn.decrement_pending_async_requests(finish_now);
+        conn.enqueue_control(&ServerControl::Response {
+            id: RequestId::new(9),
+            result: Ok(ResponseBody::Harnesses {
+                harnesses: Vec::new(),
+            }),
+        })?;
+        assert!(!conn.should_close(finish_now));
+        let _ = conn.pump_outbound(|_, _| {});
+        assert!(conn.should_close(Instant::now()));
         Ok(())
     }
 }

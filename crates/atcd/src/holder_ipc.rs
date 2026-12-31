@@ -381,41 +381,50 @@ impl NonblockingFramedConn {
         flags: PollFlags,
         deadline: Option<Instant>,
     ) -> Result<bool, DaemonError> {
-        loop {
-            let timeout = match deadline {
-                None => PollTimeout::NONE,
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Ok(false);
-                    }
-                    let rem = dl.duration_since(now);
-                    let ms = rem.as_millis().clamp(1, MAX_POLL_SLICE_MS) as u16;
-                    PollTimeout::from(ms)
-                },
-            };
-            let mut pfd = [PollFd::new(self.stream.as_fd(), flags)];
-            match poll(&mut pfd, timeout) {
-                Ok(0) => {
-                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        return Ok(false);
-                    }
-                },
-                Ok(_) => return Ok(true),
-                Err(Errno::EINTR) => continue,
-                Err(source) => {
-                    return Err(DaemonError::Nix {
-                        context: "polling holder IPC socket",
-                        source,
-                    });
-                },
-            }
-        }
+        poll_fd_until(self.stream.as_fd(), flags, deadline)
     }
 
     /// Decomposes the connection into `(stream, decoder, out_buf)`.
     pub fn into_parts(self) -> (UnixStream, FrameDecoder, VecDeque<u8>) {
         (self.stream, self.decoder, self.out_buf)
+    }
+}
+
+/// Polls `flags` on `fd` until ready (`Ok(true)`) or `deadline` elapses (`Ok(false)`).
+pub fn poll_fd_until(
+    fd: BorrowedFd<'_>,
+    flags: PollFlags,
+    deadline: Option<Instant>,
+) -> Result<bool, DaemonError> {
+    loop {
+        let timeout = match deadline {
+            None => PollTimeout::NONE,
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(false);
+                }
+                let rem = dl.duration_since(now);
+                let ms = rem.as_millis().clamp(1, MAX_POLL_SLICE_MS) as u16;
+                PollTimeout::from(ms)
+            },
+        };
+        let mut pfd = [PollFd::new(fd, flags)];
+        match poll(&mut pfd, timeout) {
+            Ok(0) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Ok(false);
+                }
+            },
+            Ok(_) => return Ok(true),
+            Err(Errno::EINTR) => continue,
+            Err(source) => {
+                return Err(DaemonError::Nix {
+                    context: "polling holder IPC socket",
+                    source,
+                });
+            },
+        }
     }
 }
 
