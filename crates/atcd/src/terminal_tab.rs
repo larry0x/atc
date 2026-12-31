@@ -58,6 +58,17 @@ const HOLDER_FALLBACK_SIGNAL_WAIT: Duration = Duration::from_millis(250);
 const HOLDER_CLOSE_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const ORPHAN_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Monotonic per-tab attachment generation identifier so stale asynchronous `RingLog` refill
+/// completions from an earlier attachment cannot corrupt a freshly reattached subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AttachmentId(u64);
+
+impl AttachmentId {
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 /// Single-map algebraic lifecycle phase of a Terminal tab inside `DaemonServer`.
 pub enum TerminalTabPhase {
     /// Detached `pty-holder` spawn and initial handshake are in flight; no SQLite row exists yet.
@@ -67,6 +78,10 @@ pub enum TerminalTabPhase {
     /// `CloseTerminalTab` teardown (`SIGCONT`, `Shutdown`, fallback escalation, artifact removal)
     /// is in flight; SQLite row remains until teardown completes.
     Closing(ClosingTerminalTab),
+    /// Holder termination and on-disk artifact cleanup already finished, but deleting the SQLite
+    /// `tabs` row failed; preserved so retrying `CloseTerminalTab` retries only the SQLite delete
+    /// and unblocks `CloseWorkspace`.
+    AwaitingDbDelete { workspace_id: WorkspaceId },
 }
 
 /// Metadata tracked while a `CreateTerminalTab` spawn task is running.
@@ -114,6 +129,7 @@ pub struct CloseHolderPlan {
 }
 
 struct ClientTerminalAttachment {
+    attachment_id: AttachmentId,
     subscription: TerminalSubscription,
     refill_in_flight: bool,
 }
@@ -140,6 +156,7 @@ pub struct ActiveTerminalTab {
     queued_input_bytes: usize,
     queued_input_frames: usize,
     paused_input_acks: Vec<oneshot::Sender<()>>,
+    next_attachment_id: u64,
     attachments: HashMap<ClientId, ClientTerminalAttachment>,
 }
 
@@ -175,6 +192,7 @@ impl ActiveTerminalTab {
             queued_input_bytes: 0,
             queued_input_frames: 0,
             paused_input_acks: Vec::new(),
+            next_attachment_id: 1,
             attachments: HashMap::new(),
         }
     }
@@ -210,6 +228,7 @@ impl ActiveTerminalTab {
             queued_input_bytes: 0,
             queued_input_frames: 0,
             paused_input_acks: Vec::new(),
+            next_attachment_id: 1,
             attachments: HashMap::new(),
         }
     }
@@ -334,6 +353,8 @@ impl ActiveTerminalTab {
         client_id: ClientId,
         attach_config: TerminalAttachConfig,
     ) -> u64 {
+        let attachment_id = AttachmentId(self.next_attachment_id);
+        self.next_attachment_id = self.next_attachment_id.saturating_add(1);
         let subscription = TerminalSubscription::new(
             attach_config,
             self.ring_start_offset,
@@ -342,6 +363,7 @@ impl ActiveTerminalTab {
         );
         self.attachments
             .insert(client_id, ClientTerminalAttachment {
+                attachment_id,
                 subscription,
                 refill_in_flight: false,
             });
@@ -370,12 +392,13 @@ impl ActiveTerminalTab {
             .and_then(|att| att.subscription.pop_next_output_chunk())
     }
 
-    /// Claims a due `RingLog` spill refill for `client_id`, returning `(from_offset, max_bytes)`.
+    /// Claims a due `RingLog` spill refill for `client_id`, returning
+    /// `(attachment_id, from_offset, max_bytes)`.
     pub fn take_due_spill_refill(
         &mut self,
         client_id: ClientId,
         now: Instant,
-    ) -> Option<(u64, usize)> {
+    ) -> Option<(AttachmentId, u64, usize)> {
         let att = self.attachments.get_mut(&client_id)?;
         if att.refill_in_flight {
             return None;
@@ -386,19 +409,28 @@ impl ActiveTerminalTab {
             return None;
         }
         att.refill_in_flight = true;
-        Some((from_offset, max_bytes))
+        Some((att.attachment_id, from_offset, max_bytes))
     }
 
     /// Completes an asynchronous `RingLog` spill refill for `client_id`.
+    ///
+    /// Ignores completions whose `attachment_id` does not match the client's current attachment
+    /// (preventing a stale refill from an earlier detach/reattach generation from clearing
+    /// `refill_in_flight` or skipping the beginning of the new replay). Returns `true` when the
+    /// completion matched the active attachment.
     pub fn complete_spill_refill(
         &mut self,
         client_id: ClientId,
+        attachment_id: AttachmentId,
         result: Result<RetainedScrollback, DaemonError>,
         now: Instant,
-    ) {
+    ) -> bool {
         let Some(att) = self.attachments.get_mut(&client_id) else {
-            return;
+            return false;
         };
+        if att.attachment_id != attachment_id {
+            return false;
+        }
         att.refill_in_flight = false;
         match result {
             Ok(retained) => {
@@ -419,6 +451,7 @@ impl ActiveTerminalTab {
                 att.subscription.record_spill_read_error(now);
             },
         }
+        true
     }
 
     pub fn earliest_backoff_deadline(&self) -> Option<Instant> {
@@ -1141,6 +1174,7 @@ pub async fn sweep_same_boot_orphans(
         }
     }
 
+    let mut preserved_orphan_tabs: HashSet<TabId> = HashSet::new();
     for (tab_id, sock_path) in orphan_sockets {
         let scrollback_dir = paths.tab_scrollback_dir(tab_id);
         let maybe_connected =
@@ -1160,8 +1194,23 @@ pub async fn sweep_same_boot_orphans(
                 )
                 .await;
             },
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(err)) if is_confirmed_dead_connect_error(&err) => {
                 remove_file_if_not_symlink(&sock_path);
+            },
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    %tab_id,
+                    %err,
+                    "preserving orphan holder socket and scrollback after non-confirmed-dead error"
+                );
+                preserved_orphan_tabs.insert(tab_id);
+            },
+            Err(_) => {
+                tracing::debug!(
+                    %tab_id,
+                    "preserving orphan holder socket and scrollback after handshake timeout"
+                );
+                preserved_orphan_tabs.insert(tab_id);
             },
         }
     }
@@ -1175,7 +1224,7 @@ pub async fn sweep_same_boot_orphans(
             let Ok(tab_id) = TabId::try_new(&file_name) else {
                 continue;
             };
-            if known_tabs.contains(&tab_id) {
+            if known_tabs.contains(&tab_id) || preserved_orphan_tabs.contains(&tab_id) {
                 continue;
             }
             remove_dir_all_if_not_symlink(&path);
@@ -1506,5 +1555,69 @@ mod tests {
         assert_eq!(frames, VecDeque::from([15, 5]));
         assert_eq!(consume_input_frame_accounting(&mut frames, 20), 2);
         assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn stale_refill_completion_from_prior_attachment_does_not_skip_new_replay_or_clear_in_flight() {
+        let tab_id = TabId::from_bytes([0xaa; 16]);
+        let ws_id = WorkspaceId::from_bytes([0xbb; 16]);
+        let (sup_tx, _sup_rx) = mpsc::unbounded_channel();
+        let mut tab = ActiveTerminalTab::new_disconnected(
+            tab_id,
+            ws_id,
+            PathBuf::from("/tmp/scrollback"),
+            PathBuf::from("/tmp/holder.sock"),
+            "Terminal".to_owned(),
+            None,
+            0,
+            100,
+            sup_tx,
+        );
+
+        let cid = ClientId::new(7);
+        let now = Instant::now();
+        let _ = tab.attach_client(cid, TerminalAttachConfig::default());
+        let (att_id_1, off_1, _) = tab
+            .take_due_spill_refill(cid, now)
+            .expect("first attachment refill due");
+        assert_eq!(off_1, 0);
+
+        // Detach and reattach while `att_id_1`'s async refill is still in flight.
+        tab.detach_client(cid);
+        let _ = tab.attach_client(cid, TerminalAttachConfig::default());
+        let (att_id_2, off_2, _) = tab
+            .take_due_spill_refill(cid, now)
+            .expect("second attachment refill due");
+        assert_ne!(att_id_1, att_id_2);
+        assert_eq!(off_2, 0);
+
+        // Stale completion from `att_id_1` at later offset `60` MUST be rejected without clearing
+        // `refill_in_flight` or advancing `att_id_2`'s subscription past `0..60`.
+        let stale = RetainedScrollback {
+            start_offset: 60,
+            end_offset: 100,
+            bytes: vec![b'Z'; 40],
+        };
+        assert!(!tab.complete_spill_refill(cid, att_id_1, Ok(stale), now));
+        assert_eq!(
+            tab.take_due_spill_refill(cid, now),
+            None,
+            "stale completion must not clear refill_in_flight for att_id_2"
+        );
+        assert_eq!(tab.pop_next_output_chunk(cid), None);
+
+        // Genuine completion for `att_id_2` starting at offset `0` delivers all 100 bytes intact.
+        let full_payload: Vec<u8> = (0_u8..100).map(|i| b'a' + (i % 26)).collect();
+        let fresh = RetainedScrollback {
+            start_offset: 0,
+            end_offset: 100,
+            bytes: full_payload.clone(),
+        };
+        assert!(tab.complete_spill_refill(cid, att_id_2, Ok(fresh), now));
+        let chunk = tab
+            .pop_next_output_chunk(cid)
+            .expect("fresh completion must deliver full replay from offset 0");
+        assert_eq!(chunk.stream_offset, 0);
+        assert_eq!(chunk.data, full_payload);
     }
 }

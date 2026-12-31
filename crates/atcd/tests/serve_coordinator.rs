@@ -1847,10 +1847,10 @@ async fn terminal_sigstop_paused_holder_survives_restart_reattaches_sanitized_an
     }
     let tab_id = tab_id.expect("tab created");
 
-    // Avoid `!` in interactive `/bin/sh -m` (bash 3.2 history expansion): use `until [ -f ... ]`
-    // and let the background job print its own `$$` directly.
+    // Disable TTY echo and avoid `!` in interactive `/bin/sh -m` (bash 3.2 history expansion)
+    // so echoed command characters can never interleave into `\nBGPID=...:END` output markers.
     let cmd = format!(
-        "/bin/sh -c 'trap \"\" HUP; k=BGPID; printf \"\\n%s=%s:END\\n\" \"$k\" \"$$\"; while :; do sleep 1; done' &\n/bin/sh -c 'until [ -f \"{}\" ]; do sleep 0.02; done; printf \"\\033[6nOFFLINE_SANITIZED_OK\\n\"; : > \"{}\"' &\nk=SHPID; printf '\\n%s=%s:END\\n' \"$k\" \"$$\"\n",
+        "stty -echo\n/bin/sh -c 'trap \"\" HUP; k=BGPID; printf \"\\n%s=%s:END\\n\" \"$k\" \"$$\"; while :; do sleep 1; done' &\n/bin/sh -c 'until [ -f \"{}\" ]; do sleep 0.02; done; printf \"\\033[6nOFFLINE_SANITIZED_OK\\n\"; : > \"{}\"' &\nk=SHPID; printf '\\n%s=%s:END\\n' \"$k\" \"$$\"\n",
         trigger_file.display(),
         offline_done_file.display(),
     );
@@ -2351,6 +2351,368 @@ async fn terminal_same_boot_restart_dead_pruning_orphan_sweep_and_simulated_rebo
     })
     .await?;
 
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn orphan_sweep_preserves_paused_live_orphan_and_cleans_up_after_sigcont()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("orphan-paused")?;
+    let home = root.join("home");
+    let ws_dir = home.join("ws");
+    fs::create_dir_all(&ws_dir)?;
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+    paths.ensure_state_dirs()?;
+
+    let orphan_id = TabId::from_bytes([0xcc; 16]);
+    let spec = PtyHolderLaunchSpec {
+        tab_id: orphan_id,
+        workspace_dir: ws_dir,
+        holder_socket_path: paths.holder_socket_path(orphan_id),
+        scrollback_dir: paths.tab_scrollback_dir(orphan_id),
+        initial_size: TerminalWindowSize::default(),
+        shell: sh_shell_override(&[]),
+        max_segment_payload_len: 65_536,
+        shutdown_grace_ms: 300,
+    };
+    let mut spawned = spawn_pty_holder(atcd_bin(), &spec)?;
+    let holder_pid = spawned.holder_pid.as_raw();
+
+    // Pause the live orphan with SIGSTOP so the 200-ms orphan sweep times out.
+    kill(Pid::from_raw(holder_pid), Signal::SIGSTOP)?;
+    assert!(wait_until_pid_stopped(holder_pid, Duration::from_secs(2)).await);
+
+    atcd::terminal_tab::sweep_same_boot_orphans(
+        &paths,
+        &std::collections::HashSet::new(),
+        Duration::from_millis(300),
+    )
+    .await;
+
+    // Socket and scrollback MUST remain intact so a later sweep can still reach and terminate it.
+    assert!(
+        paths.holder_socket_path(orphan_id).exists(),
+        "paused live orphan socket must not be unlinked on timeout"
+    );
+    assert!(
+        paths.tab_scrollback_dir(orphan_id).exists(),
+        "paused live orphan scrollback must not be deleted on timeout"
+    );
+
+    // Resume with SIGCONT and sweep again: now the orphan is terminated and cleaned up cleanly.
+    kill(Pid::from_raw(holder_pid), Signal::SIGCONT)?;
+    atcd::terminal_tab::sweep_same_boot_orphans(
+        &paths,
+        &std::collections::HashSet::new(),
+        Duration::from_millis(300),
+    )
+    .await;
+
+    let _ = tokio::task::spawn_blocking(move || spawned.child.wait()).await?;
+    assert!(wait_for_process_exit(holder_pid, Duration::from_secs(3)).await);
+    assert!(!paths.holder_socket_path(orphan_id).exists());
+    assert!(!paths.tab_scrollback_dir(orphan_id).exists());
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_terminates_multiple_concurrent_in_flight_creates_with_sighup_jobs_in_parallel()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("shutdown-creates")?;
+    let home = root.join("home");
+    fs::create_dir_all(&home)?;
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+
+    let started_dir = root.join("started");
+    fs::create_dir_all(&started_dir)?;
+    let release_file = root.join("release.go");
+    let pids_file = root.join("shell.pids");
+
+    // Gate each `pty-holder` launch inside `spawn_blocking` until `release_file` appears.
+    let gated_atcd = root.join("gated-atcd.sh");
+    write_executable_script(
+        &gated_atcd,
+        &format!(
+            "#!/bin/sh\n: > '{}'/\"$$\"\nwhile [ ! -f '{}' ]; do sleep 0.01; done\nexec '{}' \"$@\"\n",
+            started_dir.display(),
+            release_file.display(),
+            atcd_bin().display(),
+        ),
+    )?;
+
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("shutdown-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let mut opts = terminal_serve_options("boot-shutdown-creates", &[])?;
+    opts.atcd_executable_override = Some(gated_atcd);
+    // 1.2s grace per tab: 3 sequential teardowns (> 3.6s) would blow a shared 3s timeout, whereas
+    // parallel cleanup finishes cleanly for all 3 unpersisted holders.
+    opts.terminal_shutdown_grace = Duration::from_millis(1_200);
+    opts.terminal_shell_override = Some(HolderShellCommand::Custom {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_owned(),
+            format!(
+                "trap '' HUP; printf '%s\\n' \"$$\" >> '{}'; while :; do sleep 1; done",
+                pids_file.display()
+            ),
+        ],
+        attach_ctty: true,
+    });
+
+    let server = DaemonServer::bind(paths.clone(), cfg, opts)?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = connect_unix(&sock_path).await?;
+    let (_, mut replica) = client.handshake_and_subscribe(RequestId::new(1)).await?;
+    let ws_id =
+        create_workspace_via_client(&mut client, &mut replica, RequestId::new(2), "create-sd")
+            .await?;
+
+    // Launch 3 concurrent CreateTerminalTab requests that all pause inside `spawn_blocking`.
+    for idx in 0..3_u64 {
+        client
+            .send_control(&ClientControl::Request {
+                id: RequestId::new(10 + idx),
+                op: RequestOp::CreateTerminalTab {
+                    workspace_id: ws_id,
+                    cols: 80,
+                    rows: 24,
+                    pixel_w: 640,
+                    pixel_h: 480,
+                },
+            })
+            .await?;
+    }
+
+    let gate_dl = Instant::now() + Duration::from_secs(3);
+    while fs::read_dir(&started_dir)?.count() < 3 && Instant::now() < gate_dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        fs::read_dir(&started_dir)?.count(),
+        3,
+        "all 3 CreateTerminalTab spawns should be in flight inside spawn_blocking"
+    );
+
+    // Trigger daemon shutdown FIRST, then release the spawn gate so all 3 holders finish starting
+    // during shutdown and must be terminated cleanly in parallel without leaking shells.
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fs::write(&release_file, b"go")?;
+
+    tokio::time::timeout(Duration::from_secs(10), server_task).await???;
+
+    // Zero unpersisted tabs, sockets, scrollback dirs, or surviving SIGHUP-ignoring shells remain.
+    let store = StateStore::open(&paths.state_db_path)?;
+    assert!(store.list_tabs()?.is_empty());
+    assert_eq!(fs::read_dir(&paths.holders_dir)?.count(), 0);
+    assert_eq!(fs::read_dir(&paths.scrollback_dir)?.count(), 0);
+
+    if let Ok(contents) = fs::read_to_string(&pids_file) {
+        for line in contents.lines() {
+            if let Ok(pid) = line.trim().parse::<i32>() {
+                assert!(
+                    wait_for_process_exit(pid, Duration::from_secs(3)).await,
+                    "unpersisted SIGHUP-ignoring shell {pid} leaked past daemon shutdown"
+                );
+            }
+        }
+    }
+
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_terminal_tab_remains_retryable_after_sqlite_delete_failure()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("close-retry")?;
+    let home = root.join("home");
+    fs::create_dir_all(&home)?;
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("retry-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let opts = terminal_serve_options("boot-close-retry", &[])?;
+
+    let server = DaemonServer::bind(paths.clone(), cfg, opts)?;
+    let sock_path = server.bound_unix_socket_path().expect("unix").to_path_buf();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = connect_unix(&sock_path).await?;
+    let (_, mut replica) = client.handshake_and_subscribe(RequestId::new(1)).await?;
+    let ws_id =
+        create_workspace_via_client(&mut client, &mut replica, RequestId::new(2), "retry-ws")
+            .await?;
+
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::CreateTerminalTab {
+                workspace_id: ws_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 640,
+                pixel_h: 480,
+            },
+        })
+        .await?;
+    let mut tab_id = None;
+    let mut saw_evt = false;
+    while tab_id.is_none() || !saw_evt {
+        match client.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+                saw_evt = true;
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Tab(tab)),
+            })) if id == RequestId::new(3) => {
+                tab_id = Some(tab.tab_id);
+            },
+            other => panic!("unexpected frame during CreateTerminalTab: {other:?}"),
+        }
+    }
+    let tab_id = tab_id.expect("tab created");
+
+    // Inject a deterministic transient SQLite failure on `DELETE FROM tabs`.
+    let fault_conn = rusqlite::Connection::open(&paths.state_db_path)?;
+    fault_conn.execute_batch(
+        "CREATE TRIGGER test_fail_tab_delete
+         BEFORE DELETE ON tabs
+         BEGIN
+             SELECT RAISE(ABORT, 'injected sqlite delete failure');
+         END;",
+    )?;
+
+    // First CloseTerminalTab terminates the holder, then hits the injected SQLite failure.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(4),
+            op: RequestOp::CloseTerminalTab { tab_id },
+        })
+        .await?;
+    loop {
+        match client.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Err(err),
+            })) if id == RequestId::new(4) => {
+                assert_eq!(err.code, RpcErrorCode::IoError);
+                break;
+            },
+            Some(ServerFrame::TerminalOutput { .. }) => {},
+            other => panic!("expected IoError from injected SQLite delete failure, got {other:?}"),
+        }
+    }
+
+    // CloseWorkspace is still blocked by the persisted row until CloseTerminalTab is retried.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(5),
+            op: RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+        })
+        .await?;
+    match client.next_control(Duration::from_secs(3)).await? {
+        Some(ServerControl::Response {
+            id,
+            result: Err(err),
+        }) if id == RequestId::new(5) => {
+            assert_eq!(err.code, RpcErrorCode::WorkspaceHasOpenTabs);
+            assert_eq!(err.open_tabs, Some(1));
+        },
+        other => panic!("expected WorkspaceHasOpenTabs before retry, got {other:?}"),
+    }
+
+    // Clear the transient SQLite fault and retry CloseTerminalTab: must succeed (NOT NotFound!)
+    // and unblock CloseWorkspace.
+    fault_conn.execute_batch("DROP TRIGGER test_fail_tab_delete;")?;
+    drop(fault_conn);
+
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(6),
+            op: RequestOp::CloseTerminalTab { tab_id },
+        })
+        .await?;
+    let mut saw_removed = false;
+    let mut saw_ack = false;
+    while !saw_removed || !saw_ack {
+        match client.next_frame(Duration::from_secs(5)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+                if event == (DaemonEvent::TabRemoved { tab_id }) {
+                    saw_removed = true;
+                }
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(6) => {
+                saw_ack = true;
+            },
+            other => panic!("unexpected frame retrying CloseTerminalTab: {other:?}"),
+        }
+    }
+
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(7),
+            op: RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+        })
+        .await?;
+    let mut ws_closed = false;
+    while !ws_closed {
+        match client.next_frame(Duration::from_secs(3)).await? {
+            Some(ServerFrame::Control(ServerControl::Event { seq, event })) => {
+                replica.apply(seq, &event)?;
+            },
+            Some(ServerFrame::Control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            })) if id == RequestId::new(7) => {
+                ws_closed = true;
+            },
+            other => panic!("unexpected frame closing workspace after retry: {other:?}"),
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
     fs::remove_dir_all(&root)?;
     Ok(())
 }

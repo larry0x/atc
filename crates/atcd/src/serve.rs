@@ -29,10 +29,11 @@ use {
         terminal_attach::TerminalAttachConfig,
         terminal_stream::DEFAULT_TERMINAL_TAB_TITLE,
         terminal_tab::{
-            ActiveTerminalTab, ClosingTerminalTab, CreatingTerminalTab, HolderEventEffects,
-            HolderSupervisorEvent, STARTUP_REATTACH_DEADLINE, StartupReattachOutcome,
-            TerminalTabPhase, cleanup_tab_artifacts, reattach_persisted_tabs_in_parallel,
-            spawn_holder_supervisor, sweep_same_boot_orphans, terminate_holder_and_cleanup,
+            ActiveTerminalTab, AttachmentId, ClosingTerminalTab, CreatingTerminalTab,
+            HolderEventEffects, HolderSupervisorEvent, STARTUP_REATTACH_DEADLINE,
+            StartupReattachOutcome, TerminalTabPhase, cleanup_tab_artifacts,
+            reattach_persisted_tabs_in_parallel, spawn_holder_supervisor, sweep_same_boot_orphans,
+            terminate_holder_and_cleanup,
         },
         transport::{
             DaemonInstanceLock, bind_private_unix_listener_under_lock,
@@ -69,7 +70,6 @@ const MAX_CONCURRENT_ASYNC_RPCS: usize = 64;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const SHUTDOWN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CREATE_TAB_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
-const CREATE_TAB_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_TAB_HANDOFF_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Optional runtime overrides for [`DaemonServer::bind`], primarily used for deterministic tests
@@ -165,6 +165,7 @@ enum CoordinatorEvent {
     RingRefillCompleted {
         tab_id: TabId,
         client_id: ClientId,
+        attachment_id: AttachmentId,
         result: Result<RetainedScrollback, DaemonError>,
     },
 }
@@ -463,6 +464,7 @@ impl DaemonServer {
                             &mut next_client_id,
                             &coord_tx,
                             &client_evt_tx,
+                            &shutdown_rx,
                             &rpc_permits,
                             &mut client_tasks,
                             &mut rpc_tasks,
@@ -479,6 +481,7 @@ impl DaemonServer {
                             &mut next_client_id,
                             &coord_tx,
                             &client_evt_tx,
+                            &shutdown_rx,
                             &rpc_permits,
                             &mut client_tasks,
                             &mut rpc_tasks,
@@ -509,18 +512,20 @@ impl DaemonServer {
         rpc_tasks.abort_all();
         ring_refill_tasks.abort_all();
 
-        // 5. Drain in-flight `CreateTerminalTab` spawn tasks cleanly so any holder spawned right
-        //    as shutdown arrived (before SQLite persistence) is terminated instead of orphaned.
+        // 5. Drain ALL in-flight `CreateTerminalTab` spawn tasks cleanly and terminate every
+        //    unpersisted holder in parallel (never aborting mid-cleanup or dropping `Child`
+        //    owners while `pty-holder` / `SIGHUP`-ignoring jobs are still alive).
         let create_drain_grace = self.options.terminal_shutdown_grace;
-        if tokio::time::timeout(CREATE_TAB_SHUTDOWN_DRAIN_TIMEOUT, async {
-            while let Some(res) = create_tab_tasks.join_next().await {
-                if let Ok(CreateTabSpawnResult {
-                    tab_id,
-                    holder_socket_path,
-                    scrollback_dir,
-                    outcome: Ok((spawned, client, hello)),
-                }) = res
-                {
+        let mut unpersisted_cleanup_tasks = JoinSet::new();
+        while let Some(res) = create_tab_tasks.join_next().await {
+            if let Ok(CreateTabSpawnResult {
+                tab_id,
+                holder_socket_path,
+                scrollback_dir,
+                outcome: Ok((spawned, client, hello)),
+            }) = res
+            {
+                unpersisted_cleanup_tasks.spawn(async move {
                     terminate_holder_and_cleanup(
                         tab_id,
                         holder_socket_path,
@@ -532,15 +537,14 @@ impl DaemonServer {
                         create_drain_grace,
                     )
                     .await;
-                }
+                });
             }
-        })
-        .await
-        .is_err()
-        {
-            tracing::debug!("timed out draining in-flight CreateTerminalTab tasks during shutdown");
         }
-        create_tab_tasks.abort_all();
+        while let Some(res) = unpersisted_cleanup_tasks.join_next().await {
+            if let Err(err) = res {
+                tracing::debug!(%err, "unpersisted holder cleanup task failed during shutdown");
+            }
+        }
 
         // 6. Drain any in-flight `CloseTerminalTab` teardown tasks so completed closes remove
         //    their SQLite rows cleanly before the next same-boot restart.
@@ -720,6 +724,7 @@ impl DaemonServer {
         next_client_id: &mut u64,
         coord_tx: &mpsc::Sender<CoordinatorEvent>,
         client_evt_tx: &mpsc::Sender<ClientConnEvent>,
+        shutdown_rx: &watch::Receiver<bool>,
         rpc_permits: &Arc<Semaphore>,
         client_tasks: &mut JoinSet<()>,
         rpc_tasks: &mut JoinSet<()>,
@@ -757,6 +762,7 @@ impl DaemonServer {
                         clients,
                         tabs,
                         coord_tx,
+                        shutdown_rx,
                         rpc_permits,
                         rpc_tasks,
                         ring_refill_tasks,
@@ -829,13 +835,14 @@ impl DaemonServer {
             CoordinatorEvent::RingRefillCompleted {
                 tab_id,
                 client_id,
+                attachment_id,
                 result,
             } => {
-                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id) {
-                    tab.complete_spill_refill(client_id, result, Instant::now());
-                    if !pump_tab_for_client(tab, client_id, clients, coord_tx, ring_refill_tasks) {
-                        disconnect_client(clients, tabs, client_id);
-                    }
+                if let Some(TerminalTabPhase::Active(tab)) = tabs.get_mut(&tab_id)
+                    && tab.complete_spill_refill(client_id, attachment_id, result, Instant::now())
+                    && !pump_tab_for_client(tab, client_id, clients, coord_tx, ring_refill_tasks)
+                {
+                    disconnect_client(clients, tabs, client_id);
                 }
             },
         }
@@ -849,6 +856,7 @@ impl DaemonServer {
         clients: &mut HashMap<ClientId, ClientEntry>,
         tabs: &mut HashMap<TabId, TerminalTabPhase>,
         coord_tx: &mpsc::Sender<CoordinatorEvent>,
+        shutdown_rx: &watch::Receiver<bool>,
         rpc_permits: &Arc<Semaphore>,
         rpc_tasks: &mut JoinSet<()>,
         ring_refill_tasks: &mut JoinSet<()>,
@@ -913,6 +921,7 @@ impl DaemonServer {
                     clients,
                     tabs,
                     coord_tx,
+                    shutdown_rx,
                     rpc_permits,
                     rpc_tasks,
                     ring_refill_tasks,
@@ -949,6 +958,7 @@ impl DaemonServer {
         clients: &mut HashMap<ClientId, ClientEntry>,
         tabs: &mut HashMap<TabId, TerminalTabPhase>,
         coord_tx: &mpsc::Sender<CoordinatorEvent>,
+        shutdown_rx: &watch::Receiver<bool>,
         rpc_permits: &Arc<Semaphore>,
         rpc_tasks: &mut JoinSet<()>,
         ring_refill_tasks: &mut JoinSet<()>,
@@ -1211,8 +1221,20 @@ impl DaemonServer {
                     }),
                 );
 
+                let mut create_shutdown_rx = shutdown_rx.clone();
                 create_tab_tasks.spawn(async move {
                     let _permit = permit;
+                    if *create_shutdown_rx.borrow() {
+                        return CreateTabSpawnResult {
+                            tab_id,
+                            holder_socket_path,
+                            scrollback_dir,
+                            outcome: Err(RpcError::new(
+                                RpcErrorCode::IoError,
+                                "daemon is shutting down",
+                            )),
+                        };
+                    }
                     let spawn_socket = holder_socket_path.clone();
                     let spawn_scrollback = scrollback_dir.clone();
                     let spawned = match tokio::task::spawn_blocking(move || {
@@ -1242,38 +1264,82 @@ impl DaemonServer {
                         },
                     };
 
-                    match tokio::time::timeout(
-                        CREATE_TAB_HANDSHAKE_TIMEOUT,
-                        HolderClient::connect(&spawn_socket),
-                    )
-                    .await
-                    {
-                        Ok(Ok((client, hello))) => CreateTabSpawnResult {
+                    if *create_shutdown_rx.borrow() {
+                        terminate_holder_and_cleanup(
+                            tab_id,
+                            spawn_socket,
+                            spawn_scrollback,
+                            Some(spawned.holder_pid),
+                            None,
+                            None,
+                            Some(spawned.child),
+                            shutdown_grace,
+                        )
+                        .await;
+                        return CreateTabSpawnResult {
                             tab_id,
                             holder_socket_path,
                             scrollback_dir,
-                            outcome: Ok((spawned, client, hello)),
-                        },
-                        Ok(Err(err)) => {
-                            terminate_holder_and_cleanup(
-                                tab_id,
-                                spawn_socket,
-                                spawn_scrollback,
-                                Some(spawned.holder_pid),
-                                None,
-                                None,
-                                Some(spawned.child),
-                                shutdown_grace,
-                            )
-                            .await;
+                            outcome: Err(RpcError::new(
+                                RpcErrorCode::IoError,
+                                "daemon is shutting down",
+                            )),
+                        };
+                    }
+
+                    let handshake_res = tokio::select! {
+                        biased;
+                        _ = create_shutdown_rx.wait_for(|&stopped| stopped) => {
+                            Err(RpcError::new(
+                                RpcErrorCode::IoError,
+                                "daemon is shutting down",
+                            ))
+                        }
+                        res = tokio::time::timeout(
+                            CREATE_TAB_HANDSHAKE_TIMEOUT,
+                            HolderClient::connect(&spawn_socket),
+                        ) => match res {
+                            Ok(Ok(pair)) => Ok(pair),
+                            Ok(Err(err)) => Err(map_daemon_error_to_rpc(&err)),
+                            Err(_) => Err(RpcError::new(
+                                RpcErrorCode::IoError,
+                                "timed out completing initial pty-holder handshake",
+                            )),
+                        }
+                    };
+
+                    match handshake_res {
+                        Ok((client, hello)) => {
+                            if *create_shutdown_rx.borrow() {
+                                terminate_holder_and_cleanup(
+                                    tab_id,
+                                    spawn_socket,
+                                    spawn_scrollback,
+                                    Some(spawned.holder_pid),
+                                    Some(hello.shell_pid),
+                                    Some(client),
+                                    Some(spawned.child),
+                                    shutdown_grace,
+                                )
+                                .await;
+                                return CreateTabSpawnResult {
+                                    tab_id,
+                                    holder_socket_path,
+                                    scrollback_dir,
+                                    outcome: Err(RpcError::new(
+                                        RpcErrorCode::IoError,
+                                        "daemon is shutting down",
+                                    )),
+                                };
+                            }
                             CreateTabSpawnResult {
                                 tab_id,
                                 holder_socket_path,
                                 scrollback_dir,
-                                outcome: Err(map_daemon_error_to_rpc(&err)),
+                                outcome: Ok((spawned, client, hello)),
                             }
                         },
-                        Err(_) => {
+                        Err(rpc_err) => {
                             terminate_holder_and_cleanup(
                                 tab_id,
                                 spawn_socket,
@@ -1289,10 +1355,7 @@ impl DaemonServer {
                                 tab_id,
                                 holder_socket_path,
                                 scrollback_dir,
-                                outcome: Err(RpcError::new(
-                                    RpcErrorCode::IoError,
-                                    "timed out completing initial pty-holder handshake",
-                                )),
+                                outcome: Err(rpc_err),
                             }
                         },
                     }
@@ -1439,6 +1502,28 @@ impl DaemonServer {
                         .await;
                         plan.tab_id
                     });
+                },
+                Some(TerminalTabPhase::AwaitingDbDelete { .. }) => {
+                    match commit_remove_terminal_tab(
+                        &mut self.store,
+                        &mut self.sequenced_snapshot,
+                        tab_id,
+                    ) {
+                        Ok((_workspace_id, (seq, event))) => {
+                            let _ = tabs.remove(&tab_id);
+                            self.broadcast_event(clients, tabs, seq, event);
+                            send_response(
+                                clients,
+                                tabs,
+                                client_id,
+                                request_id,
+                                Ok(ResponseBody::Ack),
+                            );
+                        },
+                        Err(rpc_err) => {
+                            send_response(clients, tabs, client_id, request_id, Err(rpc_err));
+                        },
+                    }
                 },
                 Some(TerminalTabPhase::Creating(_)) | None => {
                     send_response(
@@ -1606,6 +1691,11 @@ impl DaemonServer {
                 }
             },
             Err(rpc_err) => {
+                // Keep a retryable `AwaitingDbDelete` entry so a subsequent `CloseTerminalTab`
+                // retries SQLite deletion directly and unblocks `CloseWorkspace`.
+                tabs.insert(tab_id, TerminalTabPhase::AwaitingDbDelete {
+                    workspace_id: closing.workspace_id,
+                });
                 for (cid, rid) in closing.waiters {
                     if let Some(entry) = clients.get_mut(&cid) {
                         entry.in_flight_rpcs = entry.in_flight_rpcs.saturating_sub(1);
@@ -1945,7 +2035,9 @@ fn pump_tab_for_client(
         }
     }
 
-    if let Some((from_offset, max_bytes)) = tab.take_due_spill_refill(client_id, Instant::now()) {
+    if let Some((attachment_id, from_offset, max_bytes)) =
+        tab.take_due_spill_refill(client_id, Instant::now())
+    {
         let scrollback_dir = tab.scrollback_dir().to_path_buf();
         let tab_id = tab.tab_id();
         let max_end_offset = Some(tab.live_end_offset());
@@ -1971,6 +2063,7 @@ fn pump_tab_for_client(
                 .send(CoordinatorEvent::RingRefillCompleted {
                     tab_id,
                     client_id,
+                    attachment_id,
                     result,
                 })
                 .await
@@ -1994,7 +2087,9 @@ fn earliest_spill_backoff_deadline(
     tabs.values()
         .filter_map(|phase| match phase {
             TerminalTabPhase::Active(tab) => tab.earliest_backoff_deadline(),
-            TerminalTabPhase::Creating(_) | TerminalTabPhase::Closing(_) => None,
+            TerminalTabPhase::Creating(_)
+            | TerminalTabPhase::Closing(_)
+            | TerminalTabPhase::AwaitingDbDelete { .. } => None,
         })
         .min()
         .map(tokio::time::Instant::from_std)
