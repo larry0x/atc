@@ -133,8 +133,39 @@ impl Default for WatchCoalescerConfig {
 ///   ignoring noisy `objects/**`, `logs/**`, `hooks/**`, sibling `worktrees/**`, and `*.lock`
 ///   files.
 pub fn classify_watch_path(targets: &WatchTargets, raw_path: &Path) -> PathClassification {
-    // 1. Check workspace-relative path first (handles both normal workspace files and in-workspace
-    //    `.git` directories/files, including `git init` before `targets.git_dir` is populated).
+    // 1. Check working-tree `git_dir` first (e.g., `/repo/.git`, `/repo/meta` for
+    //    `--separate-git-dir` inside a workspace, or `/repo/.git/worktrees/<name>` for linked
+    //    worktrees). A prefix match here is authoritative for both relevant (`GitMetadata`) and
+    //    noisy (`Ignored`) Git internals so paths under an in-workspace separate `git_dir` never
+    //    fall through into `WorkspacePath`.
+    if let Some(git_dir) = &targets.git_dir
+        && let Ok(rel) = raw_path.strip_prefix(git_dir)
+    {
+        return match collect_normal_utf8_segments(rel) {
+            Some(segments) if is_relevant_git_subpath(&segments) => PathClassification::GitMetadata,
+            _ => PathClassification::Ignored,
+        };
+    }
+
+    // 2. Check shared `git_common_dir` (e.g., `/repo/.git` for linked worktrees sharing `refs/`,
+    //    `packed-refs`, `info/exclude`, `config`, `shallow`). Checked after `git_dir` so
+    //    per-worktree `index`/`HEAD` match step 1 even when `git_dir` resides inside
+    //    `git_common_dir`, while main-worktree private `index`/`HEAD`, sibling `worktrees/**`,
+    //    and noisy `objects/**` / `logs/**` return `Ignored` authoritatively without falling
+    //    through into `WorkspacePath`.
+    if let Some(common_dir) = &targets.git_common_dir
+        && let Ok(rel) = raw_path.strip_prefix(common_dir)
+    {
+        return match collect_normal_utf8_segments(rel) {
+            Some(segments) if is_relevant_git_common_subpath(&segments) => {
+                PathClassification::GitMetadata
+            },
+            _ => PathClassification::Ignored,
+        };
+    }
+
+    // 3. Check workspace-relative path (handles normal workspace files, `.git` creation/removal
+    //    during `git init` before `targets.git_dir` is populated, and nested `.git` directories).
     if let Ok(rel) = raw_path.strip_prefix(&targets.workspace_root) {
         let Some(segments) = collect_normal_utf8_segments(rel) else {
             return PathClassification::Ignored;
@@ -157,30 +188,6 @@ pub fn classify_watch_path(targets: &WatchTargets, raw_path: &Path) -> PathClass
             Ok(rel_path) => PathClassification::WorkspacePath(rel_path),
             Err(_) => PathClassification::Ignored,
         };
-    }
-
-    // 2. Check working-tree `git_dir` (e.g., `/repo/.git` for subdirectory workspaces or
-    //    `/repo/.git/worktrees/<name>` for linked Git worktrees). Checked before `git_common_dir`
-    //    so per-worktree `index`/`HEAD` match even when `git_dir` resides inside `git_common_dir`.
-    if let Some(git_dir) = &targets.git_dir
-        && let Ok(rel) = raw_path.strip_prefix(git_dir)
-        && let Some(segments) = collect_normal_utf8_segments(rel)
-        && is_relevant_git_subpath(&segments)
-    {
-        return PathClassification::GitMetadata;
-    }
-
-    // 3. Check shared `git_common_dir` (e.g., `/repo/.git` for linked worktrees sharing `refs/`,
-    //    `packed-refs`, `info/exclude`, `config`, `shallow`). Per-worktree files belonging to the
-    //    main worktree (`index`, `HEAD`) and sibling `worktrees/<other>/...` are ignored here
-    //    (for standard repos where `git_dir == git_common_dir`, step 2 already handled `index` and
-    //    `HEAD`).
-    if let Some(common_dir) = &targets.git_common_dir
-        && let Ok(rel) = raw_path.strip_prefix(common_dir)
-        && let Some(segments) = collect_normal_utf8_segments(rel)
-        && is_relevant_git_common_subpath(&segments)
-    {
-        return PathClassification::GitMetadata;
     }
 
     PathClassification::Ignored
@@ -276,13 +283,9 @@ pub struct WorkspaceWatchCoalescer {
 
 impl WorkspaceWatchCoalescer {
     pub fn new(targets: WatchTargets, config: WatchCoalescerConfig) -> Self {
-        let normalized_config = WatchCoalescerConfig {
-            max_latency: config.max_latency.max(config.debounce_window),
-            ..config
-        };
         Self {
             targets,
-            config: normalized_config,
+            config,
             pending: None,
         }
     }
@@ -644,6 +647,41 @@ mod tests {
             ),
             PathClassification::Ignored
         );
+
+        // 3. `git init --separate-git-dir` located inside the workspace root (`/repo/meta`).
+        //    Relevant Git metadata must classify as `GitMetadata` and noisy internals as
+        //    `Ignored` rather than falling through to `WorkspacePath("meta/...")`.
+        let sep_targets = WatchTargets::new(
+            PathBuf::from("/home/alice/sep_repo"),
+            Some(PathBuf::from("/home/alice/sep_repo/meta")),
+            Some(PathBuf::from("/home/alice/sep_repo/meta")),
+        );
+        assert_eq!(
+            classify_watch_path(&sep_targets, Path::new("/home/alice/sep_repo/meta/HEAD")),
+            PathClassification::GitMetadata
+        );
+        assert_eq!(
+            classify_watch_path(&sep_targets, Path::new("/home/alice/sep_repo/meta/index")),
+            PathClassification::GitMetadata
+        );
+        assert_eq!(
+            classify_watch_path(
+                &sep_targets,
+                Path::new("/home/alice/sep_repo/meta/objects/ab/1234")
+            ),
+            PathClassification::Ignored
+        );
+        assert_eq!(
+            classify_watch_path(
+                &sep_targets,
+                Path::new("/home/alice/sep_repo/meta/index.lock")
+            ),
+            PathClassification::Ignored
+        );
+        assert_eq!(
+            classify_watch_path(&sep_targets, Path::new("/home/alice/sep_repo/src/lib.rs")),
+            PathClassification::WorkspacePath(RelFilePath::try_new("src/lib.rs")?)
+        );
         Ok(())
     }
 
@@ -758,6 +796,39 @@ mod tests {
         assert_eq!(storm_batch.changed_paths.len(), 10);
         assert!(!storm_batch.git_changed);
         assert!(!coalescer.has_pending());
+
+        // Explicit `max_latency < debounce_window` must honor `max_latency` directly.
+        let tight_cfg = WatchCoalescerConfig {
+            debounce_window: Duration::from_millis(100),
+            max_latency: Duration::from_millis(50),
+            ..WatchCoalescerConfig::default()
+        };
+        let mut tight = WorkspaceWatchCoalescer::new(std_targets(), tight_cfg);
+        let t_tight = t0 + Duration::from_secs(5);
+        assert!(tight.ingest(
+            &RawWatchEvent::Paths {
+                kind: RawWatchEventKind::Mutation,
+                paths: vec![PathBuf::from("/home/alice/repo/fast.rs")],
+                need_rescan: false,
+            },
+            t_tight,
+        ));
+        assert_eq!(
+            tight.next_deadline(),
+            Some(t_tight + Duration::from_millis(50))
+        );
+        assert!(
+            tight
+                .flush_if_ready(t_tight + Duration::from_millis(49))
+                .is_none()
+        );
+        let tight_batch = tight
+            .flush_if_ready(t_tight + Duration::from_millis(50))
+            .ok_or("expected flush at 50ms max_latency")?;
+        assert_eq!(tight_batch, CoalescedWorkspaceBatch {
+            changed_paths: vec![RelFilePath::try_new("fast.rs")?],
+            git_changed: false,
+        });
         Ok(())
     }
 
