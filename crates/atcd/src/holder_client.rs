@@ -67,9 +67,9 @@ impl HolderReader {
         }
     }
 
-    /// Consumes this reader and returns the underlying [`OwnedReadHalf`].
-    pub fn into_inner(self) -> OwnedReadHalf {
-        self.stream
+    /// Consumes this reader and returns `(stream, decoder)` without discarding buffered unread bytes.
+    pub fn into_parts(self) -> (OwnedReadHalf, FrameDecoder) {
+        (self.stream, self.decoder)
     }
 }
 
@@ -214,9 +214,17 @@ impl HolderWriter {
         self.send_command(&HolderCommand::Shutdown).await
     }
 
-    /// Consumes this writer and returns the underlying [`OwnedWriteHalf`].
-    pub fn into_inner(self) -> OwnedWriteHalf {
-        self.stream
+    /// Consumes this writer and returns `(stream, pending_bytes)` containing any unwritten frame
+    /// tail that must be flushed before transmitting subsequent frames on `stream`.
+    pub fn into_parts(self) -> (OwnedWriteHalf, Vec<u8>) {
+        let remaining = if self.written == 0 {
+            self.pending
+        } else if self.written < self.pending.len() {
+            self.pending[self.written..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (self.stream, remaining)
     }
 }
 
@@ -586,6 +594,48 @@ mod tests {
             encode_holder_command(&HolderCommand::Shutdown)?,
             encode_raw_frame(crate::pty_flow::CMD_TAG_SHUTDOWN, &[])?
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn into_parts_preserves_buffered_reader_frames_and_pending_writer_bytes()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (client_sock, mut server_sock) = UnixStream::pair()?;
+        let (read_half, write_half) = client_sock.into_split();
+        let mut reader = HolderReader::new(read_half);
+        let mut writer = HolderWriter::new(write_half);
+
+        // Coalesce two events into one socket write so the second remains buffered inside `decoder`.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&encode_holder_event(&HolderEvent::TitleChanged {
+            title: "first".to_owned(),
+        })?);
+        wire.extend_from_slice(&encode_holder_event(&HolderEvent::TitleChanged {
+            title: "second".to_owned(),
+        })?);
+        server_sock.write_all(&wire).await?;
+
+        assert_eq!(
+            reader.next_event().await?,
+            Some(HolderEvent::TitleChanged {
+                title: "first".to_owned(),
+            })
+        );
+        let (_raw_read, mut decoder) = reader.into_parts();
+        let (tag, payload) = decoder
+            .next_raw_frame()?
+            .expect("second coalesced event must remain buffered in FrameDecoder");
+        assert_eq!(
+            decode_holder_event(tag, &payload)?,
+            HolderEvent::TitleChanged {
+                title: "second".to_owned(),
+            }
+        );
+
+        // Queue a Shutdown frame without flushing so `into_parts()` returns the exact wire tail.
+        writer.queue_command(&HolderCommand::Shutdown)?;
+        let (_raw_write, pending) = writer.into_parts();
+        assert_eq!(pending, encode_holder_command(&HolderCommand::Shutdown)?);
         Ok(())
     }
 }

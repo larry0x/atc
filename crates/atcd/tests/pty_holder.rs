@@ -1117,7 +1117,7 @@ async fn shutdown_from_disconnecting_client_succeeds_across_read_budgets_during_
     // `MAX_COORD_READ_CHUNKS_PER_TURN * 16 KiB` = `1,048,576` bytes) followed by `Shutdown`, and
     // drop the socket immediately without reading.
     let (reader, writer) = client.into_split();
-    let read_half = reader.into_inner();
+    let (read_half, _unread_decoder) = reader.into_parts();
     let _ = nix_shutdown(read_half.as_ref().as_raw_fd(), NixShutdown::Read);
     drop(read_half);
 
@@ -1132,7 +1132,8 @@ async fn shutdown_from_disconnecting_client_succeeds_across_read_budgets_during_
     }
     burst.extend_from_slice(&shutdown_frame);
 
-    let mut write_half = writer.into_inner();
+    let (mut write_half, pending_tail) = writer.into_parts();
+    assert!(pending_tail.is_empty());
     write_half.write_all(&burst).await?;
     drop(write_half);
 
