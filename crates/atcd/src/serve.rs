@@ -9,7 +9,10 @@ use {
         error::DaemonError,
         fd_util::set_fd_cloexec,
         file_ops::{FileWriteLocks, read_workspace_file, write_workspace_file},
-        git_ops::{DEFAULT_GIT_COMMAND_TIMEOUT, GitEnv, compute_workspace_git_summary},
+        git_ops::{
+            DEFAULT_GIT_COMMAND_TIMEOUT, GitEnv, compute_workspace_git_summary, read_git_changes,
+            read_git_diff_cancellable,
+        },
         harnesses::{DEFAULT_VERSION_PROBE_TIMEOUT, list_harnesses, list_harnesses_with_env},
         holder_client::HolderClient,
         paths::AtcdPaths,
@@ -46,10 +49,10 @@ use {
         workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
     },
     atc_protocol::{
-        BootId, ClientControl, ClientFrame, DaemonEvent, FileReadResult, HarnessAvailability,
-        HomeSubPath, PROTOCOL_VERSION, RequestId, ResponseBody, RpcError, RpcErrorCode, SeqNo,
-        SequencedSnapshot, ServerControl, TabDetails, TabId, WorkspaceGitSummary,
-        WorkspacePathMatches, WorkspaceTree, WriteFileResult,
+        BootId, ClientControl, ClientFrame, DaemonEvent, FileDiff, FileReadResult, GitChanges,
+        HarnessAvailability, HomeSubPath, PROTOCOL_VERSION, RequestId, ResponseBody, RpcError,
+        RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl, TabDetails, TabId,
+        WorkspaceGitSummary, WorkspacePathMatches, WorkspaceTree, WriteFileResult,
     },
     core::{future::Future, time::Duration},
     std::{
@@ -175,6 +178,12 @@ enum AsyncRpcOutcome {
     },
     WriteFile {
         result: Result<WriteFileResult, RpcError>,
+    },
+    ReadGitChanges {
+        result: Result<GitChanges, RpcError>,
+    },
+    ReadGitDiff {
+        result: Result<FileDiff, RpcError>,
     },
 }
 
@@ -1758,6 +1767,151 @@ impl DaemonServer {
                     }
                 });
             },
+            RequestDispatch::AsyncReadGitChanges { workspace_id } => {
+                let workspace = match self.store.get_workspace(workspace_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(RpcError::new(
+                                RpcErrorCode::NotFound,
+                                &format!("workspace '{workspace_id}' not found"),
+                            )),
+                        );
+                        return;
+                    },
+                    Err(err) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(map_daemon_error_to_rpc(&err)),
+                        );
+                        return;
+                    },
+                };
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
+                    return;
+                };
+                let Some(mut abort_rx) = clients
+                    .get(&client_id)
+                    .map(|entry| entry.channel.subscribe_abort())
+                else {
+                    return;
+                };
+
+                let canonical_path = workspace.canonical_path;
+                let git_env = self.options.git_env.clone();
+                let git_timeout = self.options.git_command_timeout;
+                let tx = coord_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let _permit = permit;
+                    let result = tokio::select! {
+                        biased;
+                        () = wait_until_aborted(&mut abort_rx) => return,
+                        res = read_git_changes(&canonical_path, &git_env, git_timeout) => res,
+                    };
+                    if let Err(err) = tx
+                        .send(CoordinatorEvent::AsyncRpcCompleted {
+                            client_id,
+                            request_id,
+                            outcome: AsyncRpcOutcome::ReadGitChanges { result },
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            client_id = client_id.as_u64(),
+                            %err,
+                            "coordinator closed before ReadGitChanges completion"
+                        );
+                    }
+                });
+            },
+            RequestDispatch::AsyncReadGitDiff {
+                workspace_id,
+                section,
+                rel_path,
+            } => {
+                let workspace = match self.store.get_workspace(workspace_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(RpcError::new(
+                                RpcErrorCode::NotFound,
+                                &format!("workspace '{workspace_id}' not found"),
+                            )),
+                        );
+                        return;
+                    },
+                    Err(err) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(map_daemon_error_to_rpc(&err)),
+                        );
+                        return;
+                    },
+                };
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
+                    return;
+                };
+                let Some(mut abort_rx) = clients
+                    .get(&client_id)
+                    .map(|entry| entry.channel.subscribe_abort())
+                else {
+                    return;
+                };
+
+                let canonical_path = workspace.canonical_path;
+                let git_env = self.options.git_env.clone();
+                let git_timeout = self.options.git_command_timeout;
+                let tx = coord_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let _permit = permit;
+                    let result = match read_git_diff_cancellable(
+                        &canonical_path,
+                        section,
+                        &rel_path,
+                        &git_env,
+                        git_timeout,
+                        wait_until_aborted(&mut abort_rx),
+                    )
+                    .await
+                    {
+                        Ok(Some(diff)) => Ok(diff),
+                        Ok(None) => return,
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = tx
+                        .send(CoordinatorEvent::AsyncRpcCompleted {
+                            client_id,
+                            request_id,
+                            outcome: AsyncRpcOutcome::ReadGitDiff { result },
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            client_id = client_id.as_u64(),
+                            %err,
+                            "coordinator closed before ReadGitDiff completion"
+                        );
+                    }
+                });
+            },
             RequestDispatch::AsyncReadFile {
                 workspace_id,
                 rel_path,
@@ -2335,6 +2489,24 @@ impl DaemonServer {
                     client_id,
                     request_id,
                     result.map(ResponseBody::FileWritten),
+                );
+            },
+            AsyncRpcOutcome::ReadGitChanges { result } => {
+                send_response(
+                    clients,
+                    tabs,
+                    client_id,
+                    request_id,
+                    result.map(ResponseBody::GitChanges),
+                );
+            },
+            AsyncRpcOutcome::ReadGitDiff { result } => {
+                send_response(
+                    clients,
+                    tabs,
+                    client_id,
+                    request_id,
+                    result.map(ResponseBody::FileDiff),
                 );
             },
         }
