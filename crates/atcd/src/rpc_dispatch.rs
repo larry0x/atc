@@ -20,6 +20,9 @@ use {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestDispatch {
     GetSnapshot,
+    AsyncMatchWorkspacePaths {
+        sub_prefix: String,
+    },
     CloseWorkspace {
         workspace_id: WorkspaceId,
     },
@@ -51,6 +54,9 @@ pub enum RequestDispatch {
 pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDispatch {
     match op {
         RequestOp::GetSnapshot => RequestDispatch::GetSnapshot,
+        RequestOp::MatchWorkspacePaths { sub_prefix } => {
+            RequestDispatch::AsyncMatchWorkspacePaths { sub_prefix }
+        },
         RequestOp::CreateWorkspace { sub_path } => {
             RequestDispatch::AsyncCreateWorkspace { sub_path }
         },
@@ -114,14 +120,13 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
                 )
             }
         },
-        RequestOp::MatchWorkspacePaths { .. }
-        | RequestOp::ReadWorkspaceTree { .. }
+        RequestOp::ReadWorkspaceTree { .. }
         | RequestOp::ReadFile { .. }
         | RequestOp::WriteFile { .. }
         | RequestOp::ReadGitChanges { .. }
         | RequestOp::ReadGitDiff { .. } => RpcError::new(
             RpcErrorCode::IoError,
-            "workspace path, file, and Git diff RPCs are not yet implemented (planned for Phase 3)",
+            "workspace file and Git diff RPCs are not yet implemented (planned for Phase 3)",
         ),
         RequestOp::GetAgentTabState { .. }
         | RequestOp::SendAgentPrompt { .. }
@@ -131,6 +136,7 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
             "ACP agent tab RPCs are not yet implemented (planned for Phase 4)",
         ),
         RequestOp::GetSnapshot
+        | RequestOp::MatchWorkspacePaths { .. }
         | RequestOp::CreateWorkspace { .. }
         | RequestOp::CloseWorkspace { .. }
         | RequestOp::ListHarnesses
@@ -360,6 +366,17 @@ mod tests {
         assert_eq!(
             classify_request(RequestOp::GetSnapshot, &cfg),
             RequestDispatch::GetSnapshot
+        );
+        assert_eq!(
+            classify_request(
+                RequestOp::MatchWorkspacePaths {
+                    sub_prefix: "workspace/a".to_owned(),
+                },
+                &cfg,
+            ),
+            RequestDispatch::AsyncMatchWorkspacePaths {
+                sub_prefix: "workspace/a".to_owned(),
+            }
         );
         assert_eq!(
             classify_request(RequestOp::ListHarnesses, &cfg),

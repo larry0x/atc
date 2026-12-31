@@ -40,12 +40,12 @@ use {
             DaemonInstanceLock, bind_private_unix_listener_under_lock,
             bind_validated_tcp_listeners, validate_peer_ip, verify_peer_uid_value,
         },
-        workspace_ops::resolve_or_create_workspace_dir,
+        workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
     },
     atc_protocol::{
         BootId, ClientControl, ClientFrame, DaemonEvent, HarnessAvailability, HomeSubPath,
         PROTOCOL_VERSION, RequestId, ResponseBody, RpcError, RpcErrorCode, SeqNo,
-        SequencedSnapshot, ServerControl, TabDetails, TabId,
+        SequencedSnapshot, ServerControl, TabDetails, TabId, WorkspacePathMatches,
     },
     core::{future::Future, time::Duration},
     std::{
@@ -148,6 +148,9 @@ enum AcceptedPeer {
 }
 
 enum AsyncRpcOutcome {
+    MatchWorkspacePaths {
+        result: Result<WorkspacePathMatches, RpcError>,
+    },
     CreateWorkspace {
         sub_path: HomeSubPath,
         result: Result<CanonicalWorkspacePath, RpcError>,
@@ -983,6 +986,60 @@ impl DaemonServer {
                         disconnect_client(clients, tabs, client_id);
                     }
                 }
+            },
+            RequestDispatch::AsyncMatchWorkspacePaths { sub_prefix } => {
+                let open_workspace_paths: HashSet<CanonicalWorkspacePath> = match self
+                    .store
+                    .list_workspaces()
+                {
+                    Ok(workspaces) => workspaces.into_iter().map(|ws| ws.canonical_path).collect(),
+                    Err(err) => {
+                        send_response(
+                            clients,
+                            tabs,
+                            client_id,
+                            request_id,
+                            Err(map_daemon_error_to_rpc(&err)),
+                        );
+                        return;
+                    },
+                };
+                let Some(permit) =
+                    admit_async_rpc(clients, tabs, client_id, request_id, rpc_permits)
+                else {
+                    return;
+                };
+
+                let home_dir = self.paths.home_dir.clone();
+                let tx = coord_tx.clone();
+                rpc_tasks.spawn(async move {
+                    let _permit = permit;
+                    let result = match tokio::task::spawn_blocking(move || {
+                        match_workspace_paths(&home_dir, &sub_prefix, &open_workspace_paths)
+                    })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => Err(RpcError::new(
+                            RpcErrorCode::IoError,
+                            &format!("workspace path matching task failed: {err}"),
+                        )),
+                    };
+                    if let Err(err) = tx
+                        .send(CoordinatorEvent::AsyncRpcCompleted {
+                            client_id,
+                            request_id,
+                            outcome: AsyncRpcOutcome::MatchWorkspacePaths { result },
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            client_id = client_id.as_u64(),
+                            %err,
+                            "coordinator closed before MatchWorkspacePaths completion"
+                        );
+                    }
+                });
             },
             RequestDispatch::CloseWorkspace { workspace_id } => {
                 let creating_tabs = tabs
@@ -1905,6 +1962,15 @@ impl DaemonServer {
         }
 
         match outcome {
+            AsyncRpcOutcome::MatchWorkspacePaths { result } => {
+                send_response(
+                    clients,
+                    tabs,
+                    client_id,
+                    request_id,
+                    result.map(ResponseBody::WorkspacePathMatches),
+                );
+            },
             AsyncRpcOutcome::CreateWorkspace { sub_path, result } => match result {
                 Ok(canonical_path) => {
                     match commit_create_workspace(
