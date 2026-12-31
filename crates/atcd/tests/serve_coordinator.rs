@@ -701,3 +701,147 @@ async fn atcd_serve_binary_starts_serves_handshake_and_shuts_down_cleanly_on_sig
     fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn forced_disconnect_cancels_abandoned_harness_probe_immediately()
+-> Result<(), Box<dyn core::error::Error>> {
+    use {
+        nix::{
+            errno::Errno,
+            fcntl::{OFlag, open},
+            poll::{PollFd, PollFlags, PollTimeout, poll},
+            sys::stat::Mode,
+        },
+        std::os::fd::AsFd,
+    };
+
+    let root = make_test_root("cancel-probe")?;
+    let home = root.join("home");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&bin_dir)?;
+
+    let fifo_path = root.join("probe.fifo");
+    nix::unistd::mkfifo(&fifo_path, Mode::S_IRWXU)?;
+
+    // Slow harness script writes `READY\n` to the FIFO and holds it open for 30 s.
+    let slow_agy = bin_dir.join("agy");
+    write_executable_script(
+        &slow_agy,
+        &format!(
+            "#!/bin/sh\n(printf 'READY\\n'; exec sleep 30) > '{}' &\nwait\n",
+            fifo_path.display()
+        ),
+    )?;
+
+    let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("cancel-host")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig {
+            agy: Some("agy".to_owned()),
+            opencode: None,
+        },
+    };
+    let opts = ServeOptions {
+        boot_id_override: Some(BootId::try_new("boot-cancel-test")?),
+        // Long probe timeout so the test can only finish promptly if forced disconnect cancels it.
+        harness_probe_timeout: Duration::from_secs(10),
+        harness_path_env_override: Some(Some(OsString::from(bin_dir.as_os_str()))),
+        harness_cwd_override: Some(root.clone()),
+    };
+
+    let server = DaemonServer::bind(paths, cfg, opts)?;
+    let sock_path = server
+        .bound_unix_socket_path()
+        .expect("unix socket bound")
+        .to_path_buf();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let fifo_fd = open(
+        &fifo_path,
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let (ready_tx, ready_rx) = oneshot::channel::<()>();
+    let fifo_task = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = Vec::new();
+        let mut ready_tx = Some(ready_tx);
+        let mut buf = [0_u8; 64];
+
+        while Instant::now() < deadline {
+            match nix::unistd::read(&fifo_fd, &mut buf) {
+                Ok(0) => {
+                    if ready_tx.is_none() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                },
+                Ok(n) => {
+                    received.extend_from_slice(&buf[..n]);
+                    if ready_tx.is_some()
+                        && received.windows(b"READY\n".len()).any(|w| w == b"READY\n")
+                        && let Some(tx) = ready_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                },
+                Err(Errno::EAGAIN) => {
+                    let rem_ms = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, 50) as u16;
+                    let mut pfd = [PollFd::new(fifo_fd.as_fd(), PollFlags::POLLIN)];
+                    let _ = poll(&mut pfd, PollTimeout::from(rem_ms));
+                },
+                Err(Errno::EINTR) => continue,
+                Err(err) => return Err(format!("reading probe FIFO failed: {err}")),
+            }
+        }
+        Err("abandoned harness probe did not terminate promptly after forced disconnect".to_owned())
+    });
+
+    let mut client = connect_unix(&sock_path).await?;
+    let (..) = client.handshake_and_subscribe(RequestId::new(1)).await?;
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(2),
+            op: RequestOp::ListHarnesses,
+        })
+        .await?;
+
+    // Wait until the probe subprocess is confirmed running, then force disconnect via duplicate Hello.
+    tokio::time::timeout(Duration::from_secs(2), ready_rx).await??;
+    let cancel_started = Instant::now();
+    client
+        .send_control(&ClientControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: None,
+        })
+        .await?;
+
+    // Forced disconnect must cancel the probe and kill its process group well before the 10-s timeout.
+    fifo_task.await?.map_err(std::io::Error::other)?;
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(2),
+        "abandoned probe cancellation took {:?}",
+        cancel_started.elapsed()
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

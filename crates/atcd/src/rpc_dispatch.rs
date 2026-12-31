@@ -119,8 +119,9 @@ pub fn map_daemon_error_to_rpc(err: &DaemonError) -> RpcError {
     }
 }
 
-/// Persists a newly resolved workspace in `store`, advances `sequenced` by `1`, and returns both
-/// the RPC [`ResponseBody::Workspace`] and the sequenced broadcast `(SeqNo, DaemonEvent)`.
+/// Persists a newly resolved workspace and its event sequence in one atomic SQLite transaction,
+/// advances `sequenced` by `1`, and returns both the RPC [`ResponseBody::Workspace`] and the
+/// sequenced broadcast `(SeqNo, DaemonEvent)`.
 pub fn commit_create_workspace(
     store: &mut StateStore,
     sequenced: &mut SequencedSnapshot,
@@ -137,17 +138,23 @@ pub fn commit_create_workspace(
     let workspace_id = generate_workspace_id();
 
     let persisted = store
-        .insert_workspace(workspace_id, canonical_path, sub_path, &now)
+        .insert_workspace_with_event_seq(workspace_id, canonical_path, sub_path, &now, next_seq)
         .map_err(|err| map_daemon_error_to_rpc(&err))?;
     let event = DaemonEvent::WorkspaceUpserted {
         workspace: persisted.record.clone(),
     };
-    commit_sequenced_event(store, sequenced, next_seq, event.clone())?;
+    sequenced.apply(next_seq, &event).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("snapshot reducer error: {err}"),
+        )
+    })?;
     Ok((ResponseBody::Workspace(persisted.record), (next_seq, event)))
 }
 
-/// Deletes an empty workspace from `store`, advances `sequenced` by `1`, and returns both
-/// [`ResponseBody::Ack`] and the sequenced broadcast `(SeqNo, DaemonEvent)`.
+/// Deletes an empty workspace and persists its event sequence in one atomic SQLite transaction,
+/// advances `sequenced` by `1`, and returns both [`ResponseBody::Ack`] and the sequenced
+/// broadcast `(SeqNo, DaemonEvent)`.
 pub fn commit_close_workspace(
     store: &mut StateStore,
     sequenced: &mut SequencedSnapshot,
@@ -160,29 +167,16 @@ pub fn commit_close_workspace(
         )
     })?;
     store
-        .delete_workspace(workspace_id)
+        .delete_workspace_with_event_seq(workspace_id, next_seq)
         .map_err(|err| map_daemon_error_to_rpc(&err))?;
     let event = DaemonEvent::WorkspaceRemoved { workspace_id };
-    commit_sequenced_event(store, sequenced, next_seq, event.clone())?;
-    Ok((ResponseBody::Ack, (next_seq, event)))
-}
-
-fn commit_sequenced_event(
-    store: &mut StateStore,
-    sequenced: &mut SequencedSnapshot,
-    next_seq: SeqNo,
-    event: DaemonEvent,
-) -> Result<(), RpcError> {
-    store
-        .record_event_seq(next_seq)
-        .map_err(|err| map_daemon_error_to_rpc(&err))?;
     sequenced.apply(next_seq, &event).map_err(|err| {
         RpcError::new(
             RpcErrorCode::IoError,
             &format!("snapshot reducer error: {err}"),
         )
     })?;
-    Ok(())
+    Ok((ResponseBody::Ack, (next_seq, event)))
 }
 
 #[cfg(test)]

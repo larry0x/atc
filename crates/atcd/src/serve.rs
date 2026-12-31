@@ -1,7 +1,9 @@
 use {
     crate::{
         boot_id::read_current_boot_id,
-        client_conn::{ClientChannel, ClientConnEvent, ClientId, spawn_client_io_tasks},
+        client_conn::{
+            ClientChannel, ClientConnEvent, ClientId, spawn_client_io_tasks, wait_until_aborted,
+        },
         config::{AtcdConfig, load_atcd_config},
         error::DaemonError,
         fd_util::set_fd_cloexec,
@@ -575,15 +577,24 @@ impl DaemonServer {
                     );
                     return;
                 }
+                let Ok(permit) = Arc::clone(rpc_permits).try_acquire_owned() else {
+                    send_response(
+                        clients,
+                        client_id,
+                        request_id,
+                        Err(RpcError::new(
+                            RpcErrorCode::IoError,
+                            "daemon asynchronous request capacity exhausted",
+                        )),
+                    );
+                    return;
+                };
                 entry.in_flight_rpcs += 1;
 
                 let home_dir = self.paths.home_dir.clone();
                 let tx = coord_tx.clone();
-                let permits = Arc::clone(rpc_permits);
                 rpc_tasks.spawn(async move {
-                    let Ok(_permit) = permits.acquire_owned().await else {
-                        return;
-                    };
+                    let _permit = permit;
                     let sub_clone = sub_path.clone();
                     let result = match tokio::task::spawn_blocking(move || {
                         resolve_or_create_workspace_dir(&home_dir, &sub_clone)
@@ -628,50 +639,68 @@ impl DaemonServer {
                     );
                     return;
                 }
+                let Ok(permit) = Arc::clone(rpc_permits).try_acquire_owned() else {
+                    send_response(
+                        clients,
+                        client_id,
+                        request_id,
+                        Err(RpcError::new(
+                            RpcErrorCode::IoError,
+                            "daemon asynchronous request capacity exhausted",
+                        )),
+                    );
+                    return;
+                };
                 entry.in_flight_rpcs += 1;
 
+                let mut abort_rx = entry.channel.subscribe_abort();
                 let harnesses_cfg = self.config.harnesses.clone();
                 let timeout = self.options.harness_probe_timeout;
                 let path_override = self.options.harness_path_env_override.clone();
                 let cwd_override = self.options.harness_cwd_override.clone();
                 let tx = coord_tx.clone();
-                let permits = Arc::clone(rpc_permits);
                 rpc_tasks.spawn(async move {
-                    let Ok(_permit) = permits.acquire_owned().await else {
-                        return;
+                    let _permit = permit;
+                    let probe_fut = async {
+                        match (path_override, cwd_override) {
+                            (Some(path_env), Some(cwd)) => {
+                                list_harnesses_with_env(
+                                    &harnesses_cfg,
+                                    path_env.as_deref(),
+                                    &cwd,
+                                    timeout,
+                                )
+                                .await
+                            },
+                            (Some(path_env), None) => {
+                                let cwd =
+                                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+                                list_harnesses_with_env(
+                                    &harnesses_cfg,
+                                    path_env.as_deref(),
+                                    &cwd,
+                                    timeout,
+                                )
+                                .await
+                            },
+                            (None, Some(cwd)) => {
+                                let path_env = std::env::var_os("PATH");
+                                list_harnesses_with_env(
+                                    &harnesses_cfg,
+                                    path_env.as_deref(),
+                                    &cwd,
+                                    timeout,
+                                )
+                                .await
+                            },
+                            (None, None) => list_harnesses(&harnesses_cfg, timeout).await,
+                        }
                     };
-                    let harnesses = match (path_override, cwd_override) {
-                        (Some(path_env), Some(cwd)) => {
-                            list_harnesses_with_env(
-                                &harnesses_cfg,
-                                path_env.as_deref(),
-                                &cwd,
-                                timeout,
-                            )
-                            .await
-                        },
-                        (Some(path_env), None) => {
-                            let cwd =
-                                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-                            list_harnesses_with_env(
-                                &harnesses_cfg,
-                                path_env.as_deref(),
-                                &cwd,
-                                timeout,
-                            )
-                            .await
-                        },
-                        (None, Some(cwd)) => {
-                            let path_env = std::env::var_os("PATH");
-                            list_harnesses_with_env(
-                                &harnesses_cfg,
-                                path_env.as_deref(),
-                                &cwd,
-                                timeout,
-                            )
-                            .await
-                        },
-                        (None, None) => list_harnesses(&harnesses_cfg, timeout).await,
+
+                    let harnesses = tokio::select! {
+                        biased;
+                        () = wait_until_aborted(&mut abort_rx) => return,
+                        res = probe_fut => res,
                     };
                     if let Err(err) = tx
                         .send(CoordinatorEvent::AsyncRpcCompleted {
@@ -913,10 +942,14 @@ pub fn run_serve_cli() -> Result<(), DaemonError> {
             source,
         })?;
 
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let paths = AtcdPaths::from_env()?;
         let config = load_atcd_config(&paths.config_file)?;
         let server = DaemonServer::bind(paths, config, ServeOptions::default())?;
         server.run_until_os_signal().await
-    })
+    });
+    // Bound runtime teardown so a stalled `spawn_blocking` filesystem call cannot block exit
+    // indefinitely after `SIGINT` / `SIGTERM`.
+    runtime.shutdown_timeout(SHUTDOWN_TASK_DRAIN_TIMEOUT);
+    result
 }
