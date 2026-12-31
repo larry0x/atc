@@ -1,5 +1,5 @@
 use {
-    crate::error::{MachineNameError, ProtocolError},
+    crate::error::{BootIdError, MachineNameError, ProtocolError},
     core::{fmt, str::FromStr},
     serde::{Deserialize, Deserializer, Serialize},
     uuid::Uuid,
@@ -77,6 +77,87 @@ impl TryFrom<String> for MachineName {
 }
 
 impl<'de> Deserialize<'de> for MachineName {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::try_from(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated non-empty single-line OS boot identifier free of surrounding whitespace and control characters.
+///
+/// Invariants:
+/// - Non-empty.
+/// - Zero leading or trailing whitespace characters.
+/// - Zero Unicode control characters (including `\0`, `\n`, `\r`, and `\t`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct BootId(String);
+
+impl BootId {
+    pub fn try_new(value: &str) -> Result<Self, ProtocolError> {
+        validate_boot_id(value)?;
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn validate_boot_id(value: &str) -> Result<(), BootIdError> {
+    if value.is_empty() {
+        return Err(BootIdError::Empty);
+    }
+    if value.trim() != value {
+        return Err(BootIdError::SurroundingWhitespace);
+    }
+    if value.chars().any(char::is_control) {
+        return Err(BootIdError::ControlCharacter);
+    }
+    Ok(())
+}
+
+impl AsRef<str> for BootId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for BootId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for BootId {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s)
+    }
+}
+
+impl TryFrom<&str> for BootId {
+    type Error = ProtocolError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<String> for BootId {
+    type Error = ProtocolError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_boot_id(&value)?;
+        Ok(Self(value))
+    }
+}
+
+impl<'de> Deserialize<'de> for BootId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -417,5 +498,70 @@ mod tests {
         let req = RequestId::new(41);
         assert_eq!(req.next(), Some(RequestId::new(42)));
         assert_eq!(RequestId::new(u64::MAX).next(), None);
+    }
+
+    #[test]
+    fn boot_id_validates_and_deserializes_consistently() {
+        for valid in [
+            "9F8E7D6C-5B4A-3210-FEDC-BA9876543210",
+            "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+            "boot-alpha-1",
+        ] {
+            let parsed = BootId::try_new(valid);
+            assert!(parsed.is_ok(), "expected valid boot id: {valid}");
+            if let Ok(id) = parsed {
+                assert_eq!(id.as_str(), valid);
+                assert_eq!(id.to_string(), valid);
+                let json = serde_json::to_string(&id).ok();
+                assert_eq!(json.as_deref(), Some(format!("\"{valid}\"").as_str()));
+                assert_eq!(
+                    serde_json::from_str::<BootId>(&format!("\"{valid}\"")).ok(),
+                    Some(id)
+                );
+            }
+        }
+
+        assert_eq!(
+            BootId::try_new(""),
+            Err(ProtocolError::InvalidBootId(BootIdError::Empty))
+        );
+        for padded in [" boot-1", "boot-1 ", "boot-1\n", "\tboot-1", "   "] {
+            assert_eq!(
+                BootId::try_new(padded),
+                Err(ProtocolError::InvalidBootId(
+                    BootIdError::SurroundingWhitespace
+                )),
+                "expected surrounding whitespace rejection for {padded:?}"
+            );
+        }
+        for ctrl in ["boot\0id", "boot\nid", "boot\rid", "boot\tid", "boot\x7fid"] {
+            assert_eq!(
+                BootId::try_new(ctrl),
+                Err(ProtocolError::InvalidBootId(BootIdError::ControlCharacter)),
+                "expected control character rejection for {ctrl:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn machine_name_and_boot_id_match_json_deserialization(raw in ".*") {
+            let json = serde_json::to_string(&raw)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+
+            let mn_new = MachineName::try_new(&raw);
+            let mn_de: Result<MachineName, _> = serde_json::from_str(&json);
+            proptest::prop_assert_eq!(mn_new.is_ok(), mn_de.is_ok());
+            if let (Ok(a), Ok(b)) = (mn_new, mn_de) {
+                proptest::prop_assert_eq!(a, b);
+            }
+
+            let bid_new = BootId::try_new(&raw);
+            let bid_de: Result<BootId, _> = serde_json::from_str(&json);
+            proptest::prop_assert_eq!(bid_new.is_ok(), bid_de.is_ok());
+            if let (Ok(a), Ok(b)) = (bid_new, bid_de) {
+                proptest::prop_assert_eq!(a, b);
+            }
+        }
     }
 }

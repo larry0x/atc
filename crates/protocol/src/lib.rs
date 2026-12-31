@@ -18,15 +18,15 @@ pub mod timestamp;
 pub use {
     digest::Sha256Digest,
     error::{
-        FrameError, JsonCodecError, MachineNameError, PathValidationError, ProtocolError,
-        ReducerError, Sha256ParseError, TimestampError,
+        BootIdError, FrameError, JsonCodecError, MachineNameError, PathValidationError,
+        ProtocolError, ReducerError, Sha256ParseError, TimestampError,
     },
     frame::{
         ClientFrame, FRAME_HEADER_LEN, FrameDecoder, FrameKind, MAX_FRAME_PAYLOAD_LEN, ServerFrame,
         encode_client_control, encode_server_control, encode_terminal_ack, encode_terminal_input,
         encode_terminal_output,
     },
-    id::{MachineName, RequestId, SeqNo, TabId, WorkspaceId},
+    id::{BootId, MachineName, RequestId, SeqNo, TabId, WorkspaceId},
     path::{HomeSubPath, RelFilePath},
     records::{
         ActivityStatus, AgentTabMeta, AgentTabSnapshot, AgentTimelineEntry, AgentUpdate,

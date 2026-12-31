@@ -1,47 +1,12 @@
-use {crate::error::DaemonError, core::fmt, std::path::Path};
+use {crate::error::DaemonError, atc_protocol::BootId, std::path::Path};
 
-/// Validated non-empty single-line OS boot identifier free of control characters.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BootId(String);
-
-impl BootId {
-    /// Trims surrounding whitespace and validates that the boot identifier is non-empty
-    /// and contains zero Unicode control characters (including `\n`, `\r`, and `\0`).
-    pub fn try_new(raw: &str) -> Result<Self, DaemonError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(DaemonError::BootIdUnavailable {
-                detail: "boot identifier output was empty".to_owned(),
-            });
-        }
-        if trimmed.chars().any(char::is_control) {
-            return Err(DaemonError::BootIdUnavailable {
-                detail: "boot identifier contains control characters".to_owned(),
-            });
-        }
-        Ok(Self(trimmed.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for BootId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for BootId {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-/// Validates and normalizes a raw OS boot identifier string into a [`BootId`].
+/// Validates and normalizes a raw OS boot identifier string (such as `sysctl` or `/proc` output)
+/// into a canonical [`BootId`].
 pub fn parse_boot_id(raw: &str) -> Result<BootId, DaemonError> {
-    BootId::try_new(raw)
+    let trimmed = raw.trim();
+    BootId::try_new(trimmed).map_err(|err| DaemonError::BootIdUnavailable {
+        detail: err.to_string(),
+    })
 }
 
 /// Reads a [`BootId`] from a plain UTF-8 file (such as `/proc/sys/kernel/random/boot_id`).

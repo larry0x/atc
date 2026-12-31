@@ -1356,4 +1356,217 @@ mod tests {
         }
         Ok(())
     }
+
+    #[derive(Clone, Debug)]
+    enum ReducerOp {
+        UpsertWorkspace {
+            ws_slot: u8,
+            path_slot: u8,
+            ts_ms: i64,
+        },
+        RemoveWorkspace {
+            ws_slot: u8,
+        },
+        UpsertTerminalTab {
+            tab_slot: u8,
+            ws_slot: u8,
+            title_slot: u8,
+            ts_ms: i64,
+        },
+        UpsertAgentTab {
+            tab_slot: u8,
+            ws_slot: u8,
+            ts_ms: i64,
+        },
+        RemoveTab {
+            tab_slot: u8,
+        },
+        AgentTurnStart {
+            tab_slot: u8,
+            ts_ms: i64,
+        },
+        AgentTurnFinish {
+            tab_slot: u8,
+            ts_ms: i64,
+        },
+        AgentTitleChange {
+            tab_slot: u8,
+            title_slot: u8,
+            ts_ms: i64,
+        },
+        SequenceGap {
+            delta: u64,
+            ws_slot: u8,
+        },
+    }
+
+    fn arb_reducer_op() -> impl proptest::strategy::Strategy<Value = ReducerOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0_u8..4, 0_u8..4, 1_000_i64..20_000).prop_map(|(ws_slot, path_slot, ts_ms)| {
+                ReducerOp::UpsertWorkspace {
+                    ws_slot,
+                    path_slot,
+                    ts_ms,
+                }
+            }),
+            (0_u8..4).prop_map(|ws_slot| ReducerOp::RemoveWorkspace { ws_slot }),
+            (0_u8..6, 0_u8..4, 0_u8..4, 1_000_i64..20_000).prop_map(
+                |(tab_slot, ws_slot, title_slot, ts_ms)| ReducerOp::UpsertTerminalTab {
+                    tab_slot,
+                    ws_slot,
+                    title_slot,
+                    ts_ms,
+                }
+            ),
+            (0_u8..6, 0_u8..4, 1_000_i64..20_000).prop_map(|(tab_slot, ws_slot, ts_ms)| {
+                ReducerOp::UpsertAgentTab {
+                    tab_slot,
+                    ws_slot,
+                    ts_ms,
+                }
+            }),
+            (0_u8..6).prop_map(|tab_slot| ReducerOp::RemoveTab { tab_slot }),
+            (0_u8..6, 1_000_i64..20_000)
+                .prop_map(|(tab_slot, ts_ms)| { ReducerOp::AgentTurnStart { tab_slot, ts_ms } }),
+            (0_u8..6, 1_000_i64..20_000)
+                .prop_map(|(tab_slot, ts_ms)| { ReducerOp::AgentTurnFinish { tab_slot, ts_ms } }),
+            (0_u8..6, 0_u8..4, 1_000_i64..20_000).prop_map(|(tab_slot, title_slot, ts_ms)| {
+                ReducerOp::AgentTitleChange {
+                    tab_slot,
+                    title_slot,
+                    ts_ms,
+                }
+            }),
+            (2_u64..8, 0_u8..4)
+                .prop_map(|(delta, ws_slot)| { ReducerOp::SequenceGap { delta, ws_slot } }),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn sequenced_snapshot_preserves_all_invariants_and_atomicity_on_arbitrary_event_streams(
+            ops in proptest::collection::vec(arb_reducer_op(), 1..48),
+        ) {
+            let mut replica = SequencedSnapshot::default();
+            for (step_idx, op) in ops.into_iter().enumerate() {
+                let before = replica.clone();
+                let next_seq = replica
+                    .seq()
+                    .next()
+                    .ok_or_else(|| proptest::test_runner::TestCaseError::fail("seq overflow"))?;
+
+                let (recv_seq, event) = match op {
+                    ReducerOp::UpsertWorkspace { ws_slot, path_slot, ts_ms } => {
+                        let sub = HomeSubPath::try_new(&format!("ws/dir-{path_slot}"))
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        let t = UtcTimestamp::from_unix_millis(ts_ms)
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        (next_seq, DaemonEvent::WorkspaceUpserted {
+                            workspace: WorkspaceRecord {
+                                workspace_id: WorkspaceId::from_bytes([ws_slot + 1; 16]),
+                                sub_path: sub,
+                                git_summary: None,
+                                created_at_utc: t.clone(),
+                                updated_at_utc: t,
+                            },
+                        })
+                    },
+                    ReducerOp::RemoveWorkspace { ws_slot } => (next_seq, DaemonEvent::WorkspaceRemoved {
+                        workspace_id: WorkspaceId::from_bytes([ws_slot + 1; 16]),
+                    }),
+                    ReducerOp::UpsertTerminalTab { tab_slot, ws_slot, title_slot, ts_ms } => {
+                        let t = UtcTimestamp::from_unix_millis(ts_ms)
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        (next_seq, DaemonEvent::TabUpserted {
+                            tab: TabRecord {
+                                tab_id: TabId::from_bytes([tab_slot + 10; 16]),
+                                workspace_id: WorkspaceId::from_bytes([ws_slot + 1; 16]),
+                                title: format!("term-{title_slot}"),
+                                details: TabDetails::Terminal,
+                                created_at_utc: t.clone(),
+                                updated_at_utc: t,
+                            },
+                        })
+                    },
+                    ReducerOp::UpsertAgentTab { tab_slot, ws_slot, ts_ms } => {
+                        let t = UtcTimestamp::from_unix_millis(ts_ms)
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        (next_seq, DaemonEvent::TabUpserted {
+                            tab: TabRecord {
+                                tab_id: TabId::from_bytes([tab_slot + 10; 16]),
+                                workspace_id: WorkspaceId::from_bytes([ws_slot + 1; 16]),
+                                title: NEW_AGENT_TAB_TITLE.to_owned(),
+                                details: TabDetails::Agent(AgentTabMeta {
+                                    harness: HarnessKind::Agy,
+                                    acp_session_id: None,
+                                    status: ActivityStatus::Idle,
+                                    prompt_count: 0,
+                                    status_updated_seq: next_seq,
+                                    status_updated_at_utc: t.clone(),
+                                }),
+                                created_at_utc: t.clone(),
+                                updated_at_utc: t,
+                            },
+                        })
+                    },
+                    ReducerOp::RemoveTab { tab_slot } => (next_seq, DaemonEvent::TabRemoved {
+                        tab_id: TabId::from_bytes([tab_slot + 10; 16]),
+                    }),
+                    ReducerOp::AgentTurnStart { tab_slot, ts_ms } => {
+                        let t = UtcTimestamp::from_unix_millis(ts_ms)
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        (next_seq, DaemonEvent::AgentUpdated {
+                            tab_id: TabId::from_bytes([tab_slot + 10; 16]),
+                            updated_at_utc: t.clone(),
+                            update: AgentUpdate::TurnStarted {
+                                entry_id: format!("u-{step_idx}"),
+                                blocks: vec![PromptBlock::Text {
+                                    text: format!("Prompt {step_idx}"),
+                                }],
+                                submitted_at_utc: t,
+                            },
+                        })
+                    },
+                    ReducerOp::AgentTurnFinish { tab_slot, ts_ms } => {
+                        let t = UtcTimestamp::from_unix_millis(ts_ms)
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        (next_seq, DaemonEvent::AgentUpdated {
+                            tab_id: TabId::from_bytes([tab_slot + 10; 16]),
+                            updated_at_utc: t,
+                            update: AgentUpdate::TurnFinished,
+                        })
+                    },
+                    ReducerOp::AgentTitleChange { tab_slot, title_slot, ts_ms } => {
+                        let t = UtcTimestamp::from_unix_millis(ts_ms)
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                        (next_seq, DaemonEvent::AgentUpdated {
+                            tab_id: TabId::from_bytes([tab_slot + 10; 16]),
+                            updated_at_utc: t,
+                            update: AgentUpdate::TitleChanged {
+                                title: format!("Agent title {title_slot}"),
+                            },
+                        })
+                    },
+                    ReducerOp::SequenceGap { delta, ws_slot } => (
+                        SeqNo::new(before.seq().get().saturating_add(delta)),
+                        DaemonEvent::WorkspaceRemoved {
+                            workspace_id: WorkspaceId::from_bytes([ws_slot + 1; 16]),
+                        },
+                    ),
+                };
+
+                match replica.apply(recv_seq, &event) {
+                    Ok(()) => {
+                        proptest::prop_assert_eq!(replica.seq(), recv_seq);
+                        proptest::prop_assert_eq!(validate_snapshot(replica.snapshot()), Ok(()));
+                    },
+                    Err(_) => {
+                        // Failed mutations must leave snapshot and sequence number untouched.
+                        proptest::prop_assert_eq!(&replica, &before);
+                    },
+                }
+            }
+        }
+    }
 }

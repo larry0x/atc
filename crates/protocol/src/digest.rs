@@ -1,10 +1,9 @@
 use {
     crate::error::{ProtocolError, Sha256ParseError},
     core::{fmt, str::FromStr},
+    data_encoding::HEXLOWER,
     serde::{Deserialize, Deserializer, Serialize, Serializer},
 };
-
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Validated `32`-byte SHA-256 file digest encoded on the wire as `64` lowercase hexadecimal characters.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,14 +22,10 @@ impl Sha256Digest {
         }
 
         let mut out = [0_u8; 32];
-        let mut idx = 0;
-        while idx < 32 {
-            let hi_idx = idx * 2;
-            let lo_idx = hi_idx + 1;
-            let hi = decode_lower_hex_nibble(raw[hi_idx], hi_idx)?;
-            let lo = decode_lower_hex_nibble(raw[lo_idx], lo_idx)?;
-            out[idx] = (hi << 4) | lo;
-            idx += 1;
+        if let Err(partial) = HEXLOWER.decode_mut(raw, &mut out) {
+            let index = partial.error.position;
+            let byte = raw.get(index).copied().unwrap_or(0);
+            return Err(Sha256ParseError::InvalidHexByte { index, byte }.into());
         }
         Ok(Self(out))
     }
@@ -44,28 +39,7 @@ impl Sha256Digest {
     }
 
     pub fn to_hex(self) -> String {
-        let buf = self.encode_hex_stack();
-        String::from_utf8_lossy(&buf).into_owned()
-    }
-
-    fn encode_hex_stack(&self) -> [u8; 64] {
-        let mut buf = [0_u8; 64];
-        let mut idx = 0;
-        while idx < 32 {
-            let byte = self.0[idx];
-            buf[idx * 2] = HEX_LOWER[usize::from(byte >> 4)];
-            buf[idx * 2 + 1] = HEX_LOWER[usize::from(byte & 0x0f)];
-            idx += 1;
-        }
-        buf
-    }
-}
-
-const fn decode_lower_hex_nibble(byte: u8, index: usize) -> Result<u8, Sha256ParseError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(Sha256ParseError::InvalidHexByte { index, byte }),
+        HEXLOWER.encode(&self.0)
     }
 }
 
@@ -77,12 +51,7 @@ impl fmt::Debug for Sha256Digest {
 
 impl fmt::Display for Sha256Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let buf = self.encode_hex_stack();
-        // Every byte in `buf` comes from `HEX_LOWER` (`0..=9`, `a..=f`).
-        for &byte in &buf {
-            fmt::Write::write_char(f, char::from(byte))?;
-        }
-        Ok(())
+        f.write_str(&HEXLOWER.encode(&self.0))
     }
 }
 
@@ -218,6 +187,42 @@ mod tests {
                 serde_json::from_str::<Sha256Digest>(invalid_json).is_err(),
                 "expected deserialization error for {invalid_json}"
             );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn arbitrary_bytes_round_trip_hex_and_json(bytes in proptest::prelude::any::<[u8; 32]>()) {
+            let digest = Sha256Digest::from_bytes(bytes);
+            let hex = digest.to_hex();
+            proptest::prop_assert_eq!(hex.len(), 64);
+            proptest::prop_assert!(hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            proptest::prop_assert_eq!(Sha256Digest::try_new(&hex), Ok(digest));
+
+            let json = serde_json::to_string(&digest)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let decoded: Sha256Digest = serde_json::from_str(&json)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            proptest::prop_assert_eq!(decoded, digest);
+            proptest::prop_assert_eq!(decoded.into_bytes(), bytes);
+        }
+
+        #[test]
+        fn arbitrary_string_matches_spec_validity_and_deserialization(raw in ".*") {
+            let expected_valid = raw.len() == 64
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            let parsed = Sha256Digest::try_new(&raw);
+            proptest::prop_assert_eq!(parsed.is_ok(), expected_valid);
+
+            let json = serde_json::to_string(&raw)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let deserialized: Result<Sha256Digest, _> = serde_json::from_str(&json);
+            proptest::prop_assert_eq!(deserialized.is_ok(), expected_valid);
+            if let (Ok(a), Ok(b)) = (parsed, deserialized) {
+                proptest::prop_assert_eq!(a, b);
+            }
         }
     }
 }

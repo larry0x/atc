@@ -450,4 +450,44 @@ mod tests {
         );
         Ok(())
     }
+
+    proptest::proptest! {
+        #[test]
+        fn home_sub_path_and_rel_file_path_match_json_deserialization(
+            raw in "[a-zA-Z0-9._/\\-\0]{0,40}"
+        ) {
+            let json = serde_json::to_string(&raw)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+
+            let home_new = HomeSubPath::try_new(&raw);
+            let home_de: Result<HomeSubPath, _> = serde_json::from_str(&json);
+            proptest::prop_assert_eq!(home_new.is_ok(), home_de.is_ok());
+            if let (Ok(a), Ok(b)) = (home_new, home_de) {
+                proptest::prop_assert_eq!(a, b);
+            }
+
+            let rel_new = RelFilePath::try_new(&raw);
+            let rel_de: Result<RelFilePath, _> = serde_json::from_str(&json);
+            proptest::prop_assert_eq!(rel_new.is_ok(), rel_de.is_ok());
+            if let (Ok(a), Ok(b)) = (rel_new, rel_de) {
+                proptest::prop_assert_eq!(a, b);
+            }
+        }
+
+        #[test]
+        fn normalize_user_prefix_always_produces_canonical_home_sub_path_or_rejects_forbidden_inputs(
+            raw in "[a-zA-Z0-9._/\\-\0]{0,40}"
+        ) {
+            let has_nul = raw.contains('\0');
+            let leading_slash = raw.starts_with('/');
+            let has_parent = raw.split('/').any(|seg| seg == "..");
+            let should_succeed = !has_nul && !leading_slash && !has_parent;
+
+            let normalized = HomeSubPath::normalize_user_prefix(&raw);
+            proptest::prop_assert_eq!(normalized.is_ok(), should_succeed);
+            if let Ok(path) = normalized {
+                proptest::prop_assert_eq!(HomeSubPath::try_new(path.as_str()), Ok(path));
+            }
+        }
+    }
 }
