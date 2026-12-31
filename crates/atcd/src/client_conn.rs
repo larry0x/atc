@@ -283,8 +283,9 @@ async fn send_or_cancel(
 }
 
 /// Resolves solely when `abort_rx` observes `true`; if the sender is dropped while still `false`
-/// (a graceful `ClientChannel` drop), pends indefinitely so the writer drains all queued `0x01`
-/// control frames before calling `writer.shutdown()`.
+/// (a graceful `ClientChannel` drop), pends indefinitely so in-flight work (for example, an
+/// already-accepted async RPC or the writer's receive loop draining queued `0x01` control frames)
+/// can run to completion.
 pub(crate) async fn wait_until_aborted(abort_rx: &mut watch::Receiver<bool>) {
     if *abort_rx.borrow() {
         return;
@@ -293,15 +294,56 @@ pub(crate) async fn wait_until_aborted(abort_rx: &mut watch::Receiver<bool>) {
         match abort_rx.changed().await {
             Ok(()) if *abort_rx.borrow() => return,
             Ok(()) => continue,
-            Err(_) => core::future::pending::<()>().await,
+            Err(_) => {
+                if *abort_rx.borrow() {
+                    return;
+                }
+                core::future::pending::<()>().await;
+            },
         }
     }
 }
 
-async fn sleep_until_optional_deadline(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(dl) => tokio::time::sleep_until(dl).await,
-        None => core::future::pending::<()>().await,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterInterrupt {
+    Aborted,
+    DrainTimedOut,
+}
+
+/// Resolves immediately as [`WriterInterrupt::Aborted`] when [`ClientChannel::abort`] sets
+/// `abort_rx` to `true`, or arms `drain_deadline` (`now + graceful_drain_timeout`) and resolves
+/// as [`WriterInterrupt::DrainTimedOut`] once `cancel_tx` is dropped gracefully — even if
+/// `writer.write_all` or `writer.shutdown` was already stalled before `ClientChannel` dropped.
+async fn wait_abort_or_drain_deadline(
+    abort_rx: &mut watch::Receiver<bool>,
+    drain_deadline: &mut Option<tokio::time::Instant>,
+    graceful_drain_timeout: Duration,
+) -> WriterInterrupt {
+    if *abort_rx.borrow() {
+        return WriterInterrupt::Aborted;
+    }
+    if let Some(dl) = *drain_deadline {
+        if tokio::time::Instant::now() < dl {
+            tokio::time::sleep_until(dl).await;
+        }
+        return WriterInterrupt::DrainTimedOut;
+    }
+    loop {
+        match abort_rx.changed().await {
+            Ok(()) if *abort_rx.borrow() => return WriterInterrupt::Aborted,
+            Ok(()) => continue,
+            Err(_) => {
+                if *abort_rx.borrow() {
+                    return WriterInterrupt::Aborted;
+                }
+                let dl = *drain_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + graceful_drain_timeout);
+                if tokio::time::Instant::now() < dl {
+                    tokio::time::sleep_until(dl).await;
+                }
+                return WriterInterrupt::DrainTimedOut;
+            },
+        }
     }
 }
 
@@ -353,12 +395,17 @@ async fn run_client_writer<W>(
 
         let write_res = tokio::select! {
             biased;
-            () = wait_until_aborted(&mut abort_rx) => return,
-            () = sleep_until_optional_deadline(drain_deadline) => {
-                tracing::debug!(
-                    client_id = client_id.as_u64(),
-                    "timed out draining final queued frames to stalled half-closed client"
-                );
+            interrupt = wait_abort_or_drain_deadline(
+                &mut abort_rx,
+                &mut drain_deadline,
+                graceful_drain_timeout,
+            ) => {
+                if interrupt == WriterInterrupt::DrainTimedOut {
+                    tracing::debug!(
+                        client_id = client_id.as_u64(),
+                        "timed out draining final queued frames to stalled half-closed client"
+                    );
+                }
                 return;
             }
             res = writer.write_all(&next_bytes) => res,
@@ -382,12 +429,17 @@ async fn run_client_writer<W>(
     drain_deadline.get_or_insert_with(|| tokio::time::Instant::now() + graceful_drain_timeout);
     let shutdown_res = tokio::select! {
         biased;
-        () = wait_until_aborted(&mut abort_rx) => return,
-        () = sleep_until_optional_deadline(drain_deadline) => {
-            tracing::debug!(
-                client_id = client_id.as_u64(),
-                "timed out shutting down writer for stalled half-closed client"
-            );
+        interrupt = wait_abort_or_drain_deadline(
+            &mut abort_rx,
+            &mut drain_deadline,
+            graceful_drain_timeout,
+        ) => {
+            if interrupt == WriterInterrupt::DrainTimedOut {
+                tracing::debug!(
+                    client_id = client_id.as_u64(),
+                    "timed out shutting down writer for stalled half-closed client"
+                );
+            }
             return;
         }
         res = writer.shutdown() => res,
@@ -572,6 +624,84 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), async {
             while let Some(res) = tasks.join_next().await {
                 res.expect("stalled graceful writer should exit cleanly at drain deadline");
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    struct StallingWriter {
+        write_started: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl AsyncWrite for StallingWriter {
+        fn poll_write(
+            mut self: core::pin::Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+            _buf: &[u8],
+        ) -> core::task::Poll<std::io::Result<usize>> {
+            if let Some(tx) = self.write_started.take() {
+                assert!(tx.send(()).is_ok());
+            }
+            core::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: core::pin::Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: core::pin::Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_drop_arms_drain_deadline_while_write_is_already_stalled()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // Reproduces the race where the writer is ALREADY blocked inside `writer.write_all`
+        // while `ClientChannel` is still alive (`drain_deadline == None`), and the coordinator
+        // subsequently drops `ClientChannel` gracefully on `ReadEof` (without calling `abort()`).
+        let (server_r, mut client_w) = tokio::io::duplex(64);
+        client_w.shutdown().await?;
+
+        let (write_started_tx, write_started_rx) = tokio::sync::oneshot::channel();
+        let stalling_writer = StallingWriter {
+            write_started: Some(write_started_tx),
+        };
+
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+        let channel = spawn_client_io_tasks_with_drain_timeout(
+            ClientId::new(5),
+            server_r,
+            stalling_writer,
+            event_tx,
+            Duration::from_millis(80),
+            &mut tasks,
+        );
+
+        let reply = ServerControl::Response {
+            id: RequestId::new(2),
+            result: Ok(ResponseBody::Ack),
+        };
+        assert!(channel.try_send_control(&reply));
+
+        // Prove the writer is actively inside `write_all` BEFORE `channel` is dropped.
+        tokio::time::timeout(Duration::from_secs(1), write_started_rx).await??;
+
+        // Graceful close (no `abort()`): `cancel_tx` drops while `write_all` is stalled, which
+        // must arm the 80-ms drain deadline and reclaim the writer task cleanly.
+        drop(channel);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(res) = tasks.join_next().await {
+                res.expect("already-stalled graceful writer should exit cleanly at drain deadline");
             }
         })
         .await?;
