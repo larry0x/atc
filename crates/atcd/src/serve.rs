@@ -3923,12 +3923,14 @@ mod tests {
         let paths = AtcdPaths::from_roots(root.join("h"), root.join("c"), root.join("s"));
         fs::create_dir_all(&paths.home_dir)?;
 
+        let worker_started_file = root.join("worker-started");
         let gate_file = root.join("release-harnesses");
         let gated_agy = root.join("gated-agy");
         fs::write(
             &gated_agy,
             format!(
-                "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nprintf 'agy 1.2.3\\n'\n",
+                "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nprintf 'agy 1.2.3\\n'\n",
+                worker_started_file.display(),
                 gate_file.display()
             ),
         )?;
@@ -3936,6 +3938,7 @@ mod tests {
 
         let mut opts = test_serve_options(paths.clone(), "boot-sv7", None)?;
         opts.config.harnesses.agy = Some(gated_agy.to_string_lossy().into_owned());
+        opts.config.harnesses.opencode = None;
         opts.worker_threads = 1;
         opts.max_queued_worker_tasks = 1;
 
@@ -3970,30 +3973,26 @@ mod tests {
         };
         let tab_id = tab.tab_id;
 
-        // Occupy the 1 running worker thread + 1 queued task slot using two gated `ListHarnesses` calls.
-        let s1 = sock_path.clone();
-        let t1 = std::thread::spawn(move || -> Result<(), String> {
-            let mut cl = BlockingTestClient::connect_unix(&s1).map_err(|e| e.to_string())?;
-            cl.handshake().map_err(|e| e.to_string())?;
-            let _ = cl
-                .request(RequestOp::ListHarnesses)
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.message)?;
-            Ok(())
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        // 1. Deterministically occupy the 1 running worker thread and wait until `gated-agy` executes.
+        let mut c_running = BlockingTestClient::connect_unix(&sock_path)?;
+        c_running.handshake()?;
+        c_running.send_frame(&ClientFrame::Control(ClientControl::Request {
+            id: RequestId::new(101),
+            op: RequestOp::ListHarnesses,
+        }))?;
+        wait_for_file(&worker_started_file, Duration::from_secs(5))?;
 
-        let s2 = sock_path.clone();
-        let t2 = std::thread::spawn(move || -> Result<(), String> {
-            let mut cl = BlockingTestClient::connect_unix(&s2).map_err(|e| e.to_string())?;
-            cl.handshake().map_err(|e| e.to_string())?;
-            let _ = cl
-                .request(RequestOp::ListHarnesses)
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.message)?;
-            Ok(())
-        });
-        std::thread::sleep(Duration::from_millis(50));
+        // 2. Deterministically occupy the 1 queued task slot by pipelining `ListHarnesses` ahead
+        //    of a synchronous `GetSnapshot` barrier on the same ordered socket `c_queued`.
+        let mut c_queued = BlockingTestClient::connect_unix(&sock_path)?;
+        c_queued.handshake()?;
+        c_queued.send_frame(&ClientFrame::Control(ClientControl::Request {
+            id: RequestId::new(102),
+            op: RequestOp::ListHarnesses,
+        }))?;
+        let _ = c_queued
+            .request(RequestOp::GetSnapshot)?
+            .expect("GetSnapshot barrier confirming queued ListHarnesses submission");
 
         // Now `CloseTerminalTab` must be rejected with `IoError` WITHOUT disconnecting `tab_id`!
         let rejected = c_main
@@ -4012,10 +4011,21 @@ mod tests {
                 .is_some_and(|b| b.windows(22).any(|w| w == b"STILL_CONNECTED_OK:END"))
         })?;
 
-        // Release the two gated `ListHarnesses` workers, then verify `CloseTerminalTab` succeeds cleanly.
+        // Release the two gated `ListHarnesses` calls and await both responses deterministically.
         fs::write(&gate_file, b"go")?;
-        t1.join().expect("t1 join").expect("t1 ListHarnesses");
-        t2.join().expect("t2 join").expect("t2 ListHarnesses");
+        for (cl, expected_id) in [(&mut c_running, 101_u64), (&mut c_queued, 102_u64)] {
+            loop {
+                let frame = cl
+                    .read_frame()?
+                    .expect("expected ListHarnesses response frame");
+                if let ServerFrame::Control(ServerControl::Response { id, result }) = frame
+                    && id == RequestId::new(expected_id)
+                {
+                    assert!(matches!(result, Ok(ResponseBody::Harnesses { .. })));
+                    break;
+                }
+            }
+        }
 
         let closed = c_main
             .request(RequestOp::CloseTerminalTab { tab_id })?
