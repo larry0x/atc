@@ -1,7 +1,8 @@
 use {
     crate::store::CanonicalWorkspacePath,
     atc_protocol::{
-        ExactPathStatus, HomeSubPath, MatchedDirEntry, RpcError, RpcErrorCode, WorkspacePathMatches,
+        ExactPathStatus, HomeSubPath, MAX_FRAME_PAYLOAD_LEN, MatchedDirEntry, RequestId,
+        ResponseBody, RpcError, RpcErrorCode, ServerControl, WorkspacePathMatches,
     },
     nix::{
         errno::Errno,
@@ -11,7 +12,7 @@ use {
     std::{
         collections::HashSet,
         fs,
-        io::ErrorKind,
+        io::{self, ErrorKind},
         os::fd::{AsFd, OwnedFd},
         path::{Component, Path, PathBuf},
     },
@@ -34,6 +35,9 @@ const DIR_OPEN_FLAGS: OFlag = OFlag::O_RDONLY
 
 const DIR_NOFOLLOW_FLAGS: OFlag = DIR_OPEN_FLAGS.union(OFlag::O_NOFOLLOW);
 const DEFAULT_DIR_MODE: Mode = Mode::from_bits_truncate(0o777);
+/// Minimum serialized JSON byte length of one [`MatchedDirEntry`] excluding `sub_path` bytes:
+/// `{"sub_path":"","already_opened":true}` (`37` bytes).
+const MIN_MATCHED_DIR_ENTRY_JSON_BYTES: usize = 37;
 
 /// Parsed and validated query derived from a raw `MatchWorkspacePaths` `sub_prefix`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +107,20 @@ pub fn match_workspace_paths(
     sub_prefix: &str,
     open_workspace_paths: &HashSet<CanonicalWorkspacePath>,
 ) -> Result<WorkspacePathMatches, RpcError> {
+    match_workspace_paths_with_max_payload(
+        home_dir,
+        sub_prefix,
+        open_workspace_paths,
+        MAX_FRAME_PAYLOAD_LEN,
+    )
+}
+
+fn match_workspace_paths_with_max_payload(
+    home_dir: &Path,
+    sub_prefix: &str,
+    open_workspace_paths: &HashSet<CanonicalWorkspacePath>,
+    max_payload_bytes: usize,
+) -> Result<WorkspacePathMatches, RpcError> {
     let query = split_workspace_match_prefix(sub_prefix)?;
     let home_canon = resolve_canonical_home_dir(home_dir)?;
 
@@ -139,15 +157,19 @@ pub fn match_workspace_paths(
             dir_canon.as_path(),
             &query,
             open_workspace_paths,
-        ),
+            max_payload_bytes,
+        )?,
         None => Vec::new(),
     };
 
-    Ok(WorkspacePathMatches {
-        normalized_sub_path: query.normalized_sub_path,
-        exact_status,
-        matches,
-    })
+    ensure_match_response_fits_frame(
+        WorkspacePathMatches {
+            normalized_sub_path: query.normalized_sub_path,
+            exact_status,
+            matches,
+        },
+        max_payload_bytes,
+    )
 }
 
 /// Resolves `$HOME/<sub_path>` segment-by-segment, verifying symbolic-link containment inside
@@ -309,7 +331,8 @@ fn enumerate_matching_child_dirs(
     search_dir_canon: &Path,
     query: &WorkspaceMatchQuery,
     open_workspace_paths: &HashSet<CanonicalWorkspacePath>,
-) -> Vec<MatchedDirEntry> {
+    max_payload_bytes: usize,
+) -> Result<Vec<MatchedDirEntry>, RpcError> {
     let entries = match fs::read_dir(search_dir_canon) {
         Ok(entries) => entries,
         Err(err) => {
@@ -318,11 +341,12 @@ fn enumerate_matching_child_dirs(
                 %err,
                 "skipping unreadable search directory during MatchWorkspacePaths"
             );
-            return Vec::new();
+            return Ok(Vec::new());
         },
     };
 
     let mut matches = Vec::new();
+    let mut lower_bound_json_bytes: usize = 0;
     for entry_res in entries {
         let Ok(entry) = entry_res else {
             continue;
@@ -370,6 +394,19 @@ fn enumerate_matching_child_dirs(
             continue;
         };
 
+        let entry_min_bytes = MIN_MATCHED_DIR_ENTRY_JSON_BYTES
+            .saturating_add(child_sub_path.as_str().len())
+            .saturating_add(usize::from(!matches.is_empty()));
+        lower_bound_json_bytes = lower_bound_json_bytes.saturating_add(entry_min_bytes);
+        if lower_bound_json_bytes > max_payload_bytes {
+            return Err(RpcError::new(
+                RpcErrorCode::IoError,
+                &format!(
+                    "MatchWorkspacePaths response exceeds maximum frame payload length ({max_payload_bytes} bytes); refine the path prefix"
+                ),
+            ));
+        }
+
         matches.push(MatchedDirEntry {
             sub_path: child_sub_path,
             already_opened: open_workspace_paths.contains(&canonical_path),
@@ -377,7 +414,56 @@ fn enumerate_matching_child_dirs(
     }
 
     matches.sort_by(|lhs, rhs| lhs.sub_path.cmp(&rhs.sub_path));
-    matches
+    Ok(matches)
+}
+
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn ensure_match_response_fits_frame(
+    matches: WorkspacePathMatches,
+    max_payload_bytes: usize,
+) -> Result<WorkspacePathMatches, RpcError> {
+    let envelope = ServerControl::Response {
+        id: RequestId::new(u64::MAX),
+        result: Ok(ResponseBody::WorkspacePathMatches(matches)),
+    };
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &envelope).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("failed to measure MatchWorkspacePaths response size: {err}"),
+        )
+    })?;
+    if counter.0 > max_payload_bytes {
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "MatchWorkspacePaths response ({} bytes) exceeds maximum frame payload length ({max_payload_bytes} bytes); refine the path prefix",
+                counter.0
+            ),
+        ));
+    }
+    match envelope {
+        ServerControl::Response {
+            result: Ok(ResponseBody::WorkspacePathMatches(matches)),
+            ..
+        } => Ok(matches),
+        _ => Err(RpcError::new(
+            RpcErrorCode::IoError,
+            "unexpected response envelope variant",
+        )),
+    }
 }
 
 fn step_or_create_contained_segment(
@@ -1062,6 +1148,57 @@ mod tests {
         let res_exec = res_exec.map_err(|err| format!("match exec_only/sub failed: {err:?}"))?;
         assert_eq!(res_exec.exact_status, ExactPathStatus::ExistingDirectory);
         assert!(res_exec.matches.is_empty());
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn match_workspace_paths_enforces_frame_payload_budget_without_oversized_response()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_test_root("match-budget")?;
+        let home = root.join("home");
+        let many = home.join("many");
+        fs::create_dir_all(&many)?;
+        for idx in 0..32_u32 {
+            fs::create_dir_all(many.join(format!("dir_{idx:02}_with_a_long_descriptive_name")))?;
+        }
+
+        let open_set = HashSet::new();
+        let full = match_workspace_paths(&home, "many/", &open_set)
+            .map_err(|err| format!("full match failed: {err:?}"))?;
+        assert_eq!(full.matches.len(), 32);
+
+        let exact_wire_payload_len = serde_json::to_vec(&ServerControl::Response {
+            id: RequestId::new(u64::MAX),
+            result: Ok(ResponseBody::WorkspacePathMatches(full.clone())),
+        })?
+        .len();
+
+        // Exact limit succeeds and produces an encodable frame within `exact_wire_payload_len`.
+        let at_limit = match_workspace_paths_with_max_payload(
+            &home,
+            "many/",
+            &open_set,
+            exact_wire_payload_len,
+        )
+        .map_err(|err| format!("exact limit should succeed: {err:?}"))?;
+        assert_eq!(at_limit, full);
+
+        // One byte below the exact encoded response fails cleanly with `IoError`.
+        let one_short = match_workspace_paths_with_max_payload(
+            &home,
+            "many/",
+            &open_set,
+            exact_wire_payload_len - 1,
+        )
+        .expect_err("response exceeding exact frame budget must fail");
+        assert_eq!(one_short.code, RpcErrorCode::IoError);
+
+        // Tight budget triggers early abort inside `enumerate_matching_child_dirs`.
+        let early_abort = match_workspace_paths_with_max_payload(&home, "many/", &open_set, 256)
+            .expect_err("tight frame budget must fail early");
+        assert_eq!(early_abort.code, RpcErrorCode::IoError);
 
         fs::remove_dir_all(&root)?;
         Ok(())

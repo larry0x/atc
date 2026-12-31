@@ -2,8 +2,8 @@ use {
     crate::{
         boot_id::read_current_boot_id,
         client_conn::{
-            ClientChannel, ClientConnEvent, ClientId, TerminalReserveError, spawn_client_io_tasks,
-            wait_until_aborted,
+            ClientChannel, ClientConnEvent, ClientId, ControlSendError, TerminalReserveError,
+            spawn_client_io_tasks, wait_until_aborted,
         },
         config::{AtcdConfig, load_atcd_config},
         error::DaemonError,
@@ -2173,15 +2173,41 @@ fn send_response(
     request_id: RequestId,
     result: Result<ResponseBody, RpcError>,
 ) {
+    let was_ok = result.is_ok();
     let resp = ServerControl::Response {
         id: request_id,
         result,
     };
-    let send_ok = clients
-        .get(&client_id)
-        .is_some_and(|entry| entry.channel.try_send_control(&resp));
-    if !send_ok {
-        disconnect_client(clients, tabs, client_id);
+    let send_res = match clients.get(&client_id) {
+        Some(entry) => entry.channel.try_send_control_detailed(&resp),
+        None => return,
+    };
+    match send_res {
+        Ok(()) => {},
+        Err(ControlSendError::Encode(err)) if was_ok => {
+            tracing::warn!(
+                client_id = client_id.as_u64(),
+                request_id = request_id.get(),
+                %err,
+                "RPC response exceeded wire encoding limits; returning bounded IoError"
+            );
+            let fallback = ServerControl::Response {
+                id: request_id,
+                result: Err(RpcError::new(
+                    RpcErrorCode::IoError,
+                    &format!("RPC response exceeds maximum frame payload length: {err}"),
+                )),
+            };
+            let fallback_ok = clients
+                .get(&client_id)
+                .is_some_and(|entry| entry.channel.try_send_control(&fallback));
+            if !fallback_ok {
+                disconnect_client(clients, tabs, client_id);
+            }
+        },
+        Err(ControlSendError::Encode(_) | ControlSendError::ChannelFullOrClosed) => {
+            disconnect_client(clients, tabs, client_id);
+        },
     }
 }
 

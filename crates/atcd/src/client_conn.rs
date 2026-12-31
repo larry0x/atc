@@ -102,6 +102,13 @@ impl TerminalOutputPermit<'_> {
     }
 }
 
+/// Failure reason returned by [`ClientChannel::try_send_control_detailed`].
+#[derive(Debug)]
+pub enum ControlSendError {
+    Encode(atc_protocol::ProtocolError),
+    ChannelFullOrClosed,
+}
+
 /// Coordinator-side handle for transmitting prioritized `0x01` control frames and `0x02` terminal
 /// output frames to a single client writer task, or cancelling its reader task.
 #[derive(Debug)]
@@ -113,17 +120,30 @@ pub struct ClientChannel {
 }
 
 impl ClientChannel {
-    /// Non-blockingly queues a `0x01` JSON [`ServerControl`] frame for high-priority transmission.
-    ///
-    /// Returns `false` if the client writer has already disconnected or its bounded control queue
-    /// (`1,024` frames) is saturated (signaling the coordinator to disconnect the slow peer).
-    pub fn try_send_control(&self, control: &ServerControl) -> bool {
+    /// Non-blockingly queues a `0x01` JSON [`ServerControl`] frame for high-priority transmission,
+    /// distinguishing wire encoding failures (such as exceeding `MAX_FRAME_PAYLOAD_LEN`) from
+    /// saturated or closed writer channels.
+    pub fn try_send_control_detailed(
+        &self,
+        control: &ServerControl,
+    ) -> Result<(), ControlSendError> {
         let mut encoded = Vec::new();
         if let Err(err) = encode_server_control(control, &mut encoded) {
             tracing::warn!(%err, "failed to encode ServerControl frame");
-            return false;
+            return Err(ControlSendError::Encode(err));
         }
-        self.control_tx.try_send(encoded).is_ok()
+        self.control_tx
+            .try_send(encoded)
+            .map_err(|_| ControlSendError::ChannelFullOrClosed)
+    }
+
+    /// Non-blockingly queues a `0x01` JSON [`ServerControl`] frame for high-priority transmission.
+    ///
+    /// Returns `false` if encoding failed, the client writer has already disconnected, or its
+    /// bounded control queue (`1,024` frames) is saturated (signaling the coordinator to
+    /// disconnect the slow peer).
+    pub fn try_send_control(&self, control: &ServerControl) -> bool {
+        self.try_send_control_detailed(control).is_ok()
     }
 
     /// Non-blockingly queues a `0x02` binary terminal output frame (preempted by `0x01` control
@@ -812,6 +832,61 @@ mod tests {
             }
         })
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_control_frame_reports_encode_error_without_closing_channel()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_r, _client_w) = tokio::io::duplex(64);
+        let (server_w, mut client_r) = tokio::io::duplex(64 * 1024);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+        let channel =
+            spawn_client_io_tasks(ClientId::new(6), server_r, server_w, event_tx, &mut tasks);
+
+        let oversized = ServerControl::Response {
+            id: RequestId::new(7),
+            result: Err(atc_protocol::RpcError::new(
+                atc_protocol::RpcErrorCode::IoError,
+                &"x".repeat(atc_protocol::MAX_FRAME_PAYLOAD_LEN + 1),
+            )),
+        };
+        assert!(matches!(
+            channel.try_send_control_detailed(&oversized),
+            Err(ControlSendError::Encode(
+                atc_protocol::ProtocolError::Frame(
+                    atc_protocol::FrameError::PayloadTooLarge { .. }
+                )
+            ))
+        ));
+
+        // Channel remains healthy so a bounded error response delivers cleanly.
+        let fallback = ServerControl::Response {
+            id: RequestId::new(7),
+            result: Err(atc_protocol::RpcError::new(
+                atc_protocol::RpcErrorCode::IoError,
+                "bounded error fallback",
+            )),
+        };
+        assert!(channel.try_send_control(&fallback));
+
+        let mut buf = vec![0_u8; 4_096];
+        let mut decoder = FrameDecoder::new();
+        let mut decoded = None;
+        for _ in 0..4 {
+            let n = tokio::time::timeout(Duration::from_secs(1), client_r.read(&mut buf)).await??;
+            assert!(n > 0);
+            decoder.extend_from_slice(&buf[..n]);
+            if let Some(frame) = decoder.decode_server_frame()? {
+                decoded = Some(frame);
+                break;
+            }
+        }
+        assert_eq!(decoded, Some(atc_protocol::ServerFrame::Control(fallback)));
+
+        channel.abort();
+        while tasks.join_next().await.is_some() {}
         Ok(())
     }
 }
