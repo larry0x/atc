@@ -230,30 +230,44 @@ pub fn parse_status_porcelain_v2_z(
                 })?;
             let (x_code, y_code) = parse_xy_codes(xy, record)?;
 
-            let Some(rel_path) = strip_repo_prefix(path_raw, normalized_prefix.as_deref())? else {
-                continue;
-            };
-            // If the original path lived outside this subdirectory workspace, keep the entry
-            // with `orig_path: None` rather than dropping the renamed workspace file.
-            let orig_path = strip_repo_prefix(orig_raw, normalized_prefix.as_deref())?;
+            let dest_rel = strip_repo_prefix(path_raw, normalized_prefix.as_deref())?;
+            let orig_rel = strip_repo_prefix(orig_raw, normalized_prefix.as_deref())?;
 
-            if let Some(flag) = map_git_change_flag(x_code) {
-                staged.push(GitChangeEntry {
-                    rel_path: rel_path.clone(),
-                    orig_path: if matches!(x_code, 'R' | 'C') {
-                        orig_path
-                    } else {
-                        None
-                    },
-                    flag,
-                });
-            }
-            if let Some(flag) = map_git_change_flag(y_code) {
-                unstaged.push(GitChangeEntry {
-                    rel_path,
-                    orig_path: None,
-                    flag,
-                });
+            match dest_rel {
+                Some(rel_path) => {
+                    if let Some(flag) = map_git_change_flag(x_code) {
+                        staged.push(GitChangeEntry {
+                            rel_path: rel_path.clone(),
+                            orig_path: if matches!(x_code, 'R' | 'C') {
+                                orig_rel
+                            } else {
+                                None
+                            },
+                            flag,
+                        });
+                    }
+                    if let Some(flag) = map_git_change_flag(y_code) {
+                        unstaged.push(GitChangeEntry {
+                            rel_path,
+                            orig_path: None,
+                            flag,
+                        });
+                    }
+                },
+                None => {
+                    // Outward staged rename (`sub/file.rs -> other/file.rs`): the destination lies
+                    // outside this subdirectory workspace, so this workspace sees a staged deletion
+                    // of the source path (`X == 'R'`). Copies (`X == 'C'`) leave the source intact.
+                    if x_code == 'R'
+                        && let Some(removed_src) = orig_rel
+                    {
+                        staged.push(GitChangeEntry {
+                            rel_path: removed_src,
+                            orig_path: None,
+                            flag: GitChangeFlag::D,
+                        });
+                    }
+                },
             }
             continue;
         }
@@ -413,24 +427,43 @@ pub fn parse_staged_raw_diff_z(
             (None, first_path.to_owned())
         };
 
-        let Some(rel_path) = strip_repo_prefix(&new_repo_path, normalized_prefix.as_deref())?
-        else {
-            continue;
-        };
+        let dest_rel = strip_repo_prefix(&new_repo_path, normalized_prefix.as_deref())?;
         let orig_rel_path = match &orig_repo_path {
             Some(orig) => strip_repo_prefix(orig, normalized_prefix.as_deref())?,
             None => None,
         };
 
-        entries.push(StagedRawDiffEntry {
-            old_oid: old_oid.to_owned(),
-            new_oid: new_oid.to_owned(),
-            status_code,
-            rel_path,
-            orig_rel_path,
-            orig_repo_path,
-            new_repo_path,
-        });
+        match dest_rel {
+            Some(rel_path) => {
+                entries.push(StagedRawDiffEntry {
+                    old_oid: old_oid.to_owned(),
+                    new_oid: new_oid.to_owned(),
+                    status_code,
+                    rel_path,
+                    orig_rel_path,
+                    orig_repo_path,
+                    new_repo_path,
+                });
+            },
+            None => {
+                // Outward staged rename (`sub/file.rs -> other/file.rs`): surface as a staged
+                // deletion (`status_code: 'D'`) for the workspace-contained source file so
+                // `ReadGitDiff` can still diff `HEAD:<source>` against `/dev/null`.
+                if status_code == 'R'
+                    && let (Some(removed_src), Some(orig_repo)) = (orig_rel_path, orig_repo_path)
+                {
+                    entries.push(StagedRawDiffEntry {
+                        old_oid: old_oid.to_owned(),
+                        new_oid: "0".repeat(old_oid.len().max(40)),
+                        status_code: 'D',
+                        rel_path: removed_src,
+                        orig_rel_path: None,
+                        orig_repo_path: None,
+                        new_repo_path: orig_repo,
+                    });
+                }
+            },
+        }
     }
 
     Ok(entries)
@@ -696,8 +729,9 @@ mod tests {
         assert!(detached.staged.is_empty());
         assert!(detached.unstaged.is_empty());
 
-        // 2. Subdirectory workspace strips `show_prefix`, skips outside files, and clears
-        //    `orig_path` when renamed from outside the workspace directory.
+        // 2. Subdirectory workspace strips `show_prefix`, skips outside files, clears `orig_path`
+        //    on inward renames, surfaces outward renames as staged deletions (`D`), and ignores
+        //    outward copies (`C`) whose source remains intact.
         let mut sub_raw = Vec::new();
         for rec in [
             "# branch.head main",
@@ -705,6 +739,10 @@ mod tests {
             "1 M. N... 100644 100644 100644 aaa bbb crates/atcd/src/lib.rs",
             "2 R. N... 100644 100644 100644 aaa bbb R100 crates/atcd/src/moved_in.rs",
             "other/old_outside.rs",
+            "2 RM N... 100644 100644 100644 aaa bbb R100 other/moved_out.rs",
+            "crates/atcd/src/removed_out.rs",
+            "2 C. N... 100644 100644 100644 aaa bbb C100 other/copied_out.rs",
+            "crates/atcd/src/kept_source.rs",
             "? crates/atcd/src/new.rs",
         ] {
             sub_raw.extend_from_slice(rec.as_bytes());
@@ -721,6 +759,11 @@ mod tests {
                 rel_path: RelFilePath::try_new("src/moved_in.rs")?,
                 orig_path: None,
                 flag: GitChangeFlag::R,
+            },
+            GitChangeEntry {
+                rel_path: RelFilePath::try_new("src/removed_out.rs")?,
+                orig_path: None,
+                flag: GitChangeFlag::D,
             },
         ]);
         assert_eq!(sub.unstaged, vec![GitChangeEntry {
@@ -767,6 +810,20 @@ mod tests {
                 new_repo_path: "src/lib.rs".to_owned(),
             },
         ]);
+
+        // Outward rename in `parse_staged_raw_diff_z` surfaces as staged deletion (`D`) for the
+        // source path inside `show_prefix`, while outward copies (`C`) are skipped.
+        let sub_raw_diff = b":100644 100644 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb R100\0sub/file.rs\0other/file.rs\0:100644 100644 cccccccccccccccccccccccccccccccccccccccc dddddddddddddddddddddddddddddddddddddddd C100\0sub/kept.rs\0other/copied.rs\0";
+        let sub_entries = parse_staged_raw_diff_z(sub_raw_diff, "sub/")?;
+        assert_eq!(sub_entries, vec![StagedRawDiffEntry {
+            old_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            new_oid: "0000000000000000000000000000000000000000".to_owned(),
+            status_code: 'D',
+            rel_path: RelFilePath::try_new("file.rs")?,
+            orig_rel_path: None,
+            orig_repo_path: None,
+            new_repo_path: "sub/file.rs".to_owned(),
+        }]);
         Ok(())
     }
 

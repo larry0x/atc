@@ -181,19 +181,25 @@ fn build_unified_hunk(
         }
 
         for old_idx in before.start..before.end {
+            let (content, missing_trailing_newline) =
+                line_content_and_newline(input, input.before[old_idx as usize]);
             lines.push(DiffLine {
                 kind: DiffLineKind::Deletion,
                 old_line_no: Some(old_idx.saturating_add(1)),
                 new_line_no: None,
-                content: line_content(input, input.before[old_idx as usize]),
+                content,
+                missing_trailing_newline,
             });
         }
         for new_idx in after.start..after.end {
+            let (content, missing_trailing_newline) =
+                line_content_and_newline(input, input.after[new_idx as usize]);
             lines.push(DiffLine {
                 kind: DiffLineKind::Addition,
                 old_line_no: None,
                 new_line_no: Some(new_idx.saturating_add(1)),
-                content: line_content(input, input.after[new_idx as usize]),
+                content,
+                missing_trailing_newline,
             });
         }
     }
@@ -235,31 +241,56 @@ fn push_context_range(
     for (offset, old_idx) in (old_start..old_end).enumerate() {
         let off_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
         let new_idx = new_start.saturating_add(off_u32);
+        let (content, missing_trailing_newline) =
+            line_content_and_newline(input, input.before[old_idx as usize]);
         lines.push(DiffLine {
             kind: DiffLineKind::Context,
             old_line_no: Some(old_idx.saturating_add(1)),
             new_line_no: Some(new_idx.saturating_add(1)),
-            content: line_content(input, input.before[old_idx as usize]),
+            content,
+            missing_trailing_newline,
         });
     }
 }
 
-fn line_content(input: &InternedInput<&str>, token: imara_diff::Token) -> String {
+fn line_content_and_newline(
+    input: &InternedInput<&str>,
+    token: imara_diff::Token,
+) -> (String, bool) {
     let raw = input.interner[token];
-    raw.strip_suffix('\n').unwrap_or(raw).to_owned()
+    match raw.strip_suffix('\n') {
+        Some(stripped) => (stripped.to_owned(), false),
+        None => (raw.to_owned(), true),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Pure reference patch applier verifying that applying `hunks` to `old_lines` reconstructs
-    /// `new_lines` identically and validates every hunk coordinate and line number invariant.
-    fn apply_hunks_to_lines(
-        old_lines: &[String],
-        hunks: &[DiffHunk],
-    ) -> Result<Vec<String>, String> {
-        let mut out = Vec::new();
+    /// Formats a `DiffLine` back into its exact raw line string (with or without trailing `'\n'`).
+    fn render_diff_line_raw(line: &DiffLine) -> String {
+        if line.missing_trailing_newline {
+            line.content.clone()
+        } else {
+            format!("{}\n", line.content)
+        }
+    }
+
+    /// Splits a UTF-8 document into exact raw lines preserving trailing `'\n'` on each line.
+    fn split_raw_lines(text: &str) -> Vec<String> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.split_inclusive('\n').map(str::to_owned).collect()
+    }
+
+    /// Pure reference patch applier verifying that applying `hunks` to `old_text` reconstructs
+    /// `new_text` byte-for-byte (including optional final newlines) and validates every hunk
+    /// coordinate and line number invariant.
+    fn apply_hunks_to_text(old_text: &str, hunks: &[DiffHunk]) -> Result<String, String> {
+        let old_lines = split_raw_lines(old_text);
+        let mut out = String::new();
         let mut old_cursor: usize = 0;
 
         for hunk in hunks {
@@ -286,7 +317,9 @@ mod tests {
                     "overlapping hunks: cursor {old_cursor}, hunk start {hunk_old_start_0}"
                 ));
             }
-            out.extend_from_slice(&old_lines[old_cursor..hunk_old_start_0]);
+            for unchanged in &old_lines[old_cursor..hunk_old_start_0] {
+                out.push_str(unchanged);
+            }
             old_cursor = hunk_old_start_0;
 
             let mut old_seen: u32 = 0;
@@ -303,6 +336,7 @@ mod tests {
             };
 
             for line in &hunk.lines {
+                let raw_line = render_diff_line_raw(line);
                 match line.kind {
                     DiffLineKind::Context => {
                         if line.old_line_no != Some(expected_old_no)
@@ -310,17 +344,16 @@ mod tests {
                         {
                             return Err(format!("bad context line numbers in {line:?}"));
                         }
-                        if old_lines.get(old_cursor).map(String::as_str)
-                            != Some(line.content.as_str())
+                        if old_lines.get(old_cursor).map(String::as_str) != Some(raw_line.as_str())
                         {
                             return Err(format!(
                                 "context mismatch at old line {}: expected {:?}, got {:?}",
                                 old_cursor + 1,
                                 old_lines.get(old_cursor),
-                                line.content
+                                raw_line
                             ));
                         }
-                        out.push(line.content.clone());
+                        out.push_str(&raw_line);
                         old_cursor += 1;
                         old_seen += 1;
                         new_seen += 1;
@@ -331,14 +364,13 @@ mod tests {
                         if line.old_line_no != Some(expected_old_no) || line.new_line_no.is_some() {
                             return Err(format!("bad deletion line numbers in {line:?}"));
                         }
-                        if old_lines.get(old_cursor).map(String::as_str)
-                            != Some(line.content.as_str())
+                        if old_lines.get(old_cursor).map(String::as_str) != Some(raw_line.as_str())
                         {
                             return Err(format!(
                                 "deletion mismatch at old line {}: expected {:?}, got {:?}",
                                 old_cursor + 1,
                                 old_lines.get(old_cursor),
-                                line.content
+                                raw_line
                             ));
                         }
                         old_cursor += 1;
@@ -349,7 +381,7 @@ mod tests {
                         if line.old_line_no.is_some() || line.new_line_no != Some(expected_new_no) {
                             return Err(format!("bad addition line numbers in {line:?}"));
                         }
-                        out.push(line.content.clone());
+                        out.push_str(&raw_line);
                         new_seen += 1;
                         expected_new_no += 1;
                     },
@@ -364,7 +396,9 @@ mod tests {
             }
         }
 
-        out.extend_from_slice(&old_lines[old_cursor..]);
+        for remaining in &old_lines[old_cursor..] {
+            out.push_str(remaining);
+        }
         Ok(out)
     }
 
@@ -499,14 +533,14 @@ mod tests {
         let multi = build_file_diff(
             "a/multi.txt",
             "b/multi.txt",
-            &DiffBlob::Bytes(old_text.into_bytes()),
-            &DiffBlob::Bytes(new_text.into_bytes()),
+            &DiffBlob::Bytes(old_text.as_bytes().to_vec()),
+            &DiffBlob::Bytes(new_text.as_bytes().to_vec()),
         );
         assert_eq!(multi.hunks.len(), 2);
         assert_eq!(
-            apply_hunks_to_lines(&old_lines, &multi.hunks)
+            apply_hunks_to_text(&old_text, &multi.hunks)
                 .map_err(|e| format!("apply failed: {e}"))?,
-            new_lines
+            new_text
         );
 
         // Two changes separated by exactly 6 unchanged lines merge into one unified hunk.
@@ -514,54 +548,115 @@ mod tests {
         let mut merged_new = old_lines.clone();
         merged_new[1] = "edited-top".to_owned();
         merged_new[8] = "edited-bottom".to_owned();
+        let merged_old_text = format!("{}\n", old_lines.join("\n"));
+        let merged_new_text = format!("{}\n", merged_new.join("\n"));
         let merged = build_file_diff(
             "a/merge.txt",
             "b/merge.txt",
-            &DiffBlob::Bytes(format!("{}\n", old_lines.join("\n")).into_bytes()),
-            &DiffBlob::Bytes(format!("{}\n", merged_new.join("\n")).into_bytes()),
+            &DiffBlob::Bytes(merged_old_text.as_bytes().to_vec()),
+            &DiffBlob::Bytes(merged_new_text.as_bytes().to_vec()),
         );
         assert_eq!(merged.hunks.len(), 1);
         assert_eq!(
-            apply_hunks_to_lines(&old_lines, &merged.hunks)
+            apply_hunks_to_text(&merged_old_text, &merged.hunks)
                 .map_err(|e| format!("apply merged failed: {e}"))?,
-            merged_new
+            merged_new_text
+        );
+
+        // Final-newline-only changes distinguish `hello\n` vs `hello` via `missing_trailing_newline`.
+        let drop_nl = build_file_diff(
+            "a/nl.txt",
+            "b/nl.txt",
+            &DiffBlob::Bytes(b"hello\n".to_vec()),
+            &DiffBlob::Bytes(b"hello".to_vec()),
+        );
+        assert_eq!(drop_nl.hunks.len(), 1);
+        assert_eq!(drop_nl.hunks[0].lines, vec![
+            DiffLine {
+                kind: DiffLineKind::Deletion,
+                old_line_no: Some(1),
+                new_line_no: None,
+                content: "hello".to_owned(),
+                missing_trailing_newline: false,
+            },
+            DiffLine {
+                kind: DiffLineKind::Addition,
+                old_line_no: None,
+                new_line_no: Some(1),
+                content: "hello".to_owned(),
+                missing_trailing_newline: true,
+            },
+        ]);
+        assert_eq!(
+            apply_hunks_to_text("hello\n", &drop_nl.hunks)
+                .map_err(|e| format!("apply drop_nl failed: {e}"))?,
+            "hello"
+        );
+
+        let add_nl = build_file_diff(
+            "a/nl.txt",
+            "b/nl.txt",
+            &DiffBlob::Bytes(b"hello".to_vec()),
+            &DiffBlob::Bytes(b"hello\n".to_vec()),
+        );
+        assert_eq!(add_nl.hunks.len(), 1);
+        assert_eq!(add_nl.hunks[0].lines, vec![
+            DiffLine {
+                kind: DiffLineKind::Deletion,
+                old_line_no: Some(1),
+                new_line_no: None,
+                content: "hello".to_owned(),
+                missing_trailing_newline: true,
+            },
+            DiffLine {
+                kind: DiffLineKind::Addition,
+                old_line_no: None,
+                new_line_no: Some(1),
+                content: "hello".to_owned(),
+                missing_trailing_newline: false,
+            },
+        ]);
+        assert_eq!(
+            apply_hunks_to_text("hello", &add_nl.hunks)
+                .map_err(|e| format!("apply add_nl failed: {e}"))?,
+            "hello\n"
         );
         Ok(())
     }
 
     proptest::proptest! {
         #[test]
-        fn unified_diff_hunks_always_reconstruct_new_lines_from_old_lines(
+        fn unified_diff_hunks_always_reconstruct_new_text_including_optional_final_newlines(
             old_lines in proptest::collection::vec("[a-z0-9 ]{0,12}", 0..40),
+            old_trailing_nl in proptest::prelude::any::<bool>(),
             new_lines in proptest::collection::vec("[a-z0-9 ]{0,12}", 0..40),
+            new_trailing_nl in proptest::prelude::any::<bool>(),
         ) {
-            let old_text = if old_lines.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", old_lines.join("\n"))
-            };
-            let new_text = if new_lines.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", new_lines.join("\n"))
-            };
+            let mut old_text = old_lines.join("\n");
+            if !old_lines.is_empty() && old_trailing_nl {
+                old_text.push('\n');
+            }
+            let mut new_text = new_lines.join("\n");
+            if !new_lines.is_empty() && new_trailing_nl {
+                new_text.push('\n');
+            }
 
             let diff = build_file_diff(
                 "a/file.txt",
                 "b/file.txt",
-                &DiffBlob::Bytes(old_text.into_bytes()),
-                &DiffBlob::Bytes(new_text.into_bytes()),
+                &DiffBlob::Bytes(old_text.as_bytes().to_vec()),
+                &DiffBlob::Bytes(new_text.as_bytes().to_vec()),
             );
             proptest::prop_assert!(!diff.is_binary);
-            if old_lines == new_lines {
+            if old_text == new_text {
                 proptest::prop_assert!(diff.hunks.is_empty());
             } else {
                 proptest::prop_assert!(!diff.hunks.is_empty());
             }
 
-            let reconstructed = apply_hunks_to_lines(&old_lines, &diff.hunks)
+            let reconstructed = apply_hunks_to_text(&old_text, &diff.hunks)
                 .map_err(proptest::test_runner::TestCaseError::fail)?;
-            proptest::prop_assert_eq!(reconstructed, new_lines);
+            proptest::prop_assert_eq!(reconstructed, new_text);
         }
     }
 }
