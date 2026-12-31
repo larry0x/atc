@@ -602,6 +602,30 @@ impl StateStore {
         sub_path: &HomeSubPath,
         now: &UtcTimestamp,
     ) -> Result<PersistedWorkspace, DaemonError> {
+        self.insert_workspace_inner(workspace_id, canonical_path, sub_path, now, None)
+    }
+
+    /// Atomically inserts a newly opened workspace and advances `meta.last_event_seq` to
+    /// `event_seq` within a single `IMMEDIATE` SQLite transaction.
+    pub fn insert_workspace_with_event_seq(
+        &mut self,
+        workspace_id: WorkspaceId,
+        canonical_path: &CanonicalWorkspacePath,
+        sub_path: &HomeSubPath,
+        now: &UtcTimestamp,
+        event_seq: SeqNo,
+    ) -> Result<PersistedWorkspace, DaemonError> {
+        self.insert_workspace_inner(workspace_id, canonical_path, sub_path, now, Some(event_seq))
+    }
+
+    fn insert_workspace_inner(
+        &mut self,
+        workspace_id: WorkspaceId,
+        canonical_path: &CanonicalWorkspacePath,
+        sub_path: &HomeSubPath,
+        now: &UtcTimestamp,
+        event_seq: Option<SeqNo>,
+    ) -> Result<PersistedWorkspace, DaemonError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -664,6 +688,10 @@ impl StateStore {
             context: "inserting workspace row",
             source,
         })?;
+
+        if let Some(seq) = event_seq {
+            let _ = advance_event_seq_in_tx(&tx, seq)?;
+        }
 
         tx.commit().map_err(|source| DaemonError::Sqlite {
             context: "committing insert_workspace transaction",
@@ -777,6 +805,24 @@ impl StateStore {
 
     /// Deletes `workspace_id` if and only if zero open tabs reference it ($n_{\text{tabs}}(W) = 0$).
     pub fn delete_workspace(&mut self, workspace_id: WorkspaceId) -> Result<(), DaemonError> {
+        self.delete_workspace_inner(workspace_id, None)
+    }
+
+    /// Atomically deletes `workspace_id` (requiring $n_{\text{tabs}}(W) = 0$) and advances
+    /// `meta.last_event_seq` to `event_seq` within a single `IMMEDIATE` SQLite transaction.
+    pub fn delete_workspace_with_event_seq(
+        &mut self,
+        workspace_id: WorkspaceId,
+        event_seq: SeqNo,
+    ) -> Result<(), DaemonError> {
+        self.delete_workspace_inner(workspace_id, Some(event_seq))
+    }
+
+    fn delete_workspace_inner(
+        &mut self,
+        workspace_id: WorkspaceId,
+        event_seq: Option<SeqNo>,
+    ) -> Result<(), DaemonError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -829,6 +875,10 @@ impl StateStore {
             context: "deleting workspace row",
             source,
         })?;
+
+        if let Some(seq) = event_seq {
+            let _ = advance_event_seq_in_tx(&tx, seq)?;
+        }
 
         tx.commit().map_err(|source| DaemonError::Sqlite {
             context: "committing delete_workspace transaction",

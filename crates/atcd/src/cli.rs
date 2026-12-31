@@ -54,10 +54,7 @@ pub fn run_cli_command(command: AtcdCommand) -> Result<(), DaemonError> {
         AtcdCommand::PtyHolder(args) => {
             crate::pty_holder::run_pty_holder_from_spec_json(&args.spec_json)
         },
-        AtcdCommand::Serve => {
-            // TODO(PR 2.7): wire async `atcd serve` coordinator runtime.
-            Ok(())
-        },
+        AtcdCommand::Serve => crate::serve::run_serve_cli(),
     }
 }
 
@@ -136,11 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_returns_typed_exit_codes_for_success_and_subcommand_errors() {
-        assert_eq!(
-            dispatch_parsed_command(AtcdCommand::Serve),
-            ExitCode::SUCCESS
-        );
+    fn dispatch_returns_typed_exit_codes_for_subcommand_errors() {
         assert_eq!(
             dispatch_parsed_command(AtcdCommand::PtyChildExec(SpecJsonArgs {
                 spec_json: "not-json".to_owned(),

@@ -1,0 +1,710 @@
+use {
+    atc_protocol::{
+        ClientFrame, FrameDecoder, ServerControl, TabId, encode_server_control,
+        encode_terminal_output,
+    },
+    core::time::Duration,
+    tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+        sync::{mpsc, watch},
+        task::JoinSet,
+    },
+};
+
+const CLIENT_READ_SCRATCH_LEN: usize = 16_384;
+const CONTROL_CHANNEL_CAPACITY: usize = 1_024;
+const TERMINAL_CHANNEL_CAPACITY: usize = 64;
+
+/// Maximum wall-clock duration allowed for a gracefully dropped client writer (for example, a
+/// half-closed client receiving final async RPC responses) to drain queued replies and send `FIN`.
+pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Unique per-daemon identifier assigned to each accepted client connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientId(u64);
+
+impl ClientId {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Inbound event emitted by a client reader/writer task pair to the coordinator actor.
+#[derive(Debug)]
+pub enum ClientConnEvent {
+    Frame {
+        client_id: ClientId,
+        frame: ClientFrame,
+    },
+    ReadEof {
+        client_id: ClientId,
+    },
+    ProtocolError {
+        client_id: ClientId,
+        detail: String,
+    },
+    WriteFailed {
+        client_id: ClientId,
+    },
+}
+
+/// Outcome of attempting to enqueue a `0x02` terminal output frame onto a client writer channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalSendStatus {
+    Queued,
+    Full,
+    Closed,
+}
+
+/// Coordinator-side handle for transmitting prioritized `0x01` control frames and `0x02` terminal
+/// output frames to a single client writer task, or cancelling its reader task.
+#[derive(Debug)]
+pub struct ClientChannel {
+    control_tx: mpsc::Sender<Vec<u8>>,
+    terminal_tx: mpsc::Sender<Vec<u8>>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl ClientChannel {
+    /// Non-blockingly queues a `0x01` JSON [`ServerControl`] frame for high-priority transmission.
+    ///
+    /// Returns `false` if the client writer has already disconnected or its bounded control queue
+    /// (`1,024` frames) is saturated (signaling the coordinator to disconnect the slow peer).
+    pub fn try_send_control(&self, control: &ServerControl) -> bool {
+        let mut encoded = Vec::new();
+        if let Err(err) = encode_server_control(control, &mut encoded) {
+            tracing::warn!(%err, "failed to encode ServerControl frame");
+            return false;
+        }
+        self.control_tx.try_send(encoded).is_ok()
+    }
+
+    /// Non-blockingly queues a `0x02` binary terminal output frame (preempted by `0x01` control
+    /// frames in the client writer's `biased` `select!` loop).
+    pub fn try_send_terminal_output(
+        &self,
+        tab_id: TabId,
+        stream_offset: u64,
+        data: &[u8],
+    ) -> TerminalSendStatus {
+        let mut encoded = Vec::new();
+        if let Err(err) = encode_terminal_output(tab_id, stream_offset, data, &mut encoded) {
+            tracing::warn!(%err, "failed to encode 0x02 terminal output frame");
+            return TerminalSendStatus::Closed;
+        }
+        match self.terminal_tx.try_send(encoded) {
+            Ok(()) => TerminalSendStatus::Queued,
+            Err(mpsc::error::TrySendError::Full(_)) => TerminalSendStatus::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => TerminalSendStatus::Closed,
+        }
+    }
+
+    /// Signals both the reader and writer tasks to abort immediately without waiting to flush
+    /// queued frames (used for protocol errors, slow-client eviction, and daemon shutdown).
+    ///
+    /// By contrast, simply dropping [`ClientChannel`] without calling [`Self::abort`] performs a
+    /// bounded graceful flush (up to [`DEFAULT_GRACEFUL_DRAIN_TIMEOUT`]) of all queued `0x01`
+    /// control frames before sending `FIN` (used for half-closed clients awaiting delayed async
+    /// RPC responses).
+    pub fn abort(&self) {
+        self.cancel_tx.send_replace(true);
+    }
+
+    /// Returns a receiver that resolves via [`wait_until_aborted`] when [`Self::abort`] is called.
+    pub(crate) fn subscribe_abort(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+}
+
+/// Spawns paired asynchronous reader and writer tasks for one accepted client stream into `tasks`.
+///
+/// Design invariants:
+/// - **Control preemption**: the writer task uses `tokio::select! { biased; ... }` so queued `0x01`
+///   control frames (`Hello`, `Response`, `Event`) always transmit ahead of `0x02` terminal chunks.
+/// - **Bounded half-close resilience**: when the reader reaches clean `EOF` on a frame boundary, it
+///   emits [`ClientConnEvent::ReadEof`] without aborting the writer, allowing the coordinator to
+///   finish in-flight asynchronous RPCs and flush their `0x01` responses within
+///   [`DEFAULT_GRACEFUL_DRAIN_TIMEOUT`] before reclaiming stalled sockets.
+pub fn spawn_client_io_tasks<R, W>(
+    client_id: ClientId,
+    reader: R,
+    writer: W,
+    event_tx: mpsc::Sender<ClientConnEvent>,
+    tasks: &mut JoinSet<()>,
+) -> ClientChannel
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_client_io_tasks_with_drain_timeout(
+        client_id,
+        reader,
+        writer,
+        event_tx,
+        DEFAULT_GRACEFUL_DRAIN_TIMEOUT,
+        tasks,
+    )
+}
+
+/// Variant of [`spawn_client_io_tasks`] accepting an explicit graceful-drain timeout (for tests).
+pub fn spawn_client_io_tasks_with_drain_timeout<R, W>(
+    client_id: ClientId,
+    reader: R,
+    writer: W,
+    event_tx: mpsc::Sender<ClientConnEvent>,
+    graceful_drain_timeout: Duration,
+    tasks: &mut JoinSet<()>,
+) -> ClientChannel
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAPACITY);
+    let (terminal_tx, terminal_rx) = mpsc::channel::<Vec<u8>>(TERMINAL_CHANNEL_CAPACITY);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    tasks.spawn(run_client_reader(
+        client_id,
+        reader,
+        event_tx.clone(),
+        cancel_rx.clone(),
+    ));
+    tasks.spawn(run_client_writer(
+        client_id,
+        writer,
+        control_rx,
+        terminal_rx,
+        event_tx,
+        cancel_rx,
+        graceful_drain_timeout,
+    ));
+
+    ClientChannel {
+        control_tx,
+        terminal_tx,
+        cancel_tx,
+    }
+}
+
+async fn run_client_reader<R>(
+    client_id: ClientId,
+    mut reader: R,
+    event_tx: mpsc::Sender<ClientConnEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+) where
+    R: AsyncRead + Unpin,
+{
+    let mut decoder = FrameDecoder::new();
+    let mut scratch = vec![0_u8; CLIENT_READ_SCRATCH_LEN];
+
+    loop {
+        if *cancel_rx.borrow() {
+            break;
+        }
+
+        let read_res = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&cancelled| cancelled) => break,
+            res = reader.read(&mut scratch) => res,
+        };
+
+        match read_res {
+            Ok(0) => {
+                let evt = if decoder.buffered_len() > 0 {
+                    ClientConnEvent::ProtocolError {
+                        client_id,
+                        detail: format!(
+                            "client closed stream mid-frame with {} trailing byte(s)",
+                            decoder.buffered_len()
+                        ),
+                    }
+                } else {
+                    ClientConnEvent::ReadEof { client_id }
+                };
+                let _ = send_or_cancel(&event_tx, &mut cancel_rx, evt).await;
+                break;
+            },
+            Ok(n) => {
+                decoder.extend_from_slice(&scratch[..n]);
+                loop {
+                    match decoder.decode_client_frame() {
+                        Ok(Some(frame)) => {
+                            if !send_or_cancel(&event_tx, &mut cancel_rx, ClientConnEvent::Frame {
+                                client_id,
+                                frame,
+                            })
+                            .await
+                            {
+                                return;
+                            }
+                        },
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = send_or_cancel(
+                                &event_tx,
+                                &mut cancel_rx,
+                                ClientConnEvent::ProtocolError {
+                                    client_id,
+                                    detail: err.to_string(),
+                                },
+                            )
+                            .await;
+                            return;
+                        },
+                    }
+                }
+            },
+            Err(err) => {
+                let _ = send_or_cancel(&event_tx, &mut cancel_rx, ClientConnEvent::ProtocolError {
+                    client_id,
+                    detail: format!("client read error: {err}"),
+                })
+                .await;
+                break;
+            },
+        }
+    }
+}
+
+async fn send_or_cancel(
+    event_tx: &mpsc::Sender<ClientConnEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    event: ClientConnEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|&cancelled| cancelled) => false,
+        res = event_tx.send(event) => res.is_ok(),
+    }
+}
+
+/// Resolves solely when `abort_rx` observes `true`; if the sender is dropped while still `false`
+/// (a graceful `ClientChannel` drop), pends indefinitely so in-flight work (for example, an
+/// already-accepted async RPC or the writer's receive loop draining queued `0x01` control frames)
+/// can run to completion.
+pub(crate) async fn wait_until_aborted(abort_rx: &mut watch::Receiver<bool>) {
+    if *abort_rx.borrow() {
+        return;
+    }
+    loop {
+        match abort_rx.changed().await {
+            Ok(()) if *abort_rx.borrow() => return,
+            Ok(()) => continue,
+            Err(_) => {
+                if *abort_rx.borrow() {
+                    return;
+                }
+                core::future::pending::<()>().await;
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterInterrupt {
+    Aborted,
+    DrainTimedOut,
+}
+
+/// Resolves immediately as [`WriterInterrupt::Aborted`] when [`ClientChannel::abort`] sets
+/// `abort_rx` to `true`, or arms `drain_deadline` (`now + graceful_drain_timeout`) and resolves
+/// as [`WriterInterrupt::DrainTimedOut`] once `cancel_tx` is dropped gracefully — even if
+/// `writer.write_all` or `writer.shutdown` was already stalled before `ClientChannel` dropped.
+async fn wait_abort_or_drain_deadline(
+    abort_rx: &mut watch::Receiver<bool>,
+    drain_deadline: &mut Option<tokio::time::Instant>,
+    graceful_drain_timeout: Duration,
+) -> WriterInterrupt {
+    if *abort_rx.borrow() {
+        return WriterInterrupt::Aborted;
+    }
+    if let Some(dl) = *drain_deadline {
+        if tokio::time::Instant::now() < dl {
+            tokio::time::sleep_until(dl).await;
+        }
+        return WriterInterrupt::DrainTimedOut;
+    }
+    loop {
+        match abort_rx.changed().await {
+            Ok(()) if *abort_rx.borrow() => return WriterInterrupt::Aborted,
+            Ok(()) => continue,
+            Err(_) => {
+                if *abort_rx.borrow() {
+                    return WriterInterrupt::Aborted;
+                }
+                let dl = *drain_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + graceful_drain_timeout);
+                if tokio::time::Instant::now() < dl {
+                    tokio::time::sleep_until(dl).await;
+                }
+                return WriterInterrupt::DrainTimedOut;
+            },
+        }
+    }
+}
+
+async fn run_client_writer<W>(
+    client_id: ClientId,
+    mut writer: W,
+    mut control_rx: mpsc::Receiver<Vec<u8>>,
+    mut terminal_rx: mpsc::Receiver<Vec<u8>>,
+    event_tx: mpsc::Sender<ClientConnEvent>,
+    mut abort_rx: watch::Receiver<bool>,
+    graceful_drain_timeout: Duration,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let mut terminal_closed = false;
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if *abort_rx.borrow() {
+            return;
+        }
+
+        let next_bytes = tokio::select! {
+            biased;
+            () = wait_until_aborted(&mut abort_rx) => return,
+            ctrl = control_rx.recv() => {
+                match ctrl {
+                    Some(bytes) => bytes,
+                    None => break,
+                }
+            }
+            term = terminal_rx.recv(), if !terminal_closed => {
+                match term {
+                    Some(bytes) => bytes,
+                    None => {
+                        terminal_closed = true;
+                        continue;
+                    }
+                }
+            }
+        };
+
+        // Once the coordinator drops `ClientChannel` (graceful close), arm a bounded drain
+        // deadline so a peer that stopped reading cannot pin this writer task indefinitely.
+        if control_rx.is_closed() {
+            drain_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + graceful_drain_timeout);
+        }
+
+        let write_res = tokio::select! {
+            biased;
+            interrupt = wait_abort_or_drain_deadline(
+                &mut abort_rx,
+                &mut drain_deadline,
+                graceful_drain_timeout,
+            ) => {
+                if interrupt == WriterInterrupt::DrainTimedOut {
+                    tracing::debug!(
+                        client_id = client_id.as_u64(),
+                        "timed out draining final queued frames to stalled half-closed client"
+                    );
+                }
+                return;
+            }
+            res = writer.write_all(&next_bytes) => res,
+        };
+        if let Err(err) = write_res {
+            tracing::debug!(client_id = client_id.as_u64(), %err, "client socket write failed");
+            if let Err(send_err) = event_tx
+                .send(ClientConnEvent::WriteFailed { client_id })
+                .await
+            {
+                tracing::debug!(
+                    client_id = client_id.as_u64(),
+                    %send_err,
+                    "coordinator closed before receiving client write failure"
+                );
+            }
+            return;
+        }
+    }
+
+    drain_deadline.get_or_insert_with(|| tokio::time::Instant::now() + graceful_drain_timeout);
+    let shutdown_res = tokio::select! {
+        biased;
+        interrupt = wait_abort_or_drain_deadline(
+            &mut abort_rx,
+            &mut drain_deadline,
+            graceful_drain_timeout,
+        ) => {
+            if interrupt == WriterInterrupt::DrainTimedOut {
+                tracing::debug!(
+                    client_id = client_id.as_u64(),
+                    "timed out shutting down writer for stalled half-closed client"
+                );
+            }
+            return;
+        }
+        res = writer.shutdown() => res,
+    };
+    if let Err(err) = shutdown_res {
+        tracing::debug!(client_id = client_id.as_u64(), %err, "client socket shutdown failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        atc_protocol::{
+            BootId, ClientControl, MachineName, PROTOCOL_VERSION, RequestId, RequestOp,
+            ResponseBody, ServerFrame, encode_client_control,
+        },
+        core::time::Duration,
+    };
+
+    #[tokio::test]
+    async fn writer_prioritizes_control_frames_ahead_of_terminal_chunks()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1_024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+
+        // Queue terminal chunks and a control frame BEFORE the writer task gets polled.
+        let channel =
+            spawn_client_io_tasks(ClientId::new(1), server_r, server_w, event_tx, &mut tasks);
+        let tab_id = TabId::from_bytes([0x33; 16]);
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"term-1"),
+            TerminalSendStatus::Queued
+        );
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 6, b"term-2"),
+            TerminalSendStatus::Queued
+        );
+
+        let hello = ServerControl::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            machine_name: MachineName::try_new("test-box")?,
+            boot_id: BootId::try_new("boot-123")?,
+        };
+        assert!(channel.try_send_control(&hello));
+        drop(channel);
+
+        let mut raw = Vec::new();
+        client_io.read_to_end(&mut raw).await?;
+
+        let mut dec = FrameDecoder::new();
+        dec.extend_from_slice(&raw);
+        let first = dec.decode_server_frame()?.expect("first frame");
+        assert_eq!(first, ServerFrame::Control(hello));
+
+        while let Some(res) = tasks.join_next().await {
+            res?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn half_closed_client_receives_delayed_async_response_before_writer_closes()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1_024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (mut client_r, mut client_w) = tokio::io::split(client_io);
+
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+        let channel =
+            spawn_client_io_tasks(ClientId::new(2), server_r, server_w, event_tx, &mut tasks);
+
+        // Client transmits a request and immediately half-closes its write side (`FIN`).
+        let mut req_bytes = Vec::new();
+        encode_client_control(
+            &ClientControl::Request {
+                id: RequestId::new(7),
+                op: RequestOp::ListHarnesses,
+            },
+            &mut req_bytes,
+        )?;
+        client_w.write_all(&req_bytes).await?;
+        client_w.shutdown().await?;
+
+        // Coordinator receives both the Request frame and ReadEof.
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await?
+            .expect("frame event");
+        assert!(matches!(ev1, ClientConnEvent::Frame { .. }));
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await?
+            .expect("eof event");
+        assert!(matches!(ev2, ClientConnEvent::ReadEof { .. }));
+
+        // Delayed async RPC finishes AFTER `ReadEof`, enqueues Response, then drops `channel`.
+        let resp = ServerControl::Response {
+            id: RequestId::new(7),
+            result: Ok(ResponseBody::Ack),
+        };
+        assert!(channel.try_send_control(&resp));
+        drop(channel);
+
+        let mut raw = Vec::new();
+        client_r.read_to_end(&mut raw).await?;
+        let mut dec = FrameDecoder::new();
+        dec.extend_from_slice(&raw);
+        assert_eq!(dec.decode_server_frame()?, Some(ServerFrame::Control(resp)));
+        assert_eq!(dec.decode_server_frame()?, None);
+
+        while let Some(res) = tasks.join_next().await {
+            res?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abort_unblocks_stalled_writer_immediately() -> Result<(), Box<dyn core::error::Error>>
+    {
+        // Tiny 64-byte duplex buffer with nobody reading on `client_io` stalls `write_all`.
+        let (server_io, _client_io) = tokio::io::duplex(64);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+
+        let channel =
+            spawn_client_io_tasks(ClientId::new(3), server_r, server_w, event_tx, &mut tasks);
+        let tab_id = TabId::from_bytes([0x44; 16]);
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, &[b'Z'; 4_096]),
+            TerminalSendStatus::Queued
+        );
+        tokio::task::yield_now().await;
+
+        channel.abort();
+        drop(channel);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(res) = tasks.join_next().await {
+                res.expect("client I/O task should exit cleanly on abort");
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graceful_drop_reclaims_stalled_half_closed_writer_at_drain_deadline()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // Peer drops its write side (`ReadEof`) and stops reading while a large control reply is
+        // queued onto a tiny 64-byte duplex buffer. Graceful `drop(channel)` must still finish
+        // within the configured drain timeout instead of hanging forever.
+        let (server_io, client_io) = tokio::io::duplex(64);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (_client_r, mut client_w) = tokio::io::split(client_io);
+        client_w.shutdown().await?;
+
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+        let channel = spawn_client_io_tasks_with_drain_timeout(
+            ClientId::new(4),
+            server_r,
+            server_w,
+            event_tx,
+            Duration::from_millis(80),
+            &mut tasks,
+        );
+
+        let large_reply = ServerControl::Response {
+            id: RequestId::new(1),
+            result: Err(atc_protocol::RpcError::new(
+                atc_protocol::RpcErrorCode::IoError,
+                &"x".repeat(4_096),
+            )),
+        };
+        assert!(channel.try_send_control(&large_reply));
+        // Graceful close (no `abort()`): writer must exit once the 80-ms drain deadline elapses.
+        drop(channel);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(res) = tasks.join_next().await {
+                res.expect("stalled graceful writer should exit cleanly at drain deadline");
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    struct StallingWriter {
+        write_started: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl AsyncWrite for StallingWriter {
+        fn poll_write(
+            mut self: core::pin::Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+            _buf: &[u8],
+        ) -> core::task::Poll<std::io::Result<usize>> {
+            if let Some(tx) = self.write_started.take() {
+                assert!(tx.send(()).is_ok());
+            }
+            core::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: core::pin::Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: core::pin::Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<std::io::Result<()>> {
+            core::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_drop_arms_drain_deadline_while_write_is_already_stalled()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // Reproduces the race where the writer is ALREADY blocked inside `writer.write_all`
+        // while `ClientChannel` is still alive (`drain_deadline == None`), and the coordinator
+        // subsequently drops `ClientChannel` gracefully on `ReadEof` (without calling `abort()`).
+        let (server_r, mut client_w) = tokio::io::duplex(64);
+        client_w.shutdown().await?;
+
+        let (write_started_tx, write_started_rx) = tokio::sync::oneshot::channel();
+        let stalling_writer = StallingWriter {
+            write_started: Some(write_started_tx),
+        };
+
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+        let channel = spawn_client_io_tasks_with_drain_timeout(
+            ClientId::new(5),
+            server_r,
+            stalling_writer,
+            event_tx,
+            Duration::from_millis(80),
+            &mut tasks,
+        );
+
+        let reply = ServerControl::Response {
+            id: RequestId::new(2),
+            result: Ok(ResponseBody::Ack),
+        };
+        assert!(channel.try_send_control(&reply));
+
+        // Prove the writer is actively inside `write_all` BEFORE `channel` is dropped.
+        tokio::time::timeout(Duration::from_secs(1), write_started_rx).await??;
+
+        // Graceful close (no `abort()`): `cancel_tx` drops while `write_all` is stalled, which
+        // must arm the 80-ms drain deadline and reclaim the writer task cleanly.
+        drop(channel);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(res) = tasks.join_next().await {
+                res.expect("already-stalled graceful writer should exit cleanly at drain deadline");
+            }
+        })
+        .await?;
+        Ok(())
+    }
+}
