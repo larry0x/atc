@@ -10,6 +10,12 @@ pub const MAX_TERMINAL_TITLE_CHARS: usize = 256;
 const MAX_CSI_SEQ_BUF_LEN: usize = 128;
 const MAX_OSC_QUERY_BUF_LEN: usize = 4_096;
 
+/// Upper bound on bytes [`ReplaySanitizer`] can emit in a single step plus finalization
+/// (at most one buffered `MAX_OSC_QUERY_BUF_LEN` sequence, its terminator/re-dispatched byte,
+/// and [`EXITED_REPLAY_RESET_SUFFIX`]).
+pub const MAX_REPLAY_SANITIZER_BURST_BYTES: usize =
+    MAX_OSC_QUERY_BUF_LEN + 4 + EXITED_REPLAY_RESET_SUFFIX.len();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SanitizerState {
     Ground,
@@ -66,28 +72,12 @@ impl ReplaySanitizer {
         }
     }
 
-    /// Finalizes replay sanitization, flushing any pending non-query bytes when the process is still
-    /// running or appending `\x1b[?1049l\x1b[0m` when `child_exited` is `true`.
+    /// Finalizes replay sanitization across a contiguous stream boundary, flushing any pending
+    /// non-query bytes when the process is still running or closing open sequences and appending
+    /// `\x1b[?1049l\x1b[0m` when `child_exited` is `true`.
     pub fn finish(mut self, child_exited: bool, out: &mut Vec<u8>) {
         if child_exited {
-            match self.state {
-                SanitizerState::InOversizedCsi => {
-                    // Cancel any already-flushed oversized CSI prefix before emitting the reset suffix.
-                    out.push(0x18);
-                },
-                SanitizerState::InOscPassthrough
-                | SanitizerState::InOscPassthroughEsc
-                | SanitizerState::InStString
-                | SanitizerState::InStStringEsc => {
-                    // Close any already-flushed control string with 7-bit ST before the reset suffix.
-                    out.extend_from_slice(b"\x1b\\");
-                },
-                _ => {},
-            }
-            // Discard any incomplete unterminated escape prefix at EOF so it cannot swallow the
-            // alternate-screen exit and SGR reset sequence below.
-            self.seq_buf.clear();
-            out.extend_from_slice(EXITED_REPLAY_RESET_SUFFIX);
+            self.finish_at_gap(true, out);
         } else {
             match self.state {
                 SanitizerState::InOscQueryCandidateEsc => {
@@ -106,6 +96,33 @@ impl ReplaySanitizer {
                 },
                 _ => {},
             }
+        }
+    }
+
+    /// Finalizes replay sanitization across a discontinuity (such as a `RingLog` rotation gap or
+    /// child exit) where the terminator of an already-emitted escape or control string may have
+    /// been lost.
+    ///
+    /// Always closes any open `OSC` / `DCS` / `SOS` / `PM` / `APC` control string with `7`-bit
+    /// `ST` (`\x1b\\`), cancels any already-flushed oversized CSI with `CAN` (`0x18`), and
+    /// discards incomplete buffered escape prefixes so subsequent live bytes cannot be swallowed.
+    /// Appends [`EXITED_REPLAY_RESET_SUFFIX`] solely when `append_exited_reset` is `true`.
+    pub fn finish_at_gap(mut self, append_exited_reset: bool, out: &mut Vec<u8>) {
+        match self.state {
+            SanitizerState::InOversizedCsi => {
+                out.push(0x18);
+            },
+            SanitizerState::InOscPassthrough
+            | SanitizerState::InOscPassthroughEsc
+            | SanitizerState::InStString
+            | SanitizerState::InStStringEsc => {
+                out.extend_from_slice(b"\x1b\\");
+            },
+            _ => {},
+        }
+        self.seq_buf.clear();
+        if append_exited_reset {
+            out.extend_from_slice(EXITED_REPLAY_RESET_SUFFIX);
         }
     }
 
