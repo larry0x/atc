@@ -12,6 +12,7 @@
 
 pub mod boot_id;
 pub mod cli;
+pub mod client_conn;
 pub mod config;
 pub mod error;
 pub mod fd_util;
@@ -22,6 +23,8 @@ pub mod paths;
 pub mod pty_flow;
 pub mod pty_holder;
 pub mod ring_log;
+pub mod rpc_dispatch;
+pub mod serve;
 pub mod store;
 pub mod terminal_attach;
 pub mod terminal_stream;
