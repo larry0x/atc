@@ -471,7 +471,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            id::{MachineName, RequestId},
+            id::{BootId, MachineName, RequestId},
             rpc::{PROTOCOL_VERSION, RequestOp, ResponseBody},
         },
     };
@@ -539,7 +539,7 @@ mod tests {
             ServerFrame::Control(ServerControl::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 machine_name: MachineName::try_new("host-alpha")?,
-                boot_id: "boot-123".to_owned(),
+                boot_id: BootId::try_new("boot-123")?,
             }),
             ServerFrame::TerminalOutput {
                 tab_id,
@@ -804,5 +804,185 @@ mod tests {
         server_decoder.extend_from_slice(&read_wire);
         assert_eq!(server_decoder.decode_server_frame()?, Some(read_frame));
         Ok(())
+    }
+
+    fn arb_client_frame() -> impl proptest::strategy::Strategy<Value = ClientFrame> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (any::<u32>(), prop::option::of("[a-zA-Z0-9_-]{0,16}")).prop_map(
+                |(protocol_version, auth_token)| {
+                    ClientFrame::Control(ClientControl::Hello {
+                        protocol_version,
+                        auth_token,
+                    })
+                }
+            ),
+            any::<u64>().prop_map(|id| {
+                ClientFrame::Control(ClientControl::Request {
+                    id: RequestId::new(id),
+                    op: RequestOp::GetSnapshot,
+                })
+            }),
+            (
+                any::<[u8; 16]>(),
+                prop::collection::vec(any::<u8>(), 0..256)
+            )
+                .prop_map(|(bytes, data)| ClientFrame::TerminalInput {
+                    tab_id: TabId::from_bytes(bytes),
+                    data,
+                }),
+            (any::<[u8; 16]>(), any::<u64>()).prop_map(|(bytes, consumed_offset)| {
+                ClientFrame::TerminalAck {
+                    tab_id: TabId::from_bytes(bytes),
+                    consumed_offset,
+                }
+            }),
+        ]
+    }
+
+    fn arb_server_frame() -> impl proptest::strategy::Strategy<Value = ServerFrame> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (any::<u32>(), "[a-zA-Z0-9_-]{1,12}", "[a-zA-Z0-9_-]{1,16}",).prop_map(
+                |(protocol_version, machine, boot)| {
+                    ServerFrame::Control(ServerControl::Hello {
+                        protocol_version,
+                        machine_name: MachineName::try_new(&machine).unwrap_or_else(|_| {
+                            MachineName::try_new("host").expect("static valid")
+                        }),
+                        boot_id: BootId::try_new(&boot)
+                            .unwrap_or_else(|_| BootId::try_new("boot").expect("static valid")),
+                    })
+                }
+            ),
+            any::<u64>().prop_map(|id| {
+                ServerFrame::Control(ServerControl::Response {
+                    id: RequestId::new(id),
+                    result: Ok(ResponseBody::Ack),
+                })
+            }),
+            (
+                any::<[u8; 16]>(),
+                any::<u64>(),
+                prop::collection::vec(any::<u8>(), 0..256),
+            )
+                .prop_map(|(bytes, stream_offset, data)| {
+                    ServerFrame::TerminalOutput {
+                        tab_id: TabId::from_bytes(bytes),
+                        stream_offset,
+                        data,
+                    }
+                }),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn client_frame_stream_decodes_identically_under_arbitrary_chunk_splits(
+            frames in proptest::collection::vec(arb_client_frame(), 0..16),
+            chunk_sizes in proptest::collection::vec(1_usize..=64, 1..64),
+        ) {
+            let mut wire = Vec::new();
+            for frame in &frames {
+                frame
+                    .encode(&mut wire)
+                    .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            }
+
+            let mut decoder = FrameDecoder::new();
+            let mut decoded = Vec::new();
+            let mut offset = 0_usize;
+            let mut idx = 0_usize;
+            while offset < wire.len() {
+                let step = chunk_sizes[idx % chunk_sizes.len()];
+                let end = (offset + step).min(wire.len());
+                decoder.extend_from_slice(&wire[offset..end]);
+                while let Some(frame) = decoder
+                    .decode_client_frame()
+                    .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?
+                {
+                    decoded.push(frame);
+                }
+                offset = end;
+                idx += 1;
+            }
+            proptest::prop_assert_eq!(decoded, frames);
+            proptest::prop_assert_eq!(decoder.buffered_len(), 0);
+            proptest::prop_assert!(!decoder.is_poisoned());
+        }
+
+        #[test]
+        fn server_frame_stream_decodes_identically_under_arbitrary_chunk_splits(
+            frames in proptest::collection::vec(arb_server_frame(), 0..16),
+            chunk_sizes in proptest::collection::vec(1_usize..=64, 1..64),
+        ) {
+            let mut wire = Vec::new();
+            for frame in &frames {
+                frame
+                    .encode(&mut wire)
+                    .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            }
+
+            let mut decoder = FrameDecoder::new();
+            let mut decoded = Vec::new();
+            let mut offset = 0_usize;
+            let mut idx = 0_usize;
+            while offset < wire.len() {
+                let step = chunk_sizes[idx % chunk_sizes.len()];
+                let end = (offset + step).min(wire.len());
+                decoder.extend_from_slice(&wire[offset..end]);
+                while let Some(frame) = decoder
+                    .decode_server_frame()
+                    .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?
+                {
+                    decoded.push(frame);
+                }
+                offset = end;
+                idx += 1;
+            }
+            proptest::prop_assert_eq!(decoded, frames);
+            proptest::prop_assert_eq!(decoder.buffered_len(), 0);
+            proptest::prop_assert!(!decoder.is_poisoned());
+        }
+
+        #[test]
+        fn oversized_frame_header_poisons_decoder_immediately(
+            declared_len in ((MAX_FRAME_PAYLOAD_LEN as u32) + 1)..=u32::MAX,
+            tag in proptest::prelude::any::<u8>(),
+        ) {
+            let mut header = Vec::with_capacity(FRAME_HEADER_LEN);
+            header.extend_from_slice(&declared_len.to_be_bytes());
+            header.push(tag);
+
+            let mut client_dec = FrameDecoder::new();
+            client_dec.extend_from_slice(&header);
+            proptest::prop_assert_eq!(
+                client_dec.decode_client_frame(),
+                Err(ProtocolError::Frame(FrameError::PayloadTooLarge {
+                    declared_len: declared_len as usize,
+                    max_len: MAX_FRAME_PAYLOAD_LEN,
+                }))
+            );
+            proptest::prop_assert!(client_dec.is_poisoned());
+            proptest::prop_assert_eq!(
+                client_dec.decode_client_frame(),
+                Err(ProtocolError::Frame(FrameError::DecoderPoisoned))
+            );
+
+            let mut server_dec = FrameDecoder::new();
+            server_dec.extend_from_slice(&header);
+            proptest::prop_assert_eq!(
+                server_dec.decode_server_frame(),
+                Err(ProtocolError::Frame(FrameError::PayloadTooLarge {
+                    declared_len: declared_len as usize,
+                    max_len: MAX_FRAME_PAYLOAD_LEN,
+                }))
+            );
+            proptest::prop_assert!(server_dec.is_poisoned());
+            proptest::prop_assert_eq!(
+                server_dec.decode_server_frame(),
+                Err(ProtocolError::Frame(FrameError::DecoderPoisoned))
+            );
+        }
     }
 }

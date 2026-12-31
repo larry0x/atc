@@ -379,4 +379,40 @@ mod tests {
             ))
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn valid_unix_millis_round_trip_and_preserve_lexicographical_ordering(
+            a in MIN_UNIX_MILLIS..=MAX_UNIX_MILLIS,
+            b in MIN_UNIX_MILLIS..=MAX_UNIX_MILLIS,
+        ) {
+            let ts_a = UtcTimestamp::from_unix_millis(a)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let ts_b = UtcTimestamp::from_unix_millis(b)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+
+            proptest::prop_assert_eq!(ts_a.to_unix_millis(), a);
+            proptest::prop_assert_eq!(ts_b.to_unix_millis(), b);
+            proptest::prop_assert_eq!(UtcTimestamp::try_new(ts_a.as_str()), Ok(ts_a.clone()));
+            proptest::prop_assert_eq!(ts_a.cmp(&ts_b), a.cmp(&b));
+
+            let json = serde_json::to_string(&ts_a)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let decoded: UtcTimestamp = serde_json::from_str(&json)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            proptest::prop_assert_eq!(decoded, ts_a);
+        }
+
+        #[test]
+        fn arbitrary_timestamp_string_matches_json_deserialization(raw in ".*") {
+            let json = serde_json::to_string(&raw)
+                .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+            let parsed = UtcTimestamp::try_new(&raw);
+            let deserialized: Result<UtcTimestamp, _> = serde_json::from_str(&json);
+            proptest::prop_assert_eq!(parsed.is_ok(), deserialized.is_ok());
+            if let (Ok(a), Ok(b)) = (parsed, deserialized) {
+                proptest::prop_assert_eq!(a, b);
+            }
+        }
+    }
 }

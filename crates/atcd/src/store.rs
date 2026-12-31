@@ -445,7 +445,12 @@ impl StateStore {
             })?;
 
         match raw {
-            Some(val) => BootId::try_new(&val).map(Some),
+            Some(val) => BootId::try_new(&val).map(Some).map_err(|source| {
+                DaemonError::InvalidPersistedProtocolValue {
+                    context: "parsing persisted meta.boot_id",
+                    source,
+                }
+            }),
             None => Ok(None),
         }
     }
@@ -2048,7 +2053,8 @@ mod tests {
     }
 
     #[test]
-    fn pure_newtypes_and_boot_classifier_enforce_spec_invariants() -> Result<(), DaemonError> {
+    fn pure_newtypes_and_boot_classifier_enforce_spec_invariants()
+    -> Result<(), Box<dyn core::error::Error>> {
         // 1. `CanonicalWorkspacePath` normalization and invalid-input rejection.
         let p = CanonicalWorkspacePath::try_new("/Users/alice/workspace/atc/")?;
         assert_eq!(p.as_str(), "/Users/alice/workspace/atc");

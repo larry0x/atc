@@ -1,7 +1,7 @@
 use {
     crate::{
         digest::Sha256Digest,
-        id::{MachineName, RequestId, SeqNo, TabId, WorkspaceId},
+        id::{BootId, MachineName, RequestId, SeqNo, TabId, WorkspaceId},
         path::{HomeSubPath, RelFilePath},
         records::{
             AgentTabSnapshot, AgentUpdate, DaemonSnapshot, DiffSection, FileDiff, FileReadResult,
@@ -168,7 +168,7 @@ pub enum ServerControl {
     Hello {
         protocol_version: u32,
         machine_name: MachineName,
-        boot_id: String,
+        boot_id: BootId,
     },
     Response {
         id: RequestId,
@@ -403,7 +403,7 @@ mod tests {
             ServerControl::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 machine_name: MachineName::try_new("host-alpha")?,
-                boot_id: "boot-uuid-1".to_owned(),
+                boot_id: BootId::try_new("boot-uuid-1")?,
             },
             ServerControl::Response {
                 id: RequestId::new(1),
@@ -601,10 +601,21 @@ mod tests {
             );
         }
 
-        // Verify invalid nested paths inside RPC JSON payloads are rejected during deserialization.
+        // Verify invalid nested paths and boot identifiers inside RPC JSON payloads are rejected during deserialization.
         let traversal_req =
             r#"{"type":"request","id":1,"op":{"op":"create_workspace","sub_path":"../escape"}}"#;
         assert!(serde_json::from_str::<ClientControl>(traversal_req).is_err());
+
+        for bad_hello in [
+            r#"{"type":"hello","protocol_version":1,"machine_name":"host-alpha","boot_id":""}"#,
+            r#"{"type":"hello","protocol_version":1,"machine_name":"host-alpha","boot_id":" boot-1"}"#,
+            r#"{"type":"hello","protocol_version":1,"machine_name":"host-alpha","boot_id":"boot\n1"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ServerControl>(bad_hello).is_err(),
+                "expected ServerControl::Hello deserialization rejection for {bad_hello}"
+            );
+        }
         Ok(())
     }
 }

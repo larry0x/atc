@@ -15,6 +15,9 @@ pub enum ProtocolError {
     #[error("invalid machine name: {0}")]
     InvalidMachineName(#[from] MachineNameError),
 
+    #[error("invalid boot identifier: {0}")]
+    InvalidBootId(#[from] BootIdError),
+
     #[error("invalid UUID identifier: {0}")]
     InvalidUuid(#[from] uuid::Error),
 
@@ -47,6 +50,19 @@ pub enum MachineNameError {
     SurroundingWhitespace,
 
     #[error("machine name must not contain control characters")]
+    ControlCharacter,
+}
+
+/// Validation failure for [`crate::BootId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum BootIdError {
+    #[error("boot identifier must not be empty")]
+    Empty,
+
+    #[error("boot identifier must not have leading or trailing whitespace")]
+    SurroundingWhitespace,
+
+    #[error("boot identifier must not contain control characters")]
     ControlCharacter,
 }
 
@@ -256,6 +272,7 @@ mod tests {
 
         let errors = [
             ProtocolError::InvalidMachineName(MachineNameError::Empty),
+            ProtocolError::InvalidBootId(BootIdError::Empty),
             ProtocolError::InvalidUuid(uuid_err),
             ProtocolError::InvalidTimestamp(TimestampError::InvalidFormat),
             ProtocolError::InvalidSha256(Sha256ParseError::InvalidLength { actual: 0 }),

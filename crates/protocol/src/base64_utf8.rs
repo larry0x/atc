@@ -1,9 +1,8 @@
 use {
     core::fmt,
+    data_encoding::BASE64,
     serde::{Deserializer, Serializer, de::Visitor},
 };
-
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Serializes a UTF-8 `str` as canonical RFC 4648 Base64 so any `8`-mebibyte editable file
 /// (even one filled with JSON-escapable control characters such as `\t` or `\x1b`) expands
@@ -12,7 +11,7 @@ pub(crate) fn serialize<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error
 where
     S: Serializer,
 {
-    let encoded = encode_base64(value.as_bytes());
+    let encoded = BASE64.encode(value.as_bytes());
     serializer.serialize_str(&encoded)
 }
 
@@ -34,7 +33,15 @@ where
         where
             E: serde::de::Error,
         {
-            let bytes = decode_base64(v).map_err(E::custom)?;
+            let raw = v.as_bytes();
+            if raw
+                .iter()
+                .position(|&b| b == b'=')
+                .is_some_and(|idx| idx < raw.len().saturating_sub(2))
+            {
+                return Err(E::custom("non-canonical embedded Base64 padding"));
+            }
+            let bytes = BASE64.decode(raw).map_err(E::custom)?;
             String::from_utf8(bytes).map_err(E::custom)
         }
     }
@@ -42,119 +49,11 @@ where
     deserializer.deserialize_str(Base64Utf8Visitor)
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-
-    let out_len = input.len().div_ceil(3) * 4;
-    let mut out = String::with_capacity(out_len);
-    let (triples, remainder) = input.as_chunks::<3>();
-
-    for &[b0, b1, b2] in triples {
-        out.push(char::from(ALPHABET[usize::from(b0 >> 2)]));
-        out.push(char::from(
-            ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
-        ));
-        out.push(char::from(
-            ALPHABET[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))],
-        ));
-        out.push(char::from(ALPHABET[usize::from(b2 & 0x3f)]));
-    }
-
-    match remainder {
-        [] => {},
-        [b0] => {
-            out.push(char::from(ALPHABET[usize::from(b0 >> 2)]));
-            out.push(char::from(ALPHABET[usize::from((b0 & 0x03) << 4)]));
-            out.push('=');
-            out.push('=');
-        },
-        [b0, b1] => {
-            out.push(char::from(ALPHABET[usize::from(b0 >> 2)]));
-            out.push(char::from(
-                ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
-            ));
-            out.push(char::from(ALPHABET[usize::from((b1 & 0x0f) << 2)]));
-            out.push('=');
-        },
-        _ => {},
-    }
-
-    out
-}
-
-fn decode_base64(encoded: &str) -> Result<Vec<u8>, &'static str> {
-    let raw = encoded.as_bytes();
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !raw.len().is_multiple_of(4) {
-        return Err("Base64 payload length must be a multiple of 4");
-    }
-
-    let num_quads = raw.len() / 4;
-    let mut out = Vec::with_capacity(num_quads * 3);
-
-    for &[q0, q1, q2, q3] in raw[..(num_quads - 1) * 4].as_chunks::<4>().0 {
-        let v0 = decode_b64_nibble(q0)?;
-        let v1 = decode_b64_nibble(q1)?;
-        let v2 = decode_b64_nibble(q2)?;
-        let v3 = decode_b64_nibble(q3)?;
-        out.push((v0 << 2) | (v1 >> 4));
-        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-        out.push(((v2 & 0x03) << 6) | v3);
-    }
-
-    let last = &raw[(num_quads - 1) * 4..];
-    let v0 = decode_b64_nibble(last[0])?;
-    let v1 = decode_b64_nibble(last[1])?;
-
-    match (last[2], last[3]) {
-        (b'=', b'=') => {
-            if (v1 & 0x0f) != 0 {
-                return Err("non-canonical Base64 trailing padding bits");
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-        },
-        (q2, b'=') if q2 != b'=' => {
-            let v2 = decode_b64_nibble(q2)?;
-            if (v2 & 0x03) != 0 {
-                return Err("non-canonical Base64 trailing padding bits");
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-        },
-        (b'=', _) => {
-            return Err("invalid Base64 padding sequence");
-        },
-        (q2, q3) => {
-            let v2 = decode_b64_nibble(q2)?;
-            let v3 = decode_b64_nibble(q3)?;
-            out.push((v0 << 2) | (v1 >> 4));
-            out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-            out.push(((v2 & 0x03) << 6) | v3);
-        },
-    }
-
-    Ok(out)
-}
-
-const fn decode_b64_nibble(byte: u8) -> Result<u8, &'static str> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err("invalid Base64 character"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use {
         super::*,
+        proptest::prelude::*,
         serde::{Deserialize, Serialize},
     };
 
@@ -177,8 +76,10 @@ mod tests {
         ];
 
         for (plain, expected_b64) in vectors {
-            assert_eq!(encode_base64(plain.as_bytes()), expected_b64);
-            let decoded = decode_base64(expected_b64)?;
+            assert_eq!(BASE64.encode(plain.as_bytes()), expected_b64);
+            let decoded = BASE64
+                .decode(expected_b64.as_bytes())
+                .map_err(|err| err.to_string())?;
             assert_eq!(decoded, plain.as_bytes());
 
             let msg = SamplePayload {
@@ -210,6 +111,35 @@ mod tests {
                 serde_json::from_str::<SamplePayload>(&json).is_err(),
                 "expected deserialization rejection for {bad_b64:?}"
             );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn arbitrary_utf8_round_trips_and_respects_four_thirds_length_bound(content in ".*") {
+            let msg = SamplePayload { content: content.clone() };
+            let json = serde_json::to_string(&msg).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let encoded_len = content.len().div_ceil(3) * 4;
+            prop_assert_eq!(json.len(), r#"{"content":""}"#.len() + encoded_len);
+            let decoded: SamplePayload =
+                serde_json::from_str(&json).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(decoded, msg);
+        }
+
+        #[test]
+        fn arbitrary_non_utf8_bytes_are_rejected_after_valid_base64_encoding(raw in prop::collection::vec(any::<u8>(), 1..128)) {
+            let b64 = BASE64.encode(&raw);
+            let json = format!(r#"{{"content":"{b64}"}}"#);
+            let parsed: Result<SamplePayload, _> = serde_json::from_str(&json);
+            prop_assert_eq!(parsed.is_ok(), core::str::from_utf8(&raw).is_ok());
+        }
+
+        #[test]
+        fn accepted_base64_strings_are_always_canonical(raw in "[A-Za-z0-9+/=]{0,24}") {
+            let json = format!(r#"{{"content":"{raw}"}}"#);
+            if let Ok(parsed) = serde_json::from_str::<SamplePayload>(&json) {
+                prop_assert_eq!(BASE64.encode(parsed.content.as_bytes()), raw);
+            }
         }
     }
 }
