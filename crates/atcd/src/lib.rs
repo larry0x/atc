@@ -37,3 +37,4 @@ pub mod transport;
 pub mod tree_ops;
 pub mod watch_coalescer;
 pub mod workspace_ops;
+pub mod workspace_watch;

@@ -323,31 +323,30 @@ fn resolve_git_path(workspace_root: &Path, raw: &str) -> PathBuf {
     fs::canonicalize(&joined).unwrap_or(joined)
 }
 
-/// Computes the offline local [`WorkspaceGitSummary`] for `workspace_canon` (`docs/spec.md`
-/// Section `5.4.1`), performing zero network calls.
+/// Computes both the resolved local [`WorkspaceGitContext`] and offline [`WorkspaceGitSummary`]
+/// for `workspace_canon` in one pass, performing zero network calls.
 ///
-/// Returns `None` when `workspace_canon` is not inside a Git working tree (or if `git` is
-/// unavailable). Returns `Some(WorkspaceGitSummary { head_branch, ahead_of_default,
-/// behind_default })` inside a Git working tree, including unborn branches (`ahead_of_default:
-/// None, behind_default: None`) and detached `HEAD` (`head_branch: None`).
-pub async fn compute_workspace_git_summary(
+/// Returns `(None, None)` when `workspace_canon` is not inside a Git working tree (or if `git` is
+/// unavailable). Returns `(Some(ctx), Some(summary))` inside a Git working tree, including unborn
+/// branches (`ahead_of_default: None, behind_default: None`) and detached `HEAD`
+/// (`head_branch: None`).
+pub async fn compute_workspace_git_summary_and_context(
     workspace_canon: &CanonicalWorkspacePath,
     git_env: &GitEnv,
     timeout: Duration,
-) -> Option<WorkspaceGitSummary> {
+) -> (Option<WorkspaceGitContext>, Option<WorkspaceGitSummary>) {
     let ctx = match probe_git_context(workspace_canon, git_env, timeout).await {
         Ok(Some(ctx)) => ctx,
-        Ok(None) => return None,
+        Ok(None) => return (None, None),
         Err(err) => {
             tracing::debug!(
                 workspace = %workspace_canon,
                 %err,
                 "skipping WorkspaceGitSummary after git probe error"
             );
-            return None;
+            return (None, None);
         },
     };
-    let _ = ctx;
 
     let head_branch = match run_git_command(
         workspace_canon.as_path(),
@@ -408,11 +407,31 @@ pub async fn compute_workspace_git_summary(
         None => (None, None),
     };
 
-    Some(WorkspaceGitSummary {
-        head_branch,
-        ahead_of_default,
-        behind_default,
-    })
+    (
+        Some(ctx),
+        Some(WorkspaceGitSummary {
+            head_branch,
+            ahead_of_default,
+            behind_default,
+        }),
+    )
+}
+
+/// Computes the offline local [`WorkspaceGitSummary`] for `workspace_canon` (`docs/spec.md`
+/// Section `5.4.1`), performing zero network calls.
+///
+/// Returns `None` when `workspace_canon` is not inside a Git working tree (or if `git` is
+/// unavailable). Returns `Some(WorkspaceGitSummary { head_branch, ahead_of_default,
+/// behind_default })` inside a Git working tree, including unborn branches (`ahead_of_default:
+/// None, behind_default: None`) and detached `HEAD` (`head_branch: None`).
+pub async fn compute_workspace_git_summary(
+    workspace_canon: &CanonicalWorkspacePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+) -> Option<WorkspaceGitSummary> {
+    compute_workspace_git_summary_and_context(workspace_canon, git_env, timeout)
+        .await
+        .1
 }
 
 async fn resolve_offline_base_ref(
