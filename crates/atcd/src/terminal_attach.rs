@@ -271,14 +271,23 @@ impl TerminalSubscription {
         }
     }
 
-    /// Ingests a raw slice read from `RingLog` covering `[slice_start, slice_start + raw_bytes.len())`.
+    /// Ingests up to `queue_headroom()` bytes from a raw `RingLog` slice covering
+    /// `[slice_start, slice_start + raw_bytes.len())`.
     ///
+    /// - Respects `in_memory_queue_cap_bytes`: when `queue_headroom() == 0`, returns immediately
+    ///   without consuming bytes; otherwise stops advancing raw bytes as soon as `queued_bytes`
+    ///   reaches `in_memory_queue_cap_bytes` (leaving remaining raw bytes in [`SpillState::Ready`]
+    ///   for the next refill). Live-region refill strictly keeps `queued_len() <= in_memory_queue_cap_bytes`;
+    ///   historical refill stops immediately once `queued_len() >= in_memory_queue_cap_bytes`
+    ///   (a single buffered multi-byte non-query escape sequence released by [`ReplaySanitizer`]
+    ///   at its terminator may transiently overshoot very small caps by at most that one sequence).
     /// - Bytes with raw offset $o < o_{\text{san}}$ are sanitized through [`ReplaySanitizer`].
     /// - Crossing $o_{\text{san}}$ finalizes [`ReplaySanitizer`] (appending
     ///   [`EXITED_REPLAY_RESET_SUFFIX`] if `child_exited_at_attach` is `true`).
     /// - Bytes with raw offset $o \ge o_{\text{san}}$ are queued **verbatim**.
-    /// - Handles `RingLog` rotation gaps (`slice_start > next_raw_offset`) safely without
-    ///   splicing stale escape fragments or breaking contiguous `0x02` flow offsets.
+    /// - Handles `RingLog` rotation gaps (`slice_start > next_raw_offset`) by closing any open
+    ///   control strings via [`ReplaySanitizer::finish_at_gap`] even for a live child so post-gap
+    ///   live output is never hidden inside an unclosed OSC or DCS sequence.
     pub fn ingest_ring_slice(&mut self, slice_start: u64, raw_bytes: &[u8]) -> IngestOutcome {
         let next_raw_offset = match self.spill {
             SpillState::None => {
@@ -296,19 +305,26 @@ impl TerminalSubscription {
         let slice_end = slice_start.saturating_add(raw_bytes.len() as u64);
         self.live_raw_end_offset = self.live_raw_end_offset.max(slice_end);
 
-        // If `RingLog` rotated past `next_raw_offset`, finalize any open escape/control-string
-        // state in `sanitizer` so bytes before the rotation gap cannot leave an unclosed OSC/DCS
-        // or splice onto post-gap bytes.
+        if self.queue_headroom() == 0 {
+            return IngestOutcome {
+                raw_bytes_advanced: 0,
+                caught_up: false,
+            };
+        }
+
+        // If `RingLog` rotated past `next_raw_offset`, close any open escape/control-string state
+        // via `finish_at_gap` (regardless of whether the child is still running) so lost
+        // terminators cannot leave an OSC/DCS string open and swallow subsequent live output.
         if slice_start > next_raw_offset && self.sanitizer.is_some() {
             if slice_start < self.sanitization_watermark {
                 if let Some(old_san) = self.sanitizer.replace(ReplaySanitizer::new()) {
                     let mut tail = Vec::new();
-                    old_san.finish(true, &mut tail);
+                    old_san.finish_at_gap(false, &mut tail);
                     self.queued_bytes.extend(tail);
                 }
             } else if let Some(san) = self.sanitizer.take() {
                 let mut tail = Vec::new();
-                san.finish(self.child_exited_at_attach, &mut tail);
+                san.finish_at_gap(self.child_exited_at_attach, &mut tail);
                 self.queued_bytes.extend(tail);
             }
         }
@@ -320,25 +336,35 @@ impl TerminalSubscription {
             let skip = usize::try_from(effective_start - slice_start).unwrap_or(raw_bytes.len());
             &raw_bytes[skip.min(raw_bytes.len())..]
         };
-        let effective_end = effective_start.saturating_add(effective_bytes.len() as u64);
 
-        // 1. Historical region: raw offsets $o < o_{\text{san}}$ pass through `ReplaySanitizer`.
+        let mut consumed_len = 0_usize;
+
+        // 1. Historical region: raw offsets $o < o_{\text{san}}$ pass through `ReplaySanitizer`,
+        //    stopping as soon as `queued_bytes` reaches `in_memory_queue_cap_bytes`.
         if effective_start < self.sanitization_watermark {
-            let hist_len = usize::try_from(
+            let hist_avail = usize::try_from(
                 (self.sanitization_watermark - effective_start).min(effective_bytes.len() as u64),
             )
             .unwrap_or(effective_bytes.len());
-            let hist_bytes = &effective_bytes[..hist_len];
 
-            if let Some(san) = &mut self.sanitizer
-                && !hist_bytes.is_empty()
-            {
-                let mut out = Vec::with_capacity(hist_bytes.len());
-                san.push(hist_bytes, &mut out);
-                self.queued_bytes.extend(out);
+            if let Some(san) = &mut self.sanitizer {
+                let mut step_out = Vec::new();
+                for &byte in &effective_bytes[..hist_avail] {
+                    if self.queued_bytes.len() >= self.config.in_memory_queue_cap_bytes {
+                        break;
+                    }
+                    step_out.clear();
+                    san.push(core::slice::from_ref(&byte), &mut step_out);
+                    if !step_out.is_empty() {
+                        self.queued_bytes.extend(&step_out);
+                    }
+                    consumed_len += 1;
+                }
+            } else {
+                consumed_len = hist_avail;
             }
 
-            let hist_end = effective_start.saturating_add(hist_len as u64);
+            let hist_end = effective_start.saturating_add(consumed_len as u64);
             if hist_end >= self.sanitization_watermark
                 && let Some(san) = self.sanitizer.take()
             {
@@ -352,21 +378,23 @@ impl TerminalSubscription {
             self.queued_bytes.extend(tail);
         }
 
-        // 2. Live-attached overflow region: raw offsets $o \ge o_{\text{san}}$ pass verbatim.
-        let live_prefix_skip = usize::try_from(
-            self.sanitization_watermark
-                .saturating_sub(effective_start)
-                .min(effective_bytes.len() as u64),
-        )
-        .unwrap_or(effective_bytes.len());
-        let live_bytes = &effective_bytes[live_prefix_skip..];
-        if !live_bytes.is_empty() {
-            self.queued_bytes.extend(live_bytes);
+        // 2. Live-attached overflow region: raw offsets $o \ge o_{\text{san}}$ pass verbatim,
+        //    strictly bounded by `queue_headroom()`.
+        let after_hist_offset = effective_start.saturating_add(consumed_len as u64);
+        if after_hist_offset >= self.sanitization_watermark && consumed_len < effective_bytes.len()
+        {
+            let live_take = (effective_bytes.len() - consumed_len).min(self.queue_headroom());
+            if live_take > 0 {
+                self.queued_bytes
+                    .extend(&effective_bytes[consumed_len..consumed_len + live_take]);
+                consumed_len += live_take;
+            }
         }
 
+        let effective_end = effective_start.saturating_add(consumed_len as u64);
         let raw_bytes_advanced = effective_end.saturating_sub(next_raw_offset);
 
-        // 3. Advance spill cursor (and clear any prior backoff on successful refill).
+        // 3. Advance spill cursor (and clear any prior backoff on forward progress or catch-up).
         if effective_end >= self.live_raw_end_offset {
             if effective_end >= self.sanitization_watermark
                 && let Some(san) = self.sanitizer.take()
@@ -666,8 +694,9 @@ mod tests {
         assert_eq!(chunk.data, EXITED_REPLAY_RESET_SUFFIX);
         assert_eq!(exited_sub.pop_next_output_chunk(), None);
 
-        // 2. Rotation gap (`slice_start = 10_000_000 > next_raw_offset = 100`) keeps wire offsets
-        //    contiguous so `0x04` flow control never stalls.
+        // 2. Rotation gap (`slice_start = 10_000_000 > next_raw_offset = 64`) keeps wire offsets
+        //    contiguous so `0x04` flow control never stalls, and `ingest_ring_slice` enforces the
+        //    64-byte queue cap on oversized slices.
         let cfg = TerminalAttachConfig {
             flow_window_bytes: 64,
             max_output_chunk_bytes: 32,
@@ -675,20 +704,77 @@ mod tests {
             ..TerminalAttachConfig::default()
         };
         let mut gap_sub = TerminalSubscription::new(cfg, 0, 200, false);
-        gap_sub.ingest_ring_slice(0, &[b'H'; 100]);
+        let first_outcome = gap_sub.ingest_ring_slice(0, &[b'H'; 100]);
+        assert_eq!(first_outcome, IngestOutcome {
+            raw_bytes_advanced: 64,
+            caught_up: false,
+        });
+        assert_eq!(gap_sub.queued_len(), 64);
+        assert_eq!(gap_sub.spill_state(), SpillState::Ready {
+            next_raw_offset: 64,
+        });
         while let Some(c) = gap_sub.pop_next_output_chunk() {
             gap_sub.on_client_ack(c.stream_offset + c.data.len() as u64);
         }
-        assert_eq!(gap_sub.sent_wire_offset(), 100);
+        assert_eq!(gap_sub.sent_wire_offset(), 64);
 
         // Simulate RingLog having rotated far ahead to `10_000_000` (past `o_san = 200`).
         gap_sub.ingest_ring_slice(10_000_000, b"POST_GAP");
         let after_gap = gap_sub
             .pop_next_output_chunk()
             .expect("post-gap bytes must remain emittable within 64-byte flow window");
-        assert_eq!(after_gap.stream_offset, 100);
+        assert_eq!(after_gap.stream_offset, 64);
         assert_eq!(after_gap.data, b"POST_GAP");
         assert_eq!(gap_sub.in_flight_bytes(), 8);
+    }
+
+    #[test]
+    fn rotation_gap_past_watermark_closes_open_osc_so_live_output_stays_visible() {
+        #[derive(Default)]
+        struct PrintableCollector {
+            text: String,
+        }
+        impl vte::Perform for PrintableCollector {
+            fn print(&mut self, c: char) {
+                self.text.push(c);
+            }
+        }
+
+        let cfg = TerminalAttachConfig {
+            flow_window_bytes: 256,
+            max_output_chunk_bytes: 256,
+            in_memory_queue_cap_bytes: 256,
+            ..TerminalAttachConfig::default()
+        };
+        // Live child (`child_exited_at_attach == false`) with historical watermark `o_san = 100`.
+        let mut sub = TerminalSubscription::new(cfg, 0, 100, false);
+
+        // First refill ends mid-OSC (`InOscPassthrough`), leaving the OSC title unterminated.
+        let open_osc = b"\x1b]2;my-window-title";
+        sub.ingest_ring_slice(0, open_osc);
+
+        // Rotation drops the OSC terminator and skips past `o_san = 100` directly into live bytes.
+        sub.ingest_ring_slice(150, b"VISIBLE_LIVE_TEXT");
+
+        let mut wire = Vec::new();
+        while let Some(chunk) = sub.pop_next_output_chunk() {
+            wire.extend_from_slice(&chunk.data);
+            sub.on_client_ack(chunk.stream_offset + chunk.data.len() as u64);
+        }
+
+        let mut parser = vte::Parser::new();
+        let mut collector = PrintableCollector::default();
+        parser.advance(&mut collector, &wire);
+        assert_eq!(
+            collector.text, "VISIBLE_LIVE_TEXT",
+            "rotation gap must close open OSC via ST so post-gap live output is not swallowed"
+        );
+        assert!(
+            !wire
+                .windows(EXITED_REPLAY_RESET_SUFFIX.len())
+                .any(|w| w == EXITED_REPLAY_RESET_SUFFIX),
+            "live child rotation gap must not emit exited-child alt-screen reset suffix"
+        );
     }
 
     #[derive(Default)]
@@ -815,9 +901,12 @@ mod tests {
                     } else {
                         let start = usize::try_from(off).expect("fits usize");
                         let available_on_disk = historical.len() + live_pushed;
-                        let end = (start + refill_step.min(sub.queue_headroom().max(1)))
-                            .min(available_on_disk);
-                        sub.ingest_ring_slice(off, &disk_ring[start..end]);
+                        // Deliberately pass the full available disk slice (often exceeding
+                        // `queue_cap`) to verify `ingest_ring_slice` enforces the queue cap.
+                        sub.ingest_ring_slice(off, &disk_ring[start..available_on_disk]);
+                        if off >= o_san {
+                            prop_assert!(sub.queued_len() <= queue_cap);
+                        }
                     }
                 } else if let Some(dl) = sub.next_backoff_deadline() {
                     now = dl;

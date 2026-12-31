@@ -456,8 +456,13 @@ mod tests {
     async fn version_probe_timeout_kills_background_helpers_without_leaking_processes()
     -> Result<(), Box<dyn core::error::Error>> {
         use {
-            nix::sys::stat::Mode,
-            std::io::{BufRead, BufReader, Read},
+            nix::{
+                errno::Errno,
+                fcntl::{OFlag, open},
+                poll::{PollFd, PollFlags, PollTimeout, poll},
+                sys::stat::Mode,
+            },
+            std::os::fd::AsFd,
         };
 
         let root = make_test_root("timeout")?;
@@ -466,43 +471,67 @@ mod tests {
         let slow_bin = root.join("slow-harness");
 
         // The background helper writes `READY\n` and then holds the FIFO write end open via
-        // `exec sleep 30`. Opening the FIFO `O_RDONLY` on a blocking thread blocks until the
-        // helper opens it for writing, reads `READY`, and observes `EOF` the instant the kernel
-        // closes the helper's descriptor upon `SIGKILL` (even without PID `1` zombie reaping).
+        // `exec sleep 30`. Opening the FIFO `O_RDONLY | O_NONBLOCK` never blocks if the probe
+        // times out before the helper starts: we poll with a strict wall-clock deadline for
+        // `READY\n`, then poll for `EOF` (`read == 0`) once `SIGKILL` closes the write end.
         let script = format!(
             "#!/bin/sh\n(printf 'READY\\n'; exec sleep 30) > '{}' &\nwait\n",
             fifo_path.display()
         );
         write_executable_script(&slow_bin, &script)?;
 
-        let fifo_for_reader = fifo_path.clone();
+        let fifo_fd = open(
+            &fifo_path,
+            OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+
         let fifo_task = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            let file = fs::File::open(&fifo_for_reader)
-                .map_err(|err| format!("opening FIFO O_RDONLY failed: {err}"))?;
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .map_err(|err| format!("reading READY from FIFO failed: {err}"))?;
-            if line.trim() != "READY" {
-                return Err(format!("unexpected FIFO line: {line:?}"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut received = Vec::new();
+            let mut saw_ready = false;
+            let mut buf = [0_u8; 64];
+
+            while std::time::Instant::now() < deadline {
+                match nix::unistd::read(&fifo_fd, &mut buf) {
+                    Ok(0) => {
+                        if saw_ready {
+                            return Ok(());
+                        }
+                        // No writer has opened the FIFO yet; yield briefly without busy-spinning.
+                        std::thread::sleep(Duration::from_millis(5));
+                    },
+                    Ok(n) => {
+                        received.extend_from_slice(&buf[..n]);
+                        if received.windows(b"READY\n".len()).any(|w| w == b"READY\n") {
+                            saw_ready = true;
+                        }
+                    },
+                    Err(Errno::EAGAIN) => {
+                        let rem_ms = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_millis()
+                            .clamp(1, 50) as u16;
+                        let mut pfd = [PollFd::new(fifo_fd.as_fd(), PollFlags::POLLIN)];
+                        let _ = poll(&mut pfd, PollTimeout::from(rem_ms));
+                    },
+                    Err(Errno::EINTR) => continue,
+                    Err(err) => return Err(format!("reading FIFO failed: {err}")),
+                }
             }
-            let mut drain = Vec::new();
-            reader
-                .read_to_end(&mut drain)
-                .map_err(|err| format!("waiting for FIFO EOF failed: {err}"))?;
-            Ok(())
+
+            if !saw_ready {
+                Err("timed out waiting for background helper to write READY to FIFO".to_owned())
+            } else {
+                Err("background helper kept FIFO open after probe timeout".to_owned())
+            }
         });
 
         let started = std::time::Instant::now();
-        let version = probe_executable_version(&slow_bin, Duration::from_millis(250)).await;
+        let version = probe_executable_version(&slow_bin, Duration::from_millis(350)).await;
         assert_eq!(version, None);
 
-        let fifo_res = tokio::time::timeout(Duration::from_secs(2), fifo_task)
-            .await
-            .map_err(|_| {
-                std::io::Error::other("background helper kept FIFO open after probe timeout")
-            })??;
+        let fifo_res = fifo_task.await?;
         fifo_res.map_err(std::io::Error::other)?;
         assert!(
             started.elapsed() < Duration::from_secs(2),

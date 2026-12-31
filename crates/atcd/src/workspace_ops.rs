@@ -1,13 +1,24 @@
 use {
     crate::store::CanonicalWorkspacePath,
     atc_protocol::{HomeSubPath, RpcError, RpcErrorCode},
-    nix::errno::Errno,
+    nix::{
+        errno::Errno,
+        fcntl::{OFlag, open, openat},
+        sys::stat::{Mode, mkdirat},
+    },
     std::{
         fs,
         io::ErrorKind,
+        os::fd::{AsFd, OwnedFd},
         path::{Component, Path, PathBuf},
     },
 };
+
+const DIR_OPEN_FLAGS: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_CLOEXEC);
+const DIR_NOFOLLOW_FLAGS: OFlag = DIR_OPEN_FLAGS.union(OFlag::O_NOFOLLOW);
+const DEFAULT_DIR_MODE: Mode = Mode::from_bits_truncate(0o777);
 
 /// Resolves `$HOME/<sub_path>` segment-by-segment, verifying symbolic-link containment inside
 /// canonical `$HOME` prior to creating any missing directory on disk (`docs/spec.md` Sections
@@ -42,10 +53,14 @@ pub fn resolve_or_create_workspace_dir(
         ));
     }
 
+    let mut current_dir_fd = open(&home_canon, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| map_errno(err, "opening canonical $HOME directory"))?;
     let mut current_canon = home_canon.clone();
     for segment in sub_path.as_str().split('/').filter(|s| !s.is_empty()) {
-        current_canon = step_or_create_contained_segment(&home_canon, &current_canon, segment)?;
+        (current_dir_fd, current_canon) =
+            step_or_create_contained_segment(&home_canon, current_dir_fd, &current_canon, segment)?;
     }
+    drop(current_dir_fd);
 
     let final_canon = fs::canonicalize(&current_canon)
         .map_err(|err| map_io_error(&err, "canonicalizing workspace directory"))?;
@@ -74,25 +89,50 @@ pub fn resolve_or_create_workspace_dir(
 
 fn step_or_create_contained_segment(
     home_canon: &Path,
+    parent_fd: OwnedFd,
     current_canon: &Path,
     segment: &str,
-) -> Result<PathBuf, RpcError> {
-    let candidate = current_canon.join(segment);
-    match fs::symlink_metadata(&candidate) {
-        Ok(meta) => resolve_existing_entry(home_canon, current_canon, &candidate, meta.file_type()),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            create_contained_directory(home_canon, current_canon, &candidate)
+) -> Result<(OwnedFd, PathBuf), RpcError> {
+    match openat(&parent_fd, segment, DIR_NOFOLLOW_FLAGS, Mode::empty()) {
+        Ok(child_fd) => {
+            let candidate = current_canon.join(segment);
+            let resolved = fs::canonicalize(&candidate).map_err(|err| {
+                map_io_error(&err, "canonicalizing existing workspace path segment")
+            })?;
+            if !resolved.starts_with(home_canon) {
+                return Err(RpcError::new(
+                    RpcErrorCode::InvalidPath,
+                    "workspace path segment resolves outside $HOME",
+                ));
+            }
+            Ok((child_fd, resolved))
         },
-        Err(err) => Err(map_io_error(&err, "inspecting workspace path segment")),
+        Err(Errno::ENOENT) => {
+            create_contained_directory(home_canon, parent_fd, current_canon, segment)
+        },
+        Err(Errno::ELOOP | Errno::ENOTDIR | Errno::EMLINK) => {
+            // `O_NOFOLLOW | O_DIRECTORY` fails with `ELOOP` (Linux/macOS on symlink; BSD variants
+            // may also report `EMLINK`) or `ENOTDIR` (non-directory file).
+            let candidate = current_canon.join(segment);
+            let meta = fs::symlink_metadata(&candidate)
+                .map_err(|err| map_io_error(&err, "inspecting workspace path segment"))?;
+            resolve_existing_non_direct_entry(
+                home_canon,
+                current_canon,
+                &candidate,
+                meta.file_type(),
+            )
+        },
+        Err(err) => Err(map_errno(err, "opening workspace path segment")),
     }
 }
 
-fn resolve_existing_entry(
+fn resolve_existing_non_direct_entry(
     home_canon: &Path,
     current_canon: &Path,
     candidate: &Path,
     file_type: fs::FileType,
-) -> Result<PathBuf, RpcError> {
+) -> Result<(OwnedFd, PathBuf), RpcError> {
     if file_type.is_symlink() {
         match fs::canonicalize(candidate) {
             Ok(resolved) => {
@@ -108,7 +148,9 @@ fn resolve_existing_entry(
                         "symbolic link in workspace path points to a non-directory",
                     ));
                 }
-                return Ok(resolved);
+                let target_fd = open(&resolved, DIR_NOFOLLOW_FLAGS, Mode::empty())
+                    .map_err(|err| map_errno(err, "opening resolved symbolic link target"))?;
+                return Ok((target_fd, resolved));
             },
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 // Dangling symlink: inspect link target so escaping symlinks report `InvalidPath`,
@@ -152,23 +194,26 @@ fn resolve_existing_entry(
             "workspace path segment resolves outside $HOME",
         ));
     }
-    if !resolved.is_dir() {
-        return Err(RpcError::new(
-            RpcErrorCode::NotADirectory,
-            "workspace path segment is not a directory",
-        ));
-    }
-    Ok(resolved)
+    let dir_fd = open(&resolved, DIR_OPEN_FLAGS, Mode::empty())
+        .map_err(|err| map_errno(err, "opening canonical workspace directory segment"))?;
+    Ok((dir_fd, resolved))
 }
 
 fn create_contained_directory(
     home_canon: &Path,
+    parent_fd: OwnedFd,
     current_canon: &Path,
-    candidate: &Path,
-) -> Result<PathBuf, RpcError> {
-    match fs::create_dir(candidate) {
+    segment: &str,
+) -> Result<(OwnedFd, PathBuf), RpcError> {
+    // Create the child directly relative to the already-verified, inode-pinned `parent_fd` via
+    // `mkdirat(2)` so replacing an ancestor directory with a symlink concurrently cannot redirect
+    // directory creation outside `$HOME`.
+    match mkdirat(parent_fd.as_fd(), segment, DEFAULT_DIR_MODE) {
         Ok(()) => {
-            let resolved = fs::canonicalize(candidate)
+            let child_fd = openat(&parent_fd, segment, DIR_NOFOLLOW_FLAGS, Mode::empty())
+                .map_err(|err| map_errno(err, "opening created workspace directory"))?;
+            let candidate = current_canon.join(segment);
+            let resolved = fs::canonicalize(&candidate)
                 .map_err(|err| map_io_error(&err, "canonicalizing created workspace directory"))?;
             if !resolved.starts_with(home_canon) {
                 return Err(RpcError::new(
@@ -182,16 +227,25 @@ fn create_contained_directory(
                     "created workspace path is not a directory",
                 ));
             }
-            Ok(resolved)
+            Ok((child_fd, resolved))
         },
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            // Handle concurrent creation races safely by re-inspecting via `symlink_metadata`.
-            let meta = fs::symlink_metadata(candidate)
-                .map_err(|meta_err| map_io_error(&meta_err, "re-inspecting workspace segment"))?;
-            resolve_existing_entry(home_canon, current_canon, candidate, meta.file_type())
+        Err(Errno::EEXIST) => {
+            // Concurrent creation race: re-open pinned child via `openat(O_NOFOLLOW)` or inspect
+            // if the racing creator placed a symlink or non-directory file.
+            step_or_create_contained_segment(home_canon, parent_fd, current_canon, segment)
         },
-        Err(err) => Err(map_io_error(&err, "creating workspace directory")),
+        Err(err) => Err(map_errno(err, "creating workspace directory")),
     }
+}
+
+fn map_errno(err: Errno, context: &str) -> RpcError {
+    let code = match err {
+        Errno::EACCES | Errno::EPERM => RpcErrorCode::PermissionDenied,
+        Errno::ENOTDIR => RpcErrorCode::NotADirectory,
+        Errno::ELOOP | Errno::EINVAL => RpcErrorCode::InvalidPath,
+        _ => RpcErrorCode::IoError,
+    };
+    RpcError::new(code, &format!("{context}: {err}"))
 }
 
 fn lexical_resolve_link(parent_canon: &Path, raw_target: &Path) -> PathBuf {
