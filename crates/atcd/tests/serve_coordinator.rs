@@ -484,8 +484,8 @@ async fn multi_client_unix_and_tcp_broadcast_workspace_lifecycle_and_reject_syml
     tcp_client
         .send_control(&ClientControl::Request {
             id: RequestId::new(4),
-            op: RequestOp::ReadGitChanges {
-                workspace_id: ws_id,
+            op: RequestOp::GetAgentTabState {
+                tab_id: TabId::from_bytes([0xee; 16]),
             },
         })
         .await?;

@@ -9,8 +9,9 @@ use {
         },
     },
     atc_protocol::{
-        DaemonEvent, HomeSubPath, RelFilePath, RequestOp, ResponseBody, RpcError, RpcErrorCode,
-        SeqNo, SequencedSnapshot, Sha256Digest, TabId, WorkspaceGitSummary, WorkspaceId,
+        DaemonEvent, DiffSection, HomeSubPath, RelFilePath, RequestOp, ResponseBody, RpcError,
+        RpcErrorCode, SeqNo, SequencedSnapshot, Sha256Digest, TabId, WorkspaceGitSummary,
+        WorkspaceId,
     },
     std::io::ErrorKind,
 };
@@ -59,6 +60,14 @@ pub enum RequestDispatch {
         rel_path: RelFilePath,
         content: String,
         expected_sha256: Sha256Digest,
+    },
+    AsyncReadGitChanges {
+        workspace_id: WorkspaceId,
+    },
+    AsyncReadGitDiff {
+        workspace_id: WorkspaceId,
+        section: DiffSection,
+        rel_path: RelFilePath,
     },
     ImmediateError(RpcError),
 }
@@ -131,6 +140,18 @@ pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDi
             content,
             expected_sha256,
         },
+        RequestOp::ReadGitChanges { workspace_id } => {
+            RequestDispatch::AsyncReadGitChanges { workspace_id }
+        },
+        RequestOp::ReadGitDiff {
+            workspace_id,
+            section,
+            rel_path,
+        } => RequestDispatch::AsyncReadGitDiff {
+            workspace_id,
+            section,
+            rel_path,
+        },
         other => RequestDispatch::ImmediateError(stub_rpc_error(&other, harnesses)),
     }
 }
@@ -154,10 +175,6 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
                 )
             }
         },
-        RequestOp::ReadGitChanges { .. } | RequestOp::ReadGitDiff { .. } => RpcError::new(
-            RpcErrorCode::IoError,
-            "workspace Git change and diff RPCs are not yet implemented (planned for Phase 3)",
-        ),
         RequestOp::GetAgentTabState { .. }
         | RequestOp::SendAgentPrompt { .. }
         | RequestOp::CancelAgentTurn { .. }
@@ -177,7 +194,9 @@ pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
         | RequestOp::CloseTerminalTab { .. }
         | RequestOp::ReadWorkspaceTree { .. }
         | RequestOp::ReadFile { .. }
-        | RequestOp::WriteFile { .. } => RpcError::new(
+        | RequestOp::WriteFile { .. }
+        | RequestOp::ReadGitChanges { .. }
+        | RequestOp::ReadGitDiff { .. } => RpcError::new(
             RpcErrorCode::IoError,
             "operation should be handled directly rather than stubbed",
         ),
@@ -556,19 +575,33 @@ mod tests {
                 workspace_id: ws_id,
             }
         );
-        // Phase 3 remaining Git ops and unimplemented Phase 4 ops return deterministic `IoError`.
-        assert!(matches!(
+        assert_eq!(
             classify_request(
                 RequestOp::ReadGitChanges {
-                    workspace_id: ws_id
+                    workspace_id: ws_id,
                 },
-                &cfg
+                &cfg,
             ),
-            RequestDispatch::ImmediateError(RpcError {
-                code: RpcErrorCode::IoError,
-                ..
-            })
-        ));
+            RequestDispatch::AsyncReadGitChanges {
+                workspace_id: ws_id,
+            }
+        );
+        assert_eq!(
+            classify_request(
+                RequestOp::ReadGitDiff {
+                    workspace_id: ws_id,
+                    section: DiffSection::Staged,
+                    rel_path: RelFilePath::try_new("src/lib.rs").expect("valid rel_path"),
+                },
+                &cfg,
+            ),
+            RequestDispatch::AsyncReadGitDiff {
+                workspace_id: ws_id,
+                section: DiffSection::Staged,
+                rel_path: RelFilePath::try_new("src/lib.rs").expect("valid rel_path"),
+            }
+        );
+        // Unimplemented Phase 4 ops return deterministic `IoError`.
         assert!(matches!(
             classify_request(RequestOp::GetAgentTabState { tab_id }, &cfg),
             RequestDispatch::ImmediateError(RpcError {

@@ -1,19 +1,30 @@
 use {
     crate::{
         fd_util::ProcessGroupChild,
+        file_ops::{read_workspace_file_diff_blob, verify_workspace_path_no_escaping_symlink},
+        git_diff::{DiffBlob, build_file_diff, diff_labels},
         git_parse::{
             FALLBACK_BASE_REFS, GitParseError, LocalBaseRefCandidates,
-            parse_rev_list_left_right_count, select_default_base_ref,
+            parse_rev_list_left_right_count, parse_staged_raw_diff_z, parse_status_porcelain_v2_z,
+            select_default_base_ref,
         },
         store::CanonicalWorkspacePath,
     },
-    atc_protocol::WorkspaceGitSummary,
-    core::time::Duration,
+    atc_protocol::{
+        DiffSection, FileDiff, GitChanges, MAX_EDITABLE_FILE_LEN, MAX_FRAME_PAYLOAD_LEN,
+        RelFilePath, RequestId, ResponseBody, RpcError, RpcErrorCode, ServerControl,
+        WorkspaceGitSummary,
+    },
+    core::{future::Future, time::Duration},
     std::{
         fs,
-        io::ErrorKind,
+        io::{self, ErrorKind},
         path::{Path, PathBuf},
         process::{ExitStatus, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     },
     thiserror::Error,
     tokio::{
@@ -488,4 +499,664 @@ async fn resolve_offline_base_ref(
         has_heads_master,
     };
     select_default_base_ref(&candidates).map(str::to_owned)
+}
+
+/// Computes staged and unstaged Git changes for `workspace_canon` (`docs/spec.md` Section `5.4.4`).
+///
+/// Returns `GitChanges { is_git_repo: false, head_branch: None, staged: [], unstaged: [] }` when
+/// `workspace_canon` is outside a Git working tree (or if `git` is unavailable). Otherwise invokes
+/// `git -c diff.renames=true status --porcelain=v2 -z --branch --untracked-files=all --renames`
+/// and parses staged (`M`, `A`, `D`, `R`) and unstaged (`M`, `D`, plus untracked normalized to
+/// `A`) entries scoped to `show_prefix`, verifying the serialized response fits within
+/// [`MAX_FRAME_PAYLOAD_LEN`].
+pub async fn read_git_changes(
+    workspace_canon: &CanonicalWorkspacePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+) -> Result<GitChanges, RpcError> {
+    read_git_changes_with_max_payload(workspace_canon, git_env, timeout, MAX_FRAME_PAYLOAD_LEN)
+        .await
+}
+
+async fn read_git_changes_with_max_payload(
+    workspace_canon: &CanonicalWorkspacePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+    max_payload_bytes: usize,
+) -> Result<GitChanges, RpcError> {
+    let ctx = match probe_git_context(workspace_canon, git_env, timeout).await {
+        Ok(Some(ctx)) => ctx,
+        Ok(None) => {
+            return Ok(GitChanges {
+                is_git_repo: false,
+                head_branch: None,
+                staged: Vec::new(),
+                unstaged: Vec::new(),
+            });
+        },
+        Err(GitExecError::GitNotFound) => {
+            tracing::debug!(
+                workspace = %workspace_canon,
+                "git executable unavailable; returning is_git_repo = false for ReadGitChanges"
+            );
+            return Ok(GitChanges {
+                is_git_repo: false,
+                head_branch: None,
+                staged: Vec::new(),
+                unstaged: Vec::new(),
+            });
+        },
+        Err(err) => {
+            return Err(RpcError::new(
+                RpcErrorCode::IoError,
+                &format!("failed to probe Git repository context: {err}"),
+            ));
+        },
+    };
+
+    let output = run_git_command(
+        workspace_canon.as_path(),
+        &[
+            "-c",
+            "diff.renames=true",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+            "--renames",
+        ],
+        None,
+        git_env,
+        timeout,
+        max_payload_bytes,
+    )
+    .await
+    .map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("running git status failed: {err}"),
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "git status exited with status {:?}: {}",
+                output.status.code(),
+                stderr.trim()
+            ),
+        ));
+    }
+
+    let changes = parse_status_porcelain_v2_z(&output.stdout, &ctx.show_prefix).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("parsing git status output failed: {err}"),
+        )
+    })?;
+
+    ensure_git_changes_fits_frame(changes, max_payload_bytes)
+}
+
+/// Computes a unified [`FileDiff`] for `rel_path` in either [`DiffSection::Staged`] (`HEAD` vs.
+/// Git index) or [`DiffSection::Unstaged`] (Git index vs. working tree) (`docs/spec.md` Section
+/// `5.4.4`).
+pub async fn read_git_diff(
+    workspace_canon: &CanonicalWorkspacePath,
+    section: DiffSection,
+    rel_path: &RelFilePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+) -> Result<FileDiff, RpcError> {
+    match read_git_diff_cancellable(
+        workspace_canon,
+        section,
+        rel_path,
+        git_env,
+        timeout,
+        core::future::pending(),
+    )
+    .await?
+    {
+        Some(diff) => Ok(diff),
+        None => Err(RpcError::new(
+            RpcErrorCode::IoError,
+            "ReadGitDiff cancelled unexpectedly",
+        )),
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Cancellable variant of [`read_git_diff`] returning `Ok(None)` when `abort` resolves.
+///
+/// Guarantees any in-flight `spawn_blocking` filesystem check/read or `imara-diff` computation
+/// finishes before this future resolves to `Ok(None)`, so caller concurrency permits remain held
+/// until blocking threads exit, while any active `git` subprocess group is terminated immediately
+/// via `ProcessGroupChild::drop`.
+pub async fn read_git_diff_cancellable(
+    workspace_canon: &CanonicalWorkspacePath,
+    section: DiffSection,
+    rel_path: &RelFilePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+    abort: impl Future<Output = ()>,
+) -> Result<Option<FileDiff>, RpcError> {
+    read_git_diff_cancellable_with_max_payload(
+        workspace_canon,
+        section,
+        rel_path,
+        git_env,
+        timeout,
+        MAX_FRAME_PAYLOAD_LEN,
+        abort,
+    )
+    .await
+}
+
+async fn read_git_diff_cancellable_with_max_payload(
+    workspace_canon: &CanonicalWorkspacePath,
+    section: DiffSection,
+    rel_path: &RelFilePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+    max_payload_bytes: usize,
+    abort: impl Future<Output = ()>,
+) -> Result<Option<FileDiff>, RpcError> {
+    let mut abort = std::pin::pin!(abort);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+
+    // Step 1: Probe Git context (purely async `ProcessGroupChild`).
+    let ctx = tokio::select! {
+        biased;
+        () = &mut abort => return Ok(None),
+        res = probe_git_context(workspace_canon, git_env, timeout) => match res {
+            Ok(Some(ctx)) => ctx,
+            Ok(None) | Err(GitExecError::GitNotFound) => {
+                return Err(RpcError::new(
+                    RpcErrorCode::IoError,
+                    "workspace is not inside a Git repository",
+                ));
+            },
+            Err(err) => {
+                return Err(RpcError::new(
+                    RpcErrorCode::IoError,
+                    &format!("failed to probe Git repository context: {err}"),
+                ));
+            },
+        },
+    };
+
+    // Step 2: Validate workspace containment on disk (and read bounded working-tree bytes for
+    // `DiffSection::Unstaged`) inside `spawn_blocking`, awaiting exit on abort so concurrency
+    // permits stay held until blocking work stops.
+    let wt_blob = match section {
+        DiffSection::Staged => {
+            let root = workspace_canon.clone();
+            let rel = rel_path.clone();
+            let mut handle = tokio::task::spawn_blocking(move || {
+                verify_workspace_path_no_escaping_symlink(&root, &rel)
+            });
+            tokio::select! {
+                biased;
+                () = &mut abort => {
+                    cancelled.store(true, Ordering::Release);
+                    handle.abort();
+                    if let Err(err) = handle.await {
+                        tracing::debug!(%err, "aborted ReadGitDiff symlink check exited");
+                    }
+                    return Ok(None);
+                },
+                join_res = &mut handle => {
+                    join_res.map_err(|err| {
+                        RpcError::new(
+                            RpcErrorCode::IoError,
+                            &format!("ReadGitDiff path validation task failed: {err}"),
+                        )
+                    })??;
+                },
+            }
+            None
+        },
+        DiffSection::Unstaged => {
+            let root = workspace_canon.clone();
+            let rel = rel_path.clone();
+            let cancel_flag = Arc::clone(&cancelled);
+            let mut handle = tokio::task::spawn_blocking(move || {
+                read_workspace_file_diff_blob(&root, &rel, &cancel_flag)
+            });
+            let blob = tokio::select! {
+                biased;
+                () = &mut abort => {
+                    cancelled.store(true, Ordering::Release);
+                    handle.abort();
+                    if let Err(err) = handle.await {
+                        tracing::debug!(%err, "aborted ReadGitDiff working-tree read exited");
+                    }
+                    return Ok(None);
+                },
+                join_res = &mut handle => {
+                    let read_res = join_res.map_err(|err| {
+                        RpcError::new(
+                            RpcErrorCode::IoError,
+                            &format!("ReadGitDiff working-tree read task failed: {err}"),
+                        )
+                    })??;
+                    match read_res {
+                        Some(blob) => blob,
+                        None => return Ok(None),
+                    }
+                },
+            };
+            Some(blob)
+        },
+    };
+
+    // Step 3: Load Git object blobs with `cat-file -s` pre-size checks (capped at `F_max`).
+    let git_phase = async {
+        let workspace_dir = workspace_canon.as_path();
+        let repo_path = join_repo_path(&ctx.show_prefix, rel_path);
+
+        match section {
+            DiffSection::Staged => {
+                resolve_staged_diff_sides(
+                    workspace_dir,
+                    &ctx.show_prefix,
+                    &repo_path,
+                    rel_path,
+                    git_env,
+                    timeout,
+                    max_payload_bytes,
+                )
+                .await
+            },
+            DiffSection::Unstaged => {
+                let new_blob = wt_blob.unwrap_or(DiffBlob::Missing);
+                let index_spec = format!(":0:{repo_path}");
+                let old_blob =
+                    match read_git_blob_by_spec(workspace_dir, &index_spec, git_env, timeout)
+                        .await?
+                    {
+                        DiffBlob::Missing => {
+                            // Unmerged paths during merge/rebase conflicts have stage 2 (`ours`)
+                            // instead of stage 0; untracked files have neither and remain `Missing`.
+                            let stage2_spec = format!(":2:{repo_path}");
+                            read_git_blob_by_spec(workspace_dir, &stage2_spec, git_env, timeout)
+                                .await?
+                        },
+                        found => found,
+                    };
+                let (old_label, new_label) = labels_for_sides(rel_path, &old_blob, &new_blob);
+                Ok((old_label, new_label, old_blob, new_blob))
+            },
+        }
+    };
+
+    let (old_label, new_label, old_blob, new_blob) = tokio::select! {
+        biased;
+        () = &mut abort => return Ok(None),
+        res = git_phase => res?,
+    };
+
+    // Step 4: Run Histogram diffing and wire-frame budget check off the async executor.
+    let mut diff_handle = tokio::task::spawn_blocking(move || {
+        let diff = build_file_diff(&old_label, &new_label, &old_blob, &new_blob);
+        ensure_file_diff_fits_frame(diff, max_payload_bytes)
+    });
+
+    tokio::select! {
+        biased;
+        () = &mut abort => {
+            diff_handle.abort();
+            if let Err(err) = diff_handle.await {
+                tracing::debug!(%err, "aborted ReadGitDiff build task exited");
+            }
+            Ok(None)
+        },
+        join_res = &mut diff_handle => {
+            let diff = join_res.map_err(|err| {
+                RpcError::new(
+                    RpcErrorCode::IoError,
+                    &format!("ReadGitDiff compute task failed: {err}"),
+                )
+            })??;
+            Ok(Some(diff))
+        },
+    }
+}
+
+async fn resolve_staged_diff_sides(
+    workspace_dir: &Path,
+    show_prefix: &str,
+    repo_path: &str,
+    rel_path: &RelFilePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+    max_raw_diff_bytes: usize,
+) -> Result<(String, String, DiffBlob, DiffBlob), RpcError> {
+    let raw_diff = run_git_command(
+        workspace_dir,
+        &[
+            "-c",
+            "diff.renames=true",
+            "diff",
+            "--cached",
+            "-M",
+            "--no-abbrev",
+            "--raw",
+            "-z",
+        ],
+        None,
+        git_env,
+        timeout,
+        max_raw_diff_bytes,
+    )
+    .await
+    .map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("running git diff --cached failed: {err}"),
+        )
+    })?;
+
+    if !raw_diff.status.success() {
+        let stderr = String::from_utf8_lossy(&raw_diff.stderr);
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "git diff --cached exited with status {:?}: {}",
+                raw_diff.status.code(),
+                stderr.trim()
+            ),
+        ));
+    }
+
+    let staged_entries = parse_staged_raw_diff_z(&raw_diff.stdout, show_prefix).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("parsing git diff --cached output failed: {err}"),
+        )
+    })?;
+
+    if let Some(entry) = staged_entries
+        .into_iter()
+        .find(|entry| entry.rel_path == *rel_path)
+    {
+        let old_blob =
+            read_git_blob_by_spec(workspace_dir, &entry.old_oid, git_env, timeout).await?;
+        let new_blob =
+            read_git_blob_by_spec(workspace_dir, &entry.new_oid, git_env, timeout).await?;
+
+        let (old_label, new_label) = if entry.status_code == 'A' || is_null_oid(&entry.old_oid) {
+            diff_labels(None, Some(rel_path))
+        } else if entry.status_code == 'D' || is_null_oid(&entry.new_oid) {
+            diff_labels(Some(rel_path), None)
+        } else if matches!(entry.status_code, 'R' | 'C') {
+            if let Some(orig_rel) = &entry.orig_rel_path {
+                diff_labels(Some(orig_rel), Some(rel_path))
+            } else if let Some(orig_repo) = &entry.orig_repo_path {
+                (format!("a/{orig_repo}"), format!("b/{rel_path}"))
+            } else {
+                diff_labels(Some(rel_path), Some(rel_path))
+            }
+        } else {
+            diff_labels(Some(rel_path), Some(rel_path))
+        };
+
+        return Ok((old_label, new_label, old_blob, new_blob));
+    }
+
+    // No staged diff record for `rel_path`: fall back to direct `HEAD` vs. index lookup (yields
+    // empty hunks when unchanged or missing from both).
+    let head_spec = format!("HEAD:{repo_path}");
+    let index_spec = format!(":0:{repo_path}");
+    let old_blob = read_git_blob_by_spec(workspace_dir, &head_spec, git_env, timeout).await?;
+    let new_blob = read_git_blob_by_spec(workspace_dir, &index_spec, git_env, timeout).await?;
+    let (old_label, new_label) = labels_for_sides(rel_path, &old_blob, &new_blob);
+    Ok((old_label, new_label, old_blob, new_blob))
+}
+
+fn labels_for_sides(
+    rel_path: &RelFilePath,
+    old_blob: &DiffBlob,
+    new_blob: &DiffBlob,
+) -> (String, String) {
+    match (old_blob, new_blob) {
+        (DiffBlob::Missing, DiffBlob::Missing) => diff_labels(Some(rel_path), Some(rel_path)),
+        (DiffBlob::Missing, _) => diff_labels(None, Some(rel_path)),
+        (_, DiffBlob::Missing) => diff_labels(Some(rel_path), None),
+        _ => diff_labels(Some(rel_path), Some(rel_path)),
+    }
+}
+
+/// Probes `spec`'s Git object size via `git cat-file -s` prior to reading at most `F_max + 1`
+/// bytes via `git cat-file blob`, preventing unbounded memory allocation on large blobs.
+async fn read_git_blob_by_spec(
+    workspace_dir: &Path,
+    spec: &str,
+    git_env: &GitEnv,
+    timeout: Duration,
+) -> Result<DiffBlob, RpcError> {
+    if is_null_oid(spec) {
+        return Ok(DiffBlob::Missing);
+    }
+
+    let size_out = run_git_command(
+        workspace_dir,
+        &["cat-file", "-s", spec],
+        None,
+        git_env,
+        timeout,
+        DEFAULT_GIT_META_STDOUT_LIMIT,
+    )
+    .await
+    .map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("probing git object size for '{spec}' failed: {err}"),
+        )
+    })?;
+
+    if !size_out.status.success() {
+        return Ok(DiffBlob::Missing);
+    }
+
+    let size_text = core::str::from_utf8(&size_out.stdout).map_err(|_| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("non-UTF-8 git cat-file -s output for '{spec}'"),
+        )
+    })?;
+    let byte_len = size_text.trim().parse::<u64>().map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "invalid git cat-file -s byte length {:?}: {err}",
+                size_text.trim()
+            ),
+        )
+    })?;
+
+    if byte_len > MAX_EDITABLE_FILE_LEN {
+        return Ok(DiffBlob::TooLarge { byte_len });
+    }
+
+    let max_blob_capture = usize::try_from(MAX_EDITABLE_FILE_LEN)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    match run_git_command(
+        workspace_dir,
+        &["cat-file", "blob", spec],
+        None,
+        git_env,
+        timeout,
+        max_blob_capture,
+    )
+    .await
+    {
+        Ok(out) if out.status.success() => {
+            let actual_len = u64::try_from(out.stdout.len()).unwrap_or(u64::MAX);
+            if actual_len > MAX_EDITABLE_FILE_LEN {
+                Ok(DiffBlob::TooLarge {
+                    byte_len: actual_len,
+                })
+            } else {
+                Ok(DiffBlob::Bytes(out.stdout))
+            }
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(RpcError::new(
+                RpcErrorCode::IoError,
+                &format!(
+                    "git cat-file blob '{spec}' exited with status {:?}: {}",
+                    out.status.code(),
+                    stderr.trim()
+                ),
+            ))
+        },
+        Err(GitExecError::OutputTooLarge { .. }) => Ok(DiffBlob::TooLarge {
+            byte_len: MAX_EDITABLE_FILE_LEN.saturating_add(1),
+        }),
+        Err(err) => Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("reading git blob '{spec}' failed: {err}"),
+        )),
+    }
+}
+
+fn is_null_oid(spec: &str) -> bool {
+    !spec.is_empty() && spec.bytes().all(|b| b == b'0')
+}
+
+fn join_repo_path(show_prefix: &str, rel_path: &RelFilePath) -> String {
+    let trimmed = show_prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        rel_path.as_str().to_owned()
+    } else {
+        format!("{trimmed}/{}", rel_path.as_str())
+    }
+}
+
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn ensure_git_changes_fits_frame(
+    changes: GitChanges,
+    max_payload_bytes: usize,
+) -> Result<GitChanges, RpcError> {
+    let envelope = ServerControl::Response {
+        id: RequestId::new(u64::MAX),
+        result: Ok(ResponseBody::GitChanges(changes)),
+    };
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &envelope).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("failed to measure ReadGitChanges response size: {err}"),
+        )
+    })?;
+    if counter.0 > max_payload_bytes {
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "ReadGitChanges response ({} bytes) exceeds maximum frame payload length ({max_payload_bytes} bytes)",
+                counter.0
+            ),
+        ));
+    }
+    match envelope {
+        ServerControl::Response {
+            result: Ok(ResponseBody::GitChanges(changes)),
+            ..
+        } => Ok(changes),
+        _ => Err(RpcError::new(
+            RpcErrorCode::IoError,
+            "unexpected response envelope variant",
+        )),
+    }
+}
+
+fn ensure_file_diff_fits_frame(
+    diff: FileDiff,
+    max_payload_bytes: usize,
+) -> Result<FileDiff, RpcError> {
+    let envelope = ServerControl::Response {
+        id: RequestId::new(u64::MAX),
+        result: Ok(ResponseBody::FileDiff(diff)),
+    };
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &envelope).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("failed to measure ReadGitDiff response size: {err}"),
+        )
+    })?;
+    if counter.0 > max_payload_bytes {
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "ReadGitDiff response ({} bytes) exceeds maximum frame payload length ({max_payload_bytes} bytes)",
+                counter.0
+            ),
+        ));
+    }
+    match envelope {
+        ServerControl::Response {
+            result: Ok(ResponseBody::FileDiff(diff)),
+            ..
+        } => Ok(diff),
+        _ => Err(RpcError::new(
+            RpcErrorCode::IoError,
+            "unexpected response envelope variant",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_repo_path_and_null_oid_helpers_handle_root_subdir_and_sha_lengths()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let rel = RelFilePath::try_new("src/main.rs")?;
+        assert_eq!(join_repo_path("", &rel), "src/main.rs");
+        assert_eq!(
+            join_repo_path("crates/atcd/", &rel),
+            "crates/atcd/src/main.rs"
+        );
+        assert_eq!(
+            join_repo_path("/crates/atcd/", &rel),
+            "crates/atcd/src/main.rs"
+        );
+
+        assert!(!is_null_oid(""));
+        assert!(is_null_oid("0000000"));
+        assert!(is_null_oid(&"0".repeat(40)));
+        assert!(is_null_oid(&"0".repeat(64)));
+        assert!(!is_null_oid("000000000000000000000000000000000000000a"));
+        assert!(!is_null_oid("HEAD:src/main.rs"));
+        Ok(())
+    }
 }
