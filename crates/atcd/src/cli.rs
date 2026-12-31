@@ -41,6 +41,28 @@ pub struct SpecJsonArgs {
     pub spec_json: String,
 }
 
+/// Parses process arguments and dispatches the selected `atcd` subcommand.
+pub fn dispatch_cli_command() {
+    let parsed = AtcdCli::parse();
+    match parsed.into_command() {
+        AtcdCommand::PtyChildExec(args) => {
+            if let Err(err) = crate::pty_holder::run_pty_child_exec_from_json(&args.spec_json) {
+                eprintln!("atcd pty-child-exec error: {err}");
+                std::process::exit(127);
+            }
+        },
+        AtcdCommand::PtyHolder(args) => {
+            if let Err(err) = crate::pty_holder::run_pty_holder_from_spec_json(&args.spec_json) {
+                eprintln!("atcd pty-holder error: {err}");
+                std::process::exit(1);
+            }
+        },
+        AtcdCommand::Serve => {
+            // TODO(PR 2.7): wire async `atcd serve` coordinator runtime.
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, clap::CommandFactory};

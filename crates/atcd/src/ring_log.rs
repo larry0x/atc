@@ -3,7 +3,7 @@ use {
     std::{
         fs::{self, File, OpenOptions},
         io::{Read, Seek, SeekFrom, Write},
-        os::unix::fs::{MetadataExt, PermissionsExt},
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         path::{Path, PathBuf},
     },
 };
@@ -39,6 +39,13 @@ impl SegmentSlot {
         match self {
             Self::A => "a.log",
             Self::B => "b.log",
+        }
+    }
+
+    pub const fn tmp_file_name(self) -> &'static str {
+        match self {
+            Self::A => "a.log.tmp",
+            Self::B => "b.log.tmp",
         }
     }
 
@@ -133,6 +140,13 @@ impl RingLog {
         }
 
         ensure_private_scrollback_dir(dir)?;
+
+        // Clean any leftover atomic-rotation temporary files from an earlier crash.
+        for slot in [SegmentSlot::A, SegmentSlot::B] {
+            let tmp_path = dir.join(slot.tmp_file_name());
+            reject_symlink_segment(&tmp_path)?;
+            remove_file_if_exists(&tmp_path)?;
+        }
 
         let path_a = dir.join(SegmentSlot::A.file_name());
         let path_b = dir.join(SegmentSlot::B.file_name());
@@ -753,46 +767,63 @@ fn inspect_segment_for_recovery(
 
 fn create_or_reset_segment(path: &Path, header: SegmentHeader) -> Result<File, DaemonError> {
     reject_symlink_segment(path)?;
+
+    // Build the fresh segment in a sibling `.tmp` inode, write its `24`-byte header, and
+    // atomically `rename(2)` over `path` so any concurrent reader holding an already-opened `File`
+    // descriptor continues reading an immutable prior-generation inode with zero torn reads.
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+
+    reject_symlink_segment(&tmp_path)?;
+    remove_file_if_exists(&tmp_path)?;
+
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+        .create_new(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(&tmp_path)
         .map_err(|source| DaemonError::PathIo {
-            context: "creating or opening RingLog segment",
-            path: path.to_path_buf(),
+            context: "creating temporary RingLog segment for atomic rotation",
+            path: tmp_path.clone(),
             source,
         })?;
-    reject_symlink_segment(path)?;
 
-    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).map_err(|source| {
-        DaemonError::PathIo {
-            context: "setting mode 0600 on RingLog segment",
-            path: path.to_path_buf(),
-            source,
+    if let Err(source) =
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(PRIVATE_FILE_MODE))
+    {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            tracing::debug!(%rm_err, path = %tmp_path.display(), "failed to clean temporary RingLog segment after chmod error");
         }
-    })?;
+        return Err(DaemonError::PathIo {
+            context: "setting mode 0600 on temporary RingLog segment",
+            path: tmp_path,
+            source,
+        });
+    }
 
-    // Truncate to `0` before writing the new `24`-byte header so an interrupted crash can never
-    // leave old payload bytes attached to a freshly written generation header.
-    file.set_len(0).map_err(|source| DaemonError::PathIo {
-        context: "truncating RingLog segment for rotation",
-        path: path.to_path_buf(),
-        source,
-    })?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|source| DaemonError::PathIo {
-            context: "seeking to start of RingLog segment",
+    if let Err(source) = file.write_all(&header.encode()).and_then(|()| file.flush()) {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            tracing::debug!(%rm_err, path = %tmp_path.display(), "failed to clean temporary RingLog segment after header write error");
+        }
+        return Err(DaemonError::PathIo {
+            context: "writing ATCRING1 segment header to temporary RingLog segment",
+            path: tmp_path,
+            source,
+        });
+    }
+
+    if let Err(source) = fs::rename(&tmp_path, path) {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            tracing::debug!(%rm_err, path = %tmp_path.display(), "failed to clean temporary RingLog segment after rename error");
+        }
+        return Err(DaemonError::PathIo {
+            context: "atomically renaming rotated RingLog segment into place",
             path: path.to_path_buf(),
             source,
-        })?;
-    file.write_all(&header.encode())
-        .map_err(|source| DaemonError::PathIo {
-            context: "writing ATCRING1 segment header",
-            path: path.to_path_buf(),
-            source,
-        })?;
+        });
+    }
 
     Ok(file)
 }
@@ -1352,6 +1383,63 @@ mod tests {
             contention,
             Err(DaemonError::ScrollbackReadContention { attempts: 4, .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_rename_rotation_isolates_open_reader_inode_and_cleans_leftover_tmp_files()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = make_temp_dir("atomic-rename")?;
+        let log_dir = root.join("scrollback");
+        fs::create_dir_all(&log_dir)?;
+
+        // Seed leftover crash `.tmp` files; `RingLog::open` must remove them cleanly.
+        let tmp_a = log_dir.join(SegmentSlot::A.tmp_file_name());
+        let tmp_b = log_dir.join(SegmentSlot::B.tmp_file_name());
+        fs::write(&tmp_a, b"stale-temp-a")?;
+        fs::write(&tmp_b, b"stale-temp-b")?;
+
+        let mut ring = RingLog::open_with_max_payload(&log_dir, 32)?;
+        assert!(!tmp_a.exists());
+        assert!(!tmp_b.exists());
+
+        // Fill generation 0 (`a.log`) completely.
+        let gen0_payload = b"00000000000000001111111111111111";
+        let _ = ring.append(gen0_payload)?;
+
+        // Open `a.log` as a concurrent reader BEFORE rotating over `a.log`.
+        let path_a = log_dir.join(SegmentSlot::A.file_name());
+        let mut reader_file = File::open(&path_a)?;
+        let old_ino = reader_file.metadata()?.ino();
+
+        // Fill generation 1 (`b.log`) and rotate back into `a.log` (generation 2).
+        let _ = ring.append(b"22222222222222223333333333333333")?;
+        let _ = ring.append(b"4444444444444444")?;
+
+        let new_ino = fs::symlink_metadata(&path_a)?.ino();
+        assert_ne!(
+            old_ino, new_ino,
+            "atomic rename rotation must replace a.log with a fresh inode"
+        );
+        assert!(!tmp_a.exists());
+        assert!(!tmp_b.exists());
+
+        // The reader holding the prior `File` descriptor must still observe generation 0 intact!
+        let mut raw = Vec::new();
+        reader_file.read_to_end(&mut raw)?;
+        assert_eq!(raw.len(), SEGMENT_HEADER_LEN + gen0_payload.len());
+        let mut hdr_bytes = [0_u8; SEGMENT_HEADER_LEN];
+        hdr_bytes.copy_from_slice(&raw[..SEGMENT_HEADER_LEN]);
+        assert_eq!(
+            SegmentHeader::decode(&hdr_bytes),
+            Some(SegmentHeader {
+                generation: 0,
+                base_offset: 0,
+            })
+        );
+        assert_eq!(&raw[SEGMENT_HEADER_LEN..], gen0_payload);
+
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

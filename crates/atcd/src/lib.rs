@@ -1,0 +1,25 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::let_underscore_must_use
+    )
+)]
+
+//! Headless session daemon (`atcd`) library exports for `main.rs` and integration tests.
+
+pub mod boot_id;
+pub mod cli;
+pub mod config;
+pub mod error;
+pub mod fd_util;
+pub mod holder_ipc;
+pub mod paths;
+pub mod pty_flow;
+pub mod pty_holder;
+pub mod ring_log;
+pub mod store;
+pub mod terminal_stream;
+pub mod transport;

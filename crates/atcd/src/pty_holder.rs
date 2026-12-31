@@ -2,6 +2,7 @@ use {
     crate::{
         cli::SPEC_JSON_FLAG,
         error::DaemonError,
+        fd_util::{set_fd_cloexec, set_fd_nonblocking},
         holder_ipc::{FrameDecoder, NonblockingFramedConn},
         pty_flow::{
             ClientInputFlow, HolderCommand, HolderEvent, HolderHello, HolderInputFlow,
@@ -18,7 +19,6 @@ use {
     core::time::Duration,
     nix::{
         errno::Errno,
-        fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
         poll::{PollFd, PollFlags, PollTimeout, poll},
         pty::{OpenptyResult, openpty},
         sys::signal::{Signal, killpg},
@@ -230,7 +230,9 @@ fn spawn_prepared_holder_command(
             },
             Err(source) => {
                 drop(reader);
-                let _ = child.wait();
+                if let Err(wait_err) = child.wait() {
+                    tracing::debug!(%wait_err, "failed to reap pty-holder after readiness read error");
+                }
                 return Err(DaemonError::HolderStartupFailed {
                     tab_id,
                     detail: format!("reading readiness pipe failed: {source}"),
@@ -249,7 +251,9 @@ fn spawn_prepared_holder_command(
     };
 
     let parsed: StartupReadinessLine = serde_json::from_str(&trimmed_json).map_err(|source| {
-        let _ = child.wait();
+        if let Err(wait_err) = child.wait() {
+            tracing::debug!(%wait_err, "failed to reap pty-holder after invalid readiness JSON");
+        }
         DaemonError::HolderStartupFailed {
             tab_id,
             detail: format!("invalid readiness JSON '{trimmed_json}': {source}"),
@@ -257,7 +261,9 @@ fn spawn_prepared_holder_command(
     })?;
 
     if !parsed.ok {
-        let _ = child.wait();
+        if let Err(wait_err) = child.wait() {
+            tracing::debug!(%wait_err, "failed to reap pty-holder after startup error");
+        }
         return Err(DaemonError::HolderStartupFailed {
             tab_id,
             detail: parsed
@@ -354,7 +360,9 @@ pub fn run_pty_holder_process(spec: PtyHolderLaunchSpec) -> Result<(), DaemonErr
                 shell_pid: None,
                 error: Some(err.to_string()),
             };
-            let _ = write_readiness_line(&failed);
+            if let Err(write_err) = write_readiness_line(&failed) {
+                tracing::debug!(%write_err, "failed to write pty-holder startup failure line");
+            }
             Err(err)
         },
     }
@@ -843,7 +851,9 @@ impl InitializedHolder {
         };
 
         self.flush_flow_events_to_coordinator(&mut coord);
-        let _ = coord.flush_nonblocking();
+        if let Err(err) = coord.flush_nonblocking() {
+            tracing::debug!(%err, "coordinator socket flush failed before read pass");
+        }
 
         let mut shutdown_requested = false;
         self.drain_decoded_commands(&mut coord, &mut shutdown_requested);
@@ -855,8 +865,10 @@ impl InitializedHolder {
             && !coord.has_protocol_error()
             && chunks_read < MAX_COORD_READ_CHUNKS_PER_TURN
         {
-            if !coord.is_write_broken() {
-                let _ = coord.flush_nonblocking();
+            if !coord.is_write_broken()
+                && let Err(err) = coord.flush_nonblocking()
+            {
+                tracing::debug!(%err, "coordinator socket flush failed during read pass");
             }
             match coord.read_available_chunks(1) {
                 Ok(outcome) if outcome.chunks_read == 0 => break,
@@ -872,8 +884,10 @@ impl InitializedHolder {
         }
 
         self.flush_flow_events_to_coordinator(&mut coord);
-        if !coord.is_write_broken() {
-            let _ = coord.flush_nonblocking();
+        if !coord.is_write_broken()
+            && let Err(err) = coord.flush_nonblocking()
+        {
+            tracing::debug!(%err, "coordinator socket flush failed after read pass");
         }
 
         // Keep the connection's read half alive across read-budget turns even after `EPIPE` on the
@@ -907,8 +921,10 @@ impl InitializedHolder {
                         self.flush_flow_events_to_coordinator(coord);
                     },
                     Ok(HolderCommand::Resize(size)) => {
-                        if let Some(master) = self.pty.as_live_fd() {
-                            let _ = tcsetwinsize(master, size.to_rustix_winsize());
+                        if let Some(master) = self.pty.as_live_fd()
+                            && let Err(err) = tcsetwinsize(master, size.to_rustix_winsize())
+                        {
+                            tracing::debug!(%err, "TIOCSWINSZ failed on controller PTY");
                         }
                     },
                     Ok(HolderCommand::Shutdown) => {
@@ -1133,8 +1149,10 @@ fn all_process_groups_exited(pgids: &[Pid]) -> bool {
 
 fn signal_process_groups(pgids: &[Pid], signal: Signal) {
     for &pgid in pgids {
-        if is_process_group_alive(pgid) {
-            let _ = killpg(pgid, signal);
+        if is_process_group_alive(pgid)
+            && let Err(err) = killpg(pgid, signal)
+        {
+            tracing::debug!(pgid = pgid.as_raw(), ?signal, %err, "killpg delivery failed");
         }
     }
 }
@@ -1209,37 +1227,12 @@ fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
     }
 }
 
-fn set_fd_cloexec<F: AsFd>(fd: F) -> Result<(), DaemonError> {
-    let raw_flags = fcntl(&fd, FcntlArg::F_GETFD).map_err(|source| DaemonError::Nix {
-        context: "reading descriptor flags via fcntl(F_GETFD)",
-        source,
-    })?;
-    let next_flags = FdFlag::from_bits_retain(raw_flags) | FdFlag::FD_CLOEXEC;
-    fcntl(&fd, FcntlArg::F_SETFD(next_flags)).map_err(|source| DaemonError::Nix {
-        context: "setting FD_CLOEXEC via fcntl(F_SETFD)",
-        source,
-    })?;
-    Ok(())
-}
-
-fn set_fd_nonblocking<F: AsFd>(fd: F) -> Result<(), DaemonError> {
-    let raw_flags = fcntl(&fd, FcntlArg::F_GETFL).map_err(|source| DaemonError::Nix {
-        context: "reading descriptor flags via fcntl(F_GETFL)",
-        source,
-    })?;
-    let next_flags = OFlag::from_bits_retain(raw_flags) | OFlag::O_NONBLOCK;
-    fcntl(&fd, FcntlArg::F_SETFL(next_flags)).map_err(|source| DaemonError::Nix {
-        context: "setting O_NONBLOCK via fcntl(F_SETFL)",
-        source,
-    })?;
-    Ok(())
-}
-
 fn cleanup_bound_socket_if_same_inode(socket_path: &Path, expected_dev_ino: (u64, u64)) {
     if let Ok(meta) = fs::symlink_metadata(socket_path)
         && (meta.dev(), meta.ino()) == expected_dev_ino
+        && let Err(err) = fs::remove_file(socket_path)
     {
-        let _ = fs::remove_file(socket_path);
+        tracing::debug!(%err, path = %socket_path.display(), "failed to unlink pty-holder socket");
     }
 }
 
@@ -1486,7 +1479,9 @@ impl PtyHolderClient {
     /// [`Self::is_pty_input_closed`].
     pub fn read_next_event(&mut self) -> Result<Option<HolderEvent>, DaemonError> {
         if let Some(event) = self.pop_pending_event() {
-            let _ = self.conn.flush_nonblocking();
+            if let Err(err) = self.conn.flush_nonblocking() {
+                tracing::debug!(%err, "non-blocking flush failed while popping pending holder event");
+            }
             return Ok(Some(event));
         }
 
