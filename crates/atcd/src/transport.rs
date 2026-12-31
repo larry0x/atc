@@ -1,17 +1,18 @@
 use {
-    crate::{config::TcpListenTarget, error::DaemonError},
+    crate::{config::TcpListenTarget, error::DaemonError, fd_util::set_fd_cloexec},
     std::{
-        fs,
+        fs::{self, OpenOptions, TryLockError},
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
         os::unix::{
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
-        path::Path,
+        path::{Path, PathBuf},
     },
 };
 
 const PRIVATE_SOCKET_MODE: u32 = 0o600;
+const PRIVATE_LOCK_FILE_MODE: u32 = 0o600;
 
 /// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to [`IpAddr::V4`].
 pub const fn unmap_ip(ip: IpAddr) -> IpAddr {
@@ -181,6 +182,234 @@ pub fn accept_verified_tcp_peer(
     Ok((stream, SocketAddr::new(normalized_ip, peer_addr.port())))
 }
 
+/// Exclusive advisory file lock held on `$XDG_STATE_HOME/atc/daemon/atcd.lock` for the entire
+/// lifetime of an active `atcd serve` instance.
+///
+/// Configured with `FD_CLOEXEC` so detached holder subprocesses never inherit the lock descriptor,
+/// and released automatically by the OS kernel even after `SIGKILL`.
+#[derive(Debug)]
+pub struct DaemonInstanceLock {
+    _file: fs::File,
+    lock_path: PathBuf,
+    parent_dir: PathBuf,
+}
+
+impl DaemonInstanceLock {
+    /// Verifies the mode-`0700` parent directory and acquires a non-blocking exclusive `flock` on `lock_path`.
+    ///
+    /// Returns [`DaemonError::SocketAlreadyInUse`] immediately if another live `atcd serve` process
+    /// holds the lock.
+    pub fn acquire(lock_path: &Path) -> Result<Self, DaemonError> {
+        let parent_dir = verify_private_socket_parent_dir(lock_path)?;
+
+        match fs::symlink_metadata(lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DaemonError::SymlinkStatePath {
+                        path: lock_path.to_path_buf(),
+                    });
+                }
+                if !meta.file_type().is_file() {
+                    return Err(DaemonError::CorruptPersistedState {
+                        context: "inspecting daemon instance lock file",
+                        detail: format!("'{}' is not a regular file", lock_path.display()),
+                    });
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+            Err(source) => {
+                return Err(DaemonError::PathIo {
+                    context: "inspecting daemon instance lock path",
+                    path: lock_path.to_path_buf(),
+                    source,
+                });
+            },
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(PRIVATE_LOCK_FILE_MODE)
+            .open(lock_path)
+            .map_err(|source| DaemonError::PathIo {
+                context: "opening daemon instance lock file",
+                path: lock_path.to_path_buf(),
+                source,
+            })?;
+        set_fd_cloexec(&file)?;
+
+        let post_meta = fs::symlink_metadata(lock_path).map_err(|source| DaemonError::PathIo {
+            context: "verifying opened daemon instance lock path",
+            path: lock_path.to_path_buf(),
+            source,
+        })?;
+        if post_meta.file_type().is_symlink() {
+            return Err(DaemonError::SymlinkStatePath {
+                path: lock_path.to_path_buf(),
+            });
+        }
+        match file.try_lock() {
+            Ok(()) => {},
+            Err(TryLockError::WouldBlock) => {
+                return Err(DaemonError::SocketAlreadyInUse {
+                    path: lock_path.to_path_buf(),
+                });
+            },
+            Err(TryLockError::Error(source)) => {
+                return Err(DaemonError::PathIo {
+                    context: "acquiring exclusive flock on daemon instance lock file",
+                    path: lock_path.to_path_buf(),
+                    source,
+                });
+            },
+        }
+
+        fs::set_permissions(
+            lock_path,
+            fs::Permissions::from_mode(PRIVATE_LOCK_FILE_MODE),
+        )
+        .map_err(|source| DaemonError::PathIo {
+            context: "setting mode 0600 on daemon instance lock file",
+            path: lock_path.to_path_buf(),
+            source,
+        })?;
+
+        Ok(Self {
+            _file: file,
+            lock_path: lock_path.to_path_buf(),
+            parent_dir: parent_dir.to_path_buf(),
+        })
+    }
+
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+}
+
+/// Binds a mode-`0600`, `FD_CLOEXEC` Unix domain socket listener at `socket_path` while `lock`
+/// guarantees exclusive ownership of the parent daemon directory.
+///
+/// Any pre-existing socket inode at `socket_path` is guaranteed stale because `lock` is held
+/// exclusively by this process, avoiding blocking `UnixStream::connect` probes.
+pub fn bind_private_unix_listener_under_lock(
+    socket_path: &Path,
+    lock: &DaemonInstanceLock,
+) -> Result<UnixListener, DaemonError> {
+    let parent_dir = verify_private_socket_parent_dir(socket_path)?;
+    if parent_dir != lock.parent_dir {
+        return Err(DaemonError::InvalidConfig {
+            reason: format!(
+                "Unix socket '{}' does not reside in locked daemon directory '{}'",
+                socket_path.display(),
+                lock.parent_dir.display()
+            ),
+        });
+    }
+
+    match fs::symlink_metadata(socket_path) {
+        Ok(existing_meta) => {
+            if !existing_meta.file_type().is_socket() {
+                return Err(DaemonError::ExistingPathNotSocket {
+                    path: socket_path.to_path_buf(),
+                });
+            }
+            fs::remove_file(socket_path).map_err(|source| DaemonError::PathIo {
+                context: "removing stale Unix socket under daemon instance lock",
+                path: socket_path.to_path_buf(),
+                source,
+            })?;
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+        Err(source) => {
+            return Err(DaemonError::PathIo {
+                context: "inspecting existing Unix socket path under daemon instance lock",
+                path: socket_path.to_path_buf(),
+                source,
+            });
+        },
+    }
+
+    let listener = UnixListener::bind(socket_path).map_err(|source| DaemonError::PathIo {
+        context: "binding Unix domain socket under daemon instance lock",
+        path: socket_path.to_path_buf(),
+        source,
+    })?;
+    if let Err(err) = set_fd_cloexec(&listener) {
+        if let Err(rm_err) = fs::remove_file(socket_path) {
+            tracing::debug!(%rm_err, path = %socket_path.display(), "failed to unlink Unix socket after FD_CLOEXEC error");
+        }
+        return Err(err);
+    }
+    if let Err(source) =
+        fs::set_permissions(socket_path, fs::Permissions::from_mode(PRIVATE_SOCKET_MODE))
+    {
+        if let Err(rm_err) = fs::remove_file(socket_path) {
+            tracing::debug!(%rm_err, path = %socket_path.display(), "failed to unlink Unix socket after chmod error");
+        }
+        return Err(DaemonError::PathIo {
+            context: "setting mode 0600 on Unix domain socket",
+            path: socket_path.to_path_buf(),
+            source,
+        });
+    }
+
+    Ok(listener)
+}
+
+fn verify_private_socket_parent_dir(target_path: &Path) -> Result<&Path, DaemonError> {
+    if !target_path.is_absolute() {
+        return Err(DaemonError::InvalidConfig {
+            reason: format!(
+                "Unix socket/lock path '{}' must be an absolute path",
+                target_path.display()
+            ),
+        });
+    }
+    let Some(parent_dir) = target_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    else {
+        return Err(DaemonError::InvalidConfig {
+            reason: format!(
+                "Unix socket/lock path '{}' has no parent directory",
+                target_path.display()
+            ),
+        });
+    };
+
+    let parent_meta = fs::symlink_metadata(parent_dir).map_err(|source| DaemonError::PathIo {
+        context: "inspecting Unix socket parent directory",
+        path: parent_dir.to_path_buf(),
+        source,
+    })?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(DaemonError::SymlinkStatePath {
+            path: parent_dir.to_path_buf(),
+        });
+    }
+    if !parent_meta.file_type().is_dir() {
+        return Err(DaemonError::StatePathNotDirectory {
+            path: parent_dir.to_path_buf(),
+        });
+    }
+
+    let expected_uid = nix::unistd::Uid::effective().as_raw();
+    let actual_uid = parent_meta.uid();
+    let actual_mode = parent_meta.mode() & 0o777;
+    if actual_uid != expected_uid || (actual_mode & 0o077) != 0 {
+        return Err(DaemonError::InsecureSocketParentDir {
+            socket_path: target_path.to_path_buf(),
+            parent_dir: parent_dir.to_path_buf(),
+            expected_uid,
+            actual_uid,
+            actual_mode,
+        });
+    }
+    Ok(parent_dir)
+}
+
 /// Binds a mode-`0600` Unix domain socket listener inside a verified mode-`0700` parent directory.
 ///
 /// - Refuses to bind if `socket_path`'s parent directory is a symlink, is owned by a different UID,
@@ -342,7 +571,9 @@ pub fn bind_private_unix_listener(socket_path: &Path) -> Result<UnixListener, Da
     if let Err(source) =
         fs::set_permissions(socket_path, fs::Permissions::from_mode(PRIVATE_SOCKET_MODE))
     {
-        let _ = fs::remove_file(socket_path);
+        if let Err(rm_err) = fs::remove_file(socket_path) {
+            tracing::debug!(%rm_err, path = %socket_path.display(), "failed to unlink Unix socket after chmod error");
+        }
         return Err(DaemonError::PathIo {
             context: "setting mode 0600 on Unix domain socket",
             path: socket_path.to_path_buf(),
@@ -683,6 +914,66 @@ mod tests {
         let mut buf = [0_u8; 2];
         server_stream.read_exact(&mut buf)?;
         assert_eq!(&buf, b"ok");
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_instance_lock_enforces_exclusivity_cloexec_and_stale_socket_rebind()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::process::{Command, Stdio};
+
+        let root = std::path::PathBuf::from(format!("/tmp/atc-lk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let paths = AtcdPaths::from_roots(root.clone(), root.join("cfg"), root.join("st"));
+        paths.ensure_state_dirs()?;
+
+        // 1. First holder acquires `atcd.lock`; second contender fails immediately with `SocketAlreadyInUse`.
+        let lock1 = DaemonInstanceLock::acquire(&paths.daemon_lock_path)?;
+        let lock_mode = fs::symlink_metadata(&paths.daemon_lock_path)?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600);
+        assert!(matches!(
+            DaemonInstanceLock::acquire(&paths.daemon_lock_path),
+            Err(DaemonError::SocketAlreadyInUse { .. })
+        ));
+
+        // 2. Bind `atcd.sock` under the lock, then spawn a child process while holding `lock1`:
+        //    because `lock1` has `FD_CLOEXEC`, dropping `lock1` releases the lock even while the
+        //    child continues sleeping.
+        let listener1 = bind_private_unix_listener_under_lock(&paths.unix_socket_path, &lock1)?;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        drop(listener1);
+        drop(lock1);
+
+        // 3. Re-acquiring `atcd.lock` succeeds immediately despite the live child and unlinks the stale `atcd.sock`.
+        let lock2 = DaemonInstanceLock::acquire(&paths.daemon_lock_path)?;
+        assert!(paths.unix_socket_path.exists());
+        let listener2 = bind_private_unix_listener_under_lock(&paths.unix_socket_path, &lock2)?;
+
+        let mut client = UnixStream::connect(&paths.unix_socket_path)?;
+        let mut accepted = accept_verified_unix_peer(&listener2)?;
+        client.write_all(b"hi")?;
+        let mut buf = [0_u8; 2];
+        accepted.read_exact(&mut buf)?;
+        assert_eq!(&buf, b"hi");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(accepted);
+        drop(client);
+        drop(listener2);
+        drop(lock2);
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

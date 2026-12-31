@@ -9,7 +9,6 @@ pub const MAX_TERMINAL_TITLE_CHARS: usize = 256;
 
 const MAX_CSI_SEQ_BUF_LEN: usize = 128;
 const MAX_OSC_QUERY_BUF_LEN: usize = 4_096;
-const MAX_OSC_TITLE_RAW_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SanitizerState {
@@ -147,12 +146,13 @@ impl ReplaySanitizer {
                     self.seq_buf.push(byte);
                     self.state = SanitizerState::AfterEscIntermediate;
                 },
-                // Per DEC VT500 / `vte`, ordinary C0 controls execute immediately without leaving `Escape`,
-                // and `DEL` (`0x7f`) is ignored without leaving `Escape`.
+                // Per DEC VT500 / `vte` UTF-8 mode, ordinary C0 controls execute immediately
+                // without leaving `Escape`, while `DEL` (`0x7f`) and high bytes (`0x80..=0xff`)
+                // are ignored without leaving `Escape`.
                 b if is_vt_executable_c0(b) => {
                     out.push(b);
                 },
-                0x7f => {},
+                0x7f..=0xff => {},
                 0x18 | 0x1a => {
                     self.seq_buf.clear();
                     out.push(byte);
@@ -181,7 +181,7 @@ impl ReplaySanitizer {
                 b if is_vt_executable_c0(b) => {
                     out.push(b);
                 },
-                0x7f => {},
+                0x7f..=0xff => {},
                 0x18 | 0x1a => {
                     self.seq_buf.clear();
                     out.push(byte);
@@ -217,8 +217,9 @@ impl ReplaySanitizer {
                     // Terminal parsers (`vte` / `alacritty_terminal`) execute ordinary C0 controls
                     // (such as `BEL` `0x07`, `BS`, `CR`, `LF`) in-place without ending the CSI sequence.
                     out.push(byte);
-                } else if byte == 0x7f {
-                    // `DEL` (`0x7f`) is ignored inside CSI without ending the CSI sequence.
+                } else if byte == 0x7f || byte >= 0x80 {
+                    // `DEL` (`0x7f`) and high bytes (`0x80..=0xff`) are ignored inside CSI in `vte`
+                    // UTF-8 mode without ending the CSI sequence.
                 } else if (0x20..=0x3f).contains(&byte) {
                     self.seq_buf.push(byte);
                     if self.seq_buf.len() > MAX_CSI_SEQ_BUF_LEN {
@@ -254,8 +255,8 @@ impl ReplaySanitizer {
                     self.state = SanitizerState::Ground;
                 } else if is_vt_executable_c0(byte) || (0x20..=0x3f).contains(&byte) {
                     out.push(byte);
-                } else if byte == 0x7f {
-                    // Ignored inside CSI.
+                } else if byte == 0x7f || byte >= 0x80 {
+                    // Ignored inside CSI in `vte` UTF-8 mode.
                 } else if (0x40..=0x7e).contains(&byte) {
                     if matches!(byte, b'c' | b'n') {
                         // Replace query final byte with `CAN` (`0x18`) so the oversized CSI is cancelled
@@ -469,20 +470,33 @@ fn is_csi_terminal_query(seq: &[u8]) -> bool {
                 body
             };
 
-            if !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+            if !params
+                .iter()
+                .all(|b| b.is_ascii_digit() || matches!(*b, b';' | b':'))
+            {
                 return false;
             }
-            let first_param = params.split(|&b| b == b';').next().unwrap_or(&[]);
+            let first_param = params
+                .split(|&b| matches!(b, b';' | b':'))
+                .next()
+                .unwrap_or(&[]);
             first_param.is_empty() || first_param.iter().all(|&b| b == b'0')
         },
 
         // Device Status Report (`CSI 5 n` / `CSI ? 5 n`) and Cursor Position Report (`CSI 6 n` / `CSI ? 6 n`).
         b'n' => {
             let params = body.strip_prefix(b"?").unwrap_or(body);
-            if params.is_empty() || !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
+            if params.is_empty()
+                || !params
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(*b, b';' | b':'))
+            {
                 return false;
             }
-            let first_param = params.split(|&b| b == b';').next().unwrap_or(&[]);
+            let first_param = params
+                .split(|&b| matches!(b, b';' | b':'))
+                .next()
+                .unwrap_or(&[]);
             if first_param.is_empty() {
                 return false;
             }
@@ -515,27 +529,13 @@ fn is_partial_osc_color_query(seq: &[u8]) -> bool {
     is_osc_color_query_buf(seq)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OscScanState {
-    Ground,
-    AfterEsc,
-    OscParam,
-    OscTitlePayload,
-    OscTitleEsc,
-    IgnoreOscBody,
-    IgnoreOscEsc,
-}
-
-/// Pure streaming `OSC 0` and `OSC 2` window-title scanner (`docs/spec.md` Section `5.4.2`).
+/// Streaming `OSC 0` and `OSC 2` window-title scanner (`docs/spec.md` Section `5.4.2`) backed by `vte::Parser`.
 ///
-/// Recognizes both `BEL` (`0x07`) and 7-bit `ST` (`ESC \` `0x1b 0x5c`) terminators across arbitrary
-/// chunk boundaries, strips control characters, falls back to `"Terminal"` on empty titles, and
-/// deduplicates consecutive identical titles.
-#[derive(Clone, Debug)]
+/// Recognizes both `BEL` (`0x07`) and `7`-bit `ST` (`ESC \` `0x1b 0x5c`) terminators across
+/// arbitrary chunk boundaries, strips control characters, falls back to `"Terminal"` on empty
+/// titles, and deduplicates consecutive identical titles.
 pub struct OscTitleScanner {
-    state: OscScanState,
-    param_buf: Vec<u8>,
-    title_buf: Vec<u8>,
+    parser: vte::Parser,
     current_title: String,
 }
 
@@ -552,9 +552,7 @@ impl OscTitleScanner {
 
     pub fn with_initial_title(initial_title: &str) -> Self {
         Self {
-            state: OscScanState::Ground,
-            param_buf: Vec::with_capacity(8),
-            title_buf: Vec::with_capacity(128),
+            parser: vte::Parser::new(),
             current_title: sanitize_terminal_title(initial_title.as_bytes()),
         }
     }
@@ -568,137 +566,41 @@ impl OscTitleScanner {
     /// in order of appearance.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         let mut updates = Vec::new();
-        for &byte in chunk {
-            self.step(byte, &mut updates);
-        }
+        let mut collector = OscTitleCollector {
+            current_title: &mut self.current_title,
+            updates: &mut updates,
+        };
+        self.parser.advance(&mut collector, chunk);
         updates
     }
+}
 
-    fn emit_current_title_buf(&mut self, updates: &mut Vec<String>) {
-        let candidate = sanitize_terminal_title(&self.title_buf);
-        self.title_buf.clear();
-        self.param_buf.clear();
-        if candidate != self.current_title {
-            self.current_title.clone_from(&candidate);
-            updates.push(candidate);
+struct OscTitleCollector<'a> {
+    current_title: &'a mut String,
+    updates: &'a mut Vec<String>,
+}
+
+impl vte::Perform for OscTitleCollector<'_> {
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let Some(&code) = params.first() else {
+            return;
+        };
+        if code != b"0" && code != b"2" {
+            return;
         }
-    }
 
-    fn step(&mut self, byte: u8, updates: &mut Vec<String>) {
-        match self.state {
-            OscScanState::Ground => {
-                if byte == 0x1b {
-                    self.state = OscScanState::AfterEsc;
-                }
-            },
+        let mut raw_title = Vec::new();
+        for (idx, part) in params.iter().skip(1).enumerate() {
+            if idx > 0 {
+                raw_title.push(b';');
+            }
+            raw_title.extend_from_slice(part);
+        }
 
-            OscScanState::AfterEsc => match byte {
-                b']' => {
-                    self.param_buf.clear();
-                    self.title_buf.clear();
-                    self.state = OscScanState::OscParam;
-                },
-                0x1b => {},
-                _ => {
-                    self.state = OscScanState::Ground;
-                },
-            },
-
-            OscScanState::OscParam => match byte {
-                b';' => {
-                    if self.param_buf == b"0" || self.param_buf == b"2" {
-                        self.title_buf.clear();
-                        self.state = OscScanState::OscTitlePayload;
-                    } else {
-                        self.param_buf.clear();
-                        self.state = OscScanState::IgnoreOscBody;
-                    }
-                },
-                b if b.is_ascii_digit() && self.param_buf.len() < 4 => {
-                    self.param_buf.push(b);
-                },
-                0x07 | 0x18 | 0x1a => {
-                    self.param_buf.clear();
-                    self.state = OscScanState::Ground;
-                },
-                0x1b => {
-                    self.param_buf.clear();
-                    self.state = OscScanState::IgnoreOscEsc;
-                },
-                _ => {
-                    self.param_buf.clear();
-                    self.state = OscScanState::IgnoreOscBody;
-                },
-            },
-
-            OscScanState::OscTitlePayload => match byte {
-                0x07 => {
-                    self.emit_current_title_buf(updates);
-                    self.state = OscScanState::Ground;
-                },
-                0x1b => {
-                    self.state = OscScanState::OscTitleEsc;
-                },
-                0x18 | 0x1a => {
-                    self.param_buf.clear();
-                    self.title_buf.clear();
-                    self.state = OscScanState::Ground;
-                },
-                other => {
-                    if self.title_buf.len() < MAX_OSC_TITLE_RAW_BYTES {
-                        self.title_buf.push(other);
-                    }
-                },
-            },
-
-            OscScanState::OscTitleEsc => match byte {
-                b'\\' => {
-                    self.emit_current_title_buf(updates);
-                    self.state = OscScanState::Ground;
-                },
-                b']' => {
-                    self.param_buf.clear();
-                    self.title_buf.clear();
-                    self.state = OscScanState::OscParam;
-                },
-                0x1b => {
-                    self.param_buf.clear();
-                    self.title_buf.clear();
-                    self.state = OscScanState::AfterEsc;
-                },
-                _ => {
-                    self.param_buf.clear();
-                    self.title_buf.clear();
-                    self.state = OscScanState::Ground;
-                },
-            },
-
-            OscScanState::IgnoreOscBody => match byte {
-                0x07 | 0x18 | 0x1a => {
-                    self.state = OscScanState::Ground;
-                },
-                0x1b => {
-                    self.state = OscScanState::IgnoreOscEsc;
-                },
-                _ => {},
-            },
-
-            OscScanState::IgnoreOscEsc => match byte {
-                b'\\' => {
-                    self.state = OscScanState::Ground;
-                },
-                b']' => {
-                    self.param_buf.clear();
-                    self.title_buf.clear();
-                    self.state = OscScanState::OscParam;
-                },
-                0x1b => {
-                    self.state = OscScanState::AfterEsc;
-                },
-                _ => {
-                    self.state = OscScanState::Ground;
-                },
-            },
+        let candidate = sanitize_terminal_title(&raw_title);
+        if candidate != *self.current_title {
+            self.current_title.clone_from(&candidate);
+            self.updates.push(candidate);
         }
     }
 }
@@ -808,6 +710,11 @@ mod tests {
             b"\x1bPtmux-payload\x1b\\Visible"
         );
 
+        // High bytes (`0x80..=0xff`) inside Escape/CSI and colon subparameters must not bypass stripping.
+        assert_eq!(sanitize_replay_bytes(b"A\x1b\x80ZB", false), b"AB");
+        assert_eq!(sanitize_replay_bytes(b"A\x1b[6\x80nB", false), b"AB");
+        assert_eq!(sanitize_replay_bytes(b"A\x1b[0:1cB", false), b"AB");
+
         // Oversized (> 4 KiB) OSC 10 smuggling a trailing `;?` query is dropped cleanly through its terminator.
         let mut oversized_osc = b"\x1b]10;".to_vec();
         oversized_osc.extend(b"#112233;".repeat(600));
@@ -825,8 +732,8 @@ mod tests {
             "\x1b]0;zsh — ~/workspace/atc\x07", // duplicate must not re-emit
             "\x1b]2;cargo test\x1b\\",          // 7-bit ST terminator
             "\x1b]10;?\x07",
-            "\x1b]2;aborted-title\x18",    // CAN aborts OSC
-            "\x1b]0;\x07",                 // empty resets to "Terminal"
+            "\x1b]2;can-terminated\x18", // CAN exits OscString via `osc_end` in `vte` / VT500
+            "\x1b]0;\x07",               // empty resets to "Terminal"
             "\x1b]2;Ünicode\n\tTitle\x07", // strips control chars, preserves UTF-8
         );
 
@@ -841,6 +748,7 @@ mod tests {
         assert_eq!(collected, vec![
             "zsh — ~/workspace/atc".to_owned(),
             "cargo test".to_owned(),
+            "can-terminated".to_owned(),
             "Terminal".to_owned(),
             "ÜnicodeTitle".to_owned(),
         ]);
@@ -851,5 +759,138 @@ mod tests {
         let capped = scanner.push(huge.as_bytes());
         assert_eq!(capped.len(), 1);
         assert_eq!(capped[0].chars().count(), MAX_TERMINAL_TITLE_CHARS);
+
+        // Titles containing `;` are preserved intact across `vte::Parser` OSC parameter splitting.
+        let semi = scanner.push(b"\x1b]2;vim;src/main.rs\x07");
+        assert_eq!(semi, vec!["vim;src/main.rs".to_owned()]);
+
+        // An incomplete trailing OSC without terminator must not emit prematurely.
+        assert!(scanner.push(b"\x1b]2;unterminated-eof").is_empty());
+        assert_eq!(scanner.current_title(), "vim;src/main.rs");
+    }
+
+    #[derive(Default)]
+    struct VteQueryOracle {
+        detected_queries: Vec<String>,
+    }
+
+    impl vte::Perform for VteQueryOracle {
+        fn csi_dispatch(
+            &mut self,
+            params: &vte::Params,
+            intermediates: &[u8],
+            ignore: bool,
+            action: char,
+        ) {
+            if ignore {
+                return;
+            }
+            let first_param = params
+                .iter()
+                .next()
+                .and_then(|sub| sub.first().copied())
+                .unwrap_or(0);
+            match action {
+                'c' if matches!(intermediates, [] | [b'>'] | [b'=']) && first_param == 0 => {
+                    self.detected_queries
+                        .push(format!("CSI DA ({intermediates:?}, {first_param})"));
+                },
+                'n' if matches!(intermediates, [] | [b'?']) && matches!(first_param, 5 | 6) => {
+                    self.detected_queries
+                        .push(format!("CSI DSR/CPR ({intermediates:?}, {first_param})"));
+                },
+                _ => {},
+            }
+        }
+
+        fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+            if !ignore && intermediates.is_empty() && byte == b'Z' {
+                self.detected_queries.push("ESC Z (DECID)".to_owned());
+            }
+        }
+
+        fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+            let Some(&code) = params.first() else {
+                return;
+            };
+            if (code == b"10" || code == b"11")
+                && params.iter().skip(1).any(|arg| arg.trim_ascii() == b"?")
+            {
+                self.detected_queries
+                    .push(format!("OSC {} query", String::from_utf8_lossy(code)));
+            }
+        }
+    }
+
+    fn vt_fuzz_byte() -> impl proptest::strategy::Strategy<Value = u8> {
+        use proptest::prelude::*;
+        const INTERESTING: &[u8] = &[
+            0x1b, b'[', b']', b'P', b'Z', b'c', b'n', b'm', b'0', b'1', b'5', b'6', b';', b'?',
+            b'>', b'=', b'\\', 0x07, 0x08, 0x0a, 0x0d, 0x18, 0x1a, 0x7f, b' ', b'A', b'x',
+        ];
+        prop_oneof![
+            3 => proptest::sample::select(INTERESTING),
+            1 => any::<u8>(),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn replay_sanitizer_chunk_splits_match_whole_buffer_and_never_emit_vte_queries(
+            raw in proptest::collection::vec(vt_fuzz_byte(), 0..256),
+            chunk_sizes in proptest::collection::vec(1_usize..=16, 1..32),
+            child_exited in proptest::prelude::any::<bool>(),
+        ) {
+            let whole = sanitize_replay_bytes(&raw, child_exited);
+
+            let mut streamed = Vec::new();
+            let mut sanitizer = ReplaySanitizer::new();
+            let mut offset = 0_usize;
+            let mut idx = 0_usize;
+            while offset < raw.len() {
+                let step = chunk_sizes[idx % chunk_sizes.len()];
+                let end = (offset + step).min(raw.len());
+                sanitizer.push(&raw[offset..end], &mut streamed);
+                offset = end;
+                idx += 1;
+            }
+            sanitizer.finish(child_exited, &mut streamed);
+
+            proptest::prop_assert_eq!(&streamed, &whole);
+
+            let mut parser = vte::Parser::new();
+            let mut oracle = VteQueryOracle::default();
+            parser.advance(&mut oracle, &streamed);
+            proptest::prop_assert!(
+                oracle.detected_queries.is_empty(),
+                "sanitized replay emitted terminal queries {:?} for input {:02x?}",
+                oracle.detected_queries,
+                raw
+            );
+        }
+
+        #[test]
+        fn osc_title_scanner_chunk_splits_match_whole_buffer(
+            raw in proptest::collection::vec(vt_fuzz_byte(), 0..256),
+            chunk_sizes in proptest::collection::vec(1_usize..=16, 1..32),
+        ) {
+            let mut whole_scanner = OscTitleScanner::new();
+            let whole_updates = whole_scanner.push(&raw);
+
+            let mut chunk_scanner = OscTitleScanner::new();
+            let mut chunk_updates = Vec::new();
+            let mut offset = 0_usize;
+            let mut idx = 0_usize;
+            while offset < raw.len() {
+                let step = chunk_sizes[idx % chunk_sizes.len()];
+                let end = (offset + step).min(raw.len());
+                chunk_updates.extend(chunk_scanner.push(&raw[offset..end]));
+                offset = end;
+                idx += 1;
+            }
+
+            proptest::prop_assert_eq!(chunk_updates, whole_updates);
+            proptest::prop_assert_eq!(chunk_scanner.current_title(), whole_scanner.current_title());
+        }
     }
 }

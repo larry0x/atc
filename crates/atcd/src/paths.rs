@@ -13,6 +13,7 @@ const APP_DIR_NAME: &str = "atc";
 const CONFIG_FILE_NAME: &str = "atcd.toml";
 const DAEMON_SUBDIR: &str = "daemon";
 const SOCKET_FILE_NAME: &str = "atcd.sock";
+const DAEMON_LOCK_FILE_NAME: &str = "atcd.lock";
 const STATE_DB_FILE_NAME: &str = "state.db";
 const HOLDERS_SUBDIR: &str = "holders";
 const SCROLLBACK_SUBDIR: &str = "scrollback";
@@ -26,6 +27,7 @@ pub struct AtcdPaths {
     pub config_file: PathBuf,
     pub state_dir: PathBuf,
     pub daemon_dir: PathBuf,
+    pub daemon_lock_path: PathBuf,
     pub unix_socket_path: PathBuf,
     pub state_db_path: PathBuf,
     pub holders_dir: PathBuf,
@@ -45,6 +47,7 @@ impl AtcdPaths {
     pub fn from_roots(home_dir: PathBuf, config_dir: PathBuf, state_dir: PathBuf) -> Self {
         let config_file = config_dir.join(CONFIG_FILE_NAME);
         let daemon_dir = state_dir.join(DAEMON_SUBDIR);
+        let daemon_lock_path = daemon_dir.join(DAEMON_LOCK_FILE_NAME);
         let unix_socket_path = daemon_dir.join(SOCKET_FILE_NAME);
         let state_db_path = daemon_dir.join(STATE_DB_FILE_NAME);
         let holders_dir = daemon_dir.join(HOLDERS_SUBDIR);
@@ -56,6 +59,7 @@ impl AtcdPaths {
             config_file,
             state_dir,
             daemon_dir,
+            daemon_lock_path,
             unix_socket_path,
             state_db_path,
             holders_dir,
