@@ -1,7 +1,7 @@
 use {
-    crate::{boot_id::BootId, error::DaemonError, paths::AtcdPaths},
+    crate::{error::DaemonError, paths::AtcdPaths},
     atc_protocol::{
-        ActivityStatus, AgentTabMeta, DaemonSnapshot, HarnessKind, HomeSubPath,
+        ActivityStatus, AgentTabMeta, BootId, DaemonSnapshot, HarnessKind, HomeSubPath,
         NEW_AGENT_TAB_TITLE, SeqNo, SequencedSnapshot, TabDetails, TabId, TabRecord, UtcTimestamp,
         WorkspaceId, WorkspaceRecord,
     },

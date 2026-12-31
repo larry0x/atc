@@ -1,5 +1,4 @@
-pub use atc_protocol::BootId;
-use {crate::error::DaemonError, std::path::Path};
+use {crate::error::DaemonError, atc_protocol::BootId, std::path::Path};
 
 /// Validates and normalizes a raw OS boot identifier string (such as `sysctl` or `/proc` output)
 /// into a canonical [`BootId`].
