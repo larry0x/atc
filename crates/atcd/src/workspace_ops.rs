@@ -14,9 +14,21 @@ use {
     },
 };
 
+#[cfg(target_os = "linux")]
+const DIR_OPEN_FLAGS: OFlag = OFlag::O_PATH
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_CLOEXEC);
+
+#[cfg(target_os = "macos")]
+const DIR_OPEN_FLAGS: OFlag = OFlag::O_SEARCH
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_CLOEXEC);
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const DIR_OPEN_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_CLOEXEC);
+
 const DIR_NOFOLLOW_FLAGS: OFlag = DIR_OPEN_FLAGS.union(OFlag::O_NOFOLLOW);
 const DEFAULT_DIR_MODE: Mode = Mode::from_bits_truncate(0o777);
 
@@ -453,6 +465,54 @@ mod tests {
             resolve_or_create_workspace_dir(&home, &HomeSubPath::try_new("dangling_in/child")?)
                 .expect_err("dangling in-home symlink must fail");
         assert_eq!(err_dangling_in.code, RpcErrorCode::NotADirectory);
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn traverses_search_only_ancestor_and_creates_child_under_write_search_parent()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = make_test_root("perm")?;
+        let home = root.join("home");
+        let exec_only_ancestor = home.join("exec_only");
+        let readable_leaf = exec_only_ancestor.join("workspace");
+        let write_search_parent = home.join("write_search");
+
+        fs::create_dir_all(&readable_leaf)?;
+        fs::create_dir_all(&write_search_parent)?;
+        let home_canon = fs::canonicalize(&home)?;
+
+        // Mode `0111` permits directory traversal (search) without read permission;
+        // mode `0300` permits creating new children without read permission.
+        fs::set_permissions(&exec_only_ancestor, fs::Permissions::from_mode(0o111))?;
+        fs::set_permissions(&write_search_parent, fs::Permissions::from_mode(0o300))?;
+
+        let traverse_res =
+            resolve_or_create_workspace_dir(&home, &HomeSubPath::try_new("exec_only/workspace")?);
+        let create_res =
+            resolve_or_create_workspace_dir(&home, &HomeSubPath::try_new("write_search/new_ws")?);
+
+        // Restore readable modes before asserting so temporary directory cleanup always succeeds.
+        let _ = fs::set_permissions(&exec_only_ancestor, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&write_search_parent, fs::Permissions::from_mode(0o700));
+
+        let traversed =
+            traverse_res.map_err(|err| format!("expected 0111 ancestor traversal: {err:?}"))?;
+        assert_eq!(
+            traversed.as_path(),
+            home_canon.join("exec_only/workspace").as_path()
+        );
+
+        let created =
+            create_res.map_err(|err| format!("expected 0300 parent mkdirat creation: {err:?}"))?;
+        assert_eq!(
+            created.as_path(),
+            home_canon.join("write_search/new_ws").as_path()
+        );
+        assert!(write_search_parent.join("new_ws").is_dir());
 
         fs::remove_dir_all(&root)?;
         Ok(())
