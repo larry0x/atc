@@ -32,8 +32,10 @@
         ".markdownlint-cli2.yaml"
         ".yamlfmt.yaml"
         ".yamllint.yaml"
-        "clippy.toml"
-        "justfile"
+        {
+          from = "justfile";
+          to = "base.just";
+        }
         {
           from = "rustfmt.toml";
           nightly = true;
@@ -70,6 +72,7 @@
               pkgs.clippy
               pkgs.git
               pkgs.rustc
+              pkgs.svgo
             ];
           };
         }
