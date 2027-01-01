@@ -7,13 +7,8 @@
 //! deterministic.
 
 pub mod state;
+pub mod worker;
 
-pub use state::{
-    BACKOFF_INITIAL, BACKOFF_MAX, BridgeError, BridgeRpcError, HandshakeStep,
-    MAX_TERMINAL_INPUT_DATA_LEN, MachineAction, MachineConnection, MachineEvent, MachinePhase,
-    MachineTransition, ServerHelloMeta, TERMINAL_ACK_THRESHOLD_BYTES, TerminalFlowState,
-    compute_reconnect_backoff,
-};
 use {
     crate::config::MachineConfig,
     atc_protocol::{
@@ -22,6 +17,19 @@ use {
         WorkspaceListItem, sort_agents, sort_workspaces,
     },
     std::{collections::BTreeMap, time::Instant},
+};
+pub use {
+    state::{
+        BACKOFF_INITIAL, BACKOFF_MAX, BridgeError, BridgeRpcError, HandshakeStep,
+        MAX_TERMINAL_INPUT_DATA_LEN, MachineAction, MachineConnection, MachineEvent, MachinePhase,
+        MachineTransition, ServerHelloMeta, TERMINAL_ACK_THRESHOLD_BYTES, TerminalFlowState,
+        compute_reconnect_backoff,
+    },
+    worker::{
+        BridgeCallError, BridgeChannels, BridgeHandle, BridgeMachineView, BridgeUpdate,
+        BridgeViewSnapshot, BridgeWorker, BridgeWorkerConfig, TerminalOutputChunk,
+        spawn_bridge_worker,
+    },
 };
 
 /// Side-effect command tagged with the target configured [`MachineName`].
