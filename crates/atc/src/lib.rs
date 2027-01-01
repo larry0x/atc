@@ -11,5 +11,6 @@
 //! Desktop GUI client (`atc`) library exports for `main.rs` and integration tests.
 
 pub mod config;
+pub mod design;
 pub mod error;
 pub mod paths;
