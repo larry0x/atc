@@ -57,6 +57,16 @@ The following items are excluded from version `1`, while the architecture preser
 10. **Automatic OS `"system"` theme tracking and external Ghostty theme file loading**: Version `1` ships three built-in Ghostty-aligned themes selectable in `atc.toml` (`"light"`, `"dimmed"` (`Noctis Lux`), and `"dark"`); dynamic OS appearance tracking (`theme = "system"`) and custom external theme file parsing are deferred.
 11. **Inline and display math rendering in Markdown**: LaTeX math typesetting inside Agent timeline Markdown messages is deferred from version `1`.
 
+### 1.5 Known Flaws (To Be Addressed Later)
+
+The following known limitations exist in the version-`1` design and are deferred rather than resolved up front:
+
+1. **Unix domain socket `SUN_LEN` path-length ceiling under `$XDG_STATE_HOME/atc/daemon/`**: Unix domain socket `bind(2)` and `connect(2)` pass the socket path inline inside `struct sockaddr_un.sun_path`, whose fixed kernel ABI (Application Binary Interface) ceiling is `104` bytes on macOS (usable path length $\le 103$ bytes excluding the terminating zero byte) and `108` bytes on Linux (usable path length $\le 107$ bytes). Because Section `4.1` places both `atcd.sock` and `holders/<tab_id>.sock` under `$XDG_STATE_HOME/atc/daemon/` and `TabId` formats as a `36`-byte UUID (Universally Unique Identifier), letting $L_{\text{home}}$ denote the byte length of `$HOME` and $L_{\text{xdg}}$ denote the byte length of `$XDG_STATE_HOME` when set:
+   - **Holder sockets** (`/.local/state/atc/daemon/holders/<36-byte-uuid>.sock`, `74` bytes after `$HOME`; `61` bytes after `$XDG_STATE_HOME`) fail to bind when $L_{\text{home}} \ge 30$ (a username of length $\ge 23$ under `/Users/<user>`) or $L_{\text{xdg}} \ge 43$ on macOS, and when $L_{\text{home}} \ge 34$ or $L_{\text{xdg}} \ge 47$ on Linux.
+   - **The daemon socket** (`atcd.sock`, `34` bytes after `$HOME`; `21` bytes after `$XDG_STATE_HOME`) fails to bind when $L_{\text{home}} \ge 70$ or $L_{\text{xdg}} \ge 83$ on macOS, and when $L_{\text{home}} \ge 74$ or $L_{\text{xdg}} \ge 87$ on Linux.
+   - **Mid-service failure mode**: Because `DaemonServer::bind` validates and binds solely `atcd.sock` at startup (and skips even that when `listen.unix_socket = false`), installations in the intermediate range ($30 \le L_{\text{home}} \le 69$ or $43 \le L_{\text{xdg}} \le 82$ on macOS; $34 \le L_{\text{home}} \le 73$ or $47 \le L_{\text{xdg}} \le 86$ on Linux) start cleanly and fail only later when opening a Terminal or Agent tab.
+   - **Candidate future fixes**: At minimum, fail fast in `DaemonServer::bind` with an actionable error instructing the user to configure a shorter `$XDG_STATE_HOME`. To eliminate the ceiling altogether, relocate ephemeral sockets (or internal holder sockets) to a guaranteed-short per-user mode-`0700` OS runtime directory keyed by a short hash of the canonical state directory (such as `$XDG_RUNTIME_DIR/atc-<hash>/` on Linux and `confstr(_CS_DARWIN_USER_CACHE_DIR)` plus shortened `22`-character base64url holder filenames on macOS, or `/tmp/atc-<uid>-<hash>/`).
+
 ## 2. Repository Structure, Crate Boundaries, and Engineering Rules
 
 ### 2.1 Crate Responsibilities and Dependency DAG
