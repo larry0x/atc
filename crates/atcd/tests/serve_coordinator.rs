@@ -10,16 +10,18 @@ use {
     atcd::{
         config::{AtcdConfig, HarnessesConfig, ListenConfig, TcpListenTarget},
         error::DaemonError,
-        git_ops::GitEnv,
+        git::ops::GitEnv,
         paths::AtcdPaths,
-        pty_flow::TerminalWindowSize,
-        pty_holder::{
-            HolderShellCommand, PtyHolderLaunchSpec, spawn_pty_holder,
-            terminate_session_process_groups,
-        },
         serve::{DaemonServer, ServeOptions},
         store::StateStore,
-        terminal_attach::DEFAULT_FLOW_WINDOW_BYTES,
+        terminal::{
+            attach::DEFAULT_FLOW_WINDOW_BYTES,
+            flow::TerminalWindowSize,
+            holder::{
+                HolderShellCommand, PtyHolderLaunchSpec, spawn_pty_holder,
+                terminate_session_process_groups,
+            },
+        },
     },
     core::time::Duration,
     nix::{
@@ -1012,7 +1014,7 @@ async fn wait_until_pid_stopped(pid: i32, timeout: Duration) -> bool {
     let stat_path = format!("/proc/{pid}/stat");
     while Instant::now() < deadline {
         if let Ok(contents) = fs::read_to_string(&stat_path)
-            && atcd::terminal_tab::parse_linux_proc_stat_state(&contents)
+            && atcd::terminal::tab::parse_linux_proc_stat_state(&contents)
                 .is_some_and(|state| matches!(state, 'T' | 't'))
         {
             return true;
@@ -1941,8 +1943,9 @@ async fn terminal_sigstop_paused_holder_survives_restart_reattaches_sanitized_an
     let emit_dl = Instant::now() + Duration::from_secs(5);
     while Instant::now() < emit_dl {
         if offline_done_file.exists()
-            && let Ok(retained) =
-                atcd::ring_log::RingLog::read_retained_from_dir(&paths.tab_scrollback_dir(tab_id))
+            && let Ok(retained) = atcd::terminal::ring_log::RingLog::read_retained_from_dir(
+                &paths.tab_scrollback_dir(tab_id),
+            )
             && retained
                 .bytes
                 .windows(b"OFFLINE_SANITIZED_OK".len())
@@ -1953,10 +1956,12 @@ async fn terminal_sigstop_paused_holder_survives_restart_reattaches_sanitized_an
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     assert!(
-        atcd::ring_log::RingLog::read_retained_from_dir(&paths.tab_scrollback_dir(tab_id))?
-            .bytes
-            .windows(b"OFFLINE_SANITIZED_OK".len())
-            .any(|w| w == b"OFFLINE_SANITIZED_OK"),
+        atcd::terminal::ring_log::RingLog::read_retained_from_dir(
+            &paths.tab_scrollback_dir(tab_id),
+        )?
+        .bytes
+        .windows(b"OFFLINE_SANITIZED_OK".len())
+        .any(|w| w == b"OFFLINE_SANITIZED_OK"),
         "pty-holder should drain offline output into RingLog while atcd serve is stopped"
     );
 
@@ -2409,7 +2414,7 @@ async fn orphan_sweep_preserves_paused_live_orphan_and_cleans_up_after_sigcont()
     kill(Pid::from_raw(holder_pid), Signal::SIGSTOP)?;
     assert!(wait_until_pid_stopped(holder_pid, Duration::from_secs(2)).await);
 
-    atcd::terminal_tab::sweep_same_boot_orphans(
+    atcd::terminal::tab::sweep_same_boot_orphans(
         &paths,
         &std::collections::HashSet::new(),
         Duration::from_millis(300),
@@ -2428,7 +2433,7 @@ async fn orphan_sweep_preserves_paused_live_orphan_and_cleans_up_after_sigcont()
 
     // Resume with SIGCONT and sweep again: now the orphan is terminated and cleaned up cleanly.
     kill(Pid::from_raw(holder_pid), Signal::SIGCONT)?;
-    atcd::terminal_tab::sweep_same_boot_orphans(
+    atcd::terminal::tab::sweep_same_boot_orphans(
         &paths,
         &std::collections::HashSet::new(),
         Duration::from_millis(300),

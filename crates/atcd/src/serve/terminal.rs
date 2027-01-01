@@ -7,21 +7,23 @@ use {
     crate::{
         client_conn::{ClientId, TerminalReserveError},
         error::DaemonError,
-        holder_client::HolderClient,
-        pty_flow::TerminalWindowSize,
-        pty_holder::{PtyHolderLaunchSpec, spawn_pty_holder_async},
-        ring_log::RingLog,
         rpc_dispatch::{
             commit_create_terminal_tab, commit_remove_terminal_tab,
             commit_update_terminal_tab_title, map_daemon_error_to_rpc,
         },
         store::{current_utc_timestamp, generate_tab_id},
-        terminal_stream::DEFAULT_TERMINAL_TAB_TITLE,
-        terminal_tab::{
-            ActiveTerminalTab, ClosingTerminalTab, CreatingTerminalTab, HolderEventEffects,
-            HolderSupervisorEvent, StartupReattachOutcome, TerminalTabPhase, cleanup_tab_artifacts,
-            reattach_persisted_tabs_in_parallel, spawn_holder_supervisor, sweep_same_boot_orphans,
-            terminate_holder_and_cleanup,
+        terminal::{
+            client::HolderClient,
+            flow::TerminalWindowSize,
+            holder::{PtyHolderLaunchSpec, spawn_pty_holder_async},
+            ring_log::RingLog,
+            stream::DEFAULT_TERMINAL_TAB_TITLE,
+            tab::{
+                ActiveTerminalTab, ClosingTerminalTab, CreatingTerminalTab, HolderEventEffects,
+                HolderSupervisorEvent, StartupReattachOutcome, TerminalTabPhase,
+                cleanup_tab_artifacts, reattach_persisted_tabs_in_parallel,
+                spawn_holder_supervisor, sweep_same_boot_orphans, terminate_holder_and_cleanup,
+            },
         },
     },
     atc_protocol::{

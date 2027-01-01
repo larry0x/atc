@@ -6,16 +6,18 @@ use {
     },
     crate::{
         client_conn::{ClientId, wait_until_aborted},
-        file_ops::{read_workspace_file, write_workspace_file},
-        git_ops::{read_git_changes, read_git_diff_cancellable},
+        git::ops::{read_git_changes, read_git_diff_cancellable},
         harnesses::{list_harnesses, list_harnesses_with_env},
         rpc_dispatch::{
             commit_close_workspace, commit_create_workspace_with_id, map_daemon_error_to_rpc,
         },
         store::{CanonicalWorkspacePath, PersistedWorkspace, generate_workspace_id},
-        terminal_tab::TerminalTabPhase,
-        tree_ops::read_workspace_tree_cancellable,
-        workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
+        terminal::tab::TerminalTabPhase,
+        workspace::{
+            files::{read_workspace_file, write_workspace_file},
+            ops::{match_workspace_paths, resolve_or_create_workspace_dir},
+            tree::read_workspace_tree_cancellable,
+        },
     },
     atc_protocol::{
         DiffSection, HomeSubPath, RelFilePath, RequestId, ResponseBody, RpcError, RpcErrorCode,

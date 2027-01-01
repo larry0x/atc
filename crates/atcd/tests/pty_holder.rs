@@ -2,20 +2,22 @@ use {
     atc_protocol::TabId,
     atcd::{
         error::DaemonError,
-        holder_client::{HolderClient, HolderReader, HolderWriter},
         holder_ipc::encode_raw_frame,
         paths::AtcdPaths,
-        pty_flow::{
-            ClientInputFlow, HolderCommand, HolderEvent, HolderHello, MAX_PTY_INPUT_QUEUE_BYTES,
-            TerminalWindowSize, encode_holder_command, encode_holder_command_parts,
-            encode_holder_event_parts,
+        terminal::{
+            client::{HolderClient, HolderReader, HolderWriter},
+            flow::{
+                ClientInputFlow, HolderCommand, HolderEvent, HolderHello,
+                MAX_PTY_INPUT_QUEUE_BYTES, TerminalWindowSize, encode_holder_command,
+                encode_holder_command_parts, encode_holder_event_parts,
+            },
+            holder::{
+                HolderShellCommand, PtyHolderLaunchSpec, spawn_pty_holder,
+                terminate_session_process_groups,
+            },
+            ring_log::RingLog,
+            stream::{DEFAULT_TERMINAL_TAB_TITLE, sanitize_replay_bytes},
         },
-        pty_holder::{
-            HolderShellCommand, PtyHolderLaunchSpec, spawn_pty_holder,
-            terminate_session_process_groups,
-        },
-        ring_log::RingLog,
-        terminal_stream::{DEFAULT_TERMINAL_TAB_TITLE, sanitize_replay_bytes},
         transport::bind_private_unix_listener,
     },
     core::time::Duration,

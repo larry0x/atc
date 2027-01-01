@@ -1,9 +1,11 @@
 use {
     crate::{
-        git_ops::{GitEnv, GitExecError, probe_git_context, run_git_command},
-        git_parse::parse_check_ignore_z,
+        git::{
+            ops::{GitEnv, GitExecError, probe_git_context, run_git_command},
+            parse::parse_check_ignore_z,
+        },
         store::CanonicalWorkspacePath,
-        workspace_ops::DIR_NOFOLLOW_FLAGS,
+        workspace::ops::DIR_NOFOLLOW_FLAGS,
     },
     atc_protocol::{
         MAX_FRAME_PAYLOAD_LEN, RelFilePath, RequestId, ResponseBody, RpcError, RpcErrorCode,

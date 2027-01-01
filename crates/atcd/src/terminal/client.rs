@@ -3,7 +3,7 @@ use {
         error::DaemonError,
         fd_util::set_fd_cloexec,
         holder_ipc::FrameDecoder,
-        pty_flow::{
+        terminal::flow::{
             HolderCommand, HolderEvent, HolderHello, TerminalWindowSize, decode_holder_event,
             encode_holder_command,
         },
@@ -189,7 +189,7 @@ impl HolderWriter {
     /// Encodes `cmd`, appends it behind any pending frame tail, and flushes the outbound buffer.
     ///
     /// Callers transmitting [`HolderCommand::Input`] must respect `pty-holder`'s advertised
-    /// [`crate::pty_flow::ClientInputFlow`] credit window.
+    /// [`crate::terminal::flow::ClientInputFlow`] credit window.
     pub async fn send_command(&mut self, cmd: &HolderCommand) -> Result<(), DaemonError> {
         self.queue_command(cmd)?;
         self.flush_pending().await
@@ -197,7 +197,7 @@ impl HolderWriter {
 
     /// Sends a single [`HolderCommand::Input`] frame.
     ///
-    /// Callers must ensure `bytes.len()` fits within the available [`crate::pty_flow::ClientInputFlow`]
+    /// Callers must ensure `bytes.len()` fits within the available [`crate::terminal::flow::ClientInputFlow`]
     /// credit window so `pty-holder` does not disconnect on a credit violation.
     pub async fn send_input_chunk(&mut self, bytes: &[u8]) -> Result<(), DaemonError> {
         self.send_command(&HolderCommand::Input(bytes.to_vec()))
@@ -331,7 +331,7 @@ mod tests {
         super::*,
         crate::{
             holder_ipc::{MAX_HOLDER_FRAME_PAYLOAD_LEN, encode_raw_frame},
-            pty_flow::{decode_holder_command, encode_holder_event},
+            terminal::flow::{decode_holder_command, encode_holder_event},
             transport::bind_private_unix_listener,
         },
         atc_protocol::TabId,
@@ -592,7 +592,7 @@ mod tests {
         // Sanity-check raw frame encoder matches `encode_holder_command`.
         assert_eq!(
             encode_holder_command(&HolderCommand::Shutdown)?,
-            encode_raw_frame(crate::pty_flow::CMD_TAG_SHUTDOWN, &[])?
+            encode_raw_frame(crate::terminal::flow::CMD_TAG_SHUTDOWN, &[])?
         );
         Ok(())
     }

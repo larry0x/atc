@@ -2,11 +2,11 @@ use {
     crate::{
         config::HarnessesConfig,
         error::DaemonError,
-        pty_flow::TerminalWindowSize,
         store::{
             CanonicalWorkspacePath, HolderPid, StateStore, current_utc_timestamp,
             generate_workspace_id,
         },
+        terminal::flow::TerminalWindowSize,
     },
     atc_protocol::{
         DaemonEvent, DiffSection, HomeSubPath, RelFilePath, RequestOp, ResponseBody, RpcError,

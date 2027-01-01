@@ -8,12 +8,12 @@ use {
     },
     crate::{
         error::DaemonError,
-        git_ops::{
+        git::ops::{
             GitEnv, GitSummaryProbeOutcome, compute_workspace_git_summary_and_context,
             probe_git_context,
         },
         store::CanonicalWorkspacePath,
-        workspace_watch::{
+        workspace::watch::{
             WorkspaceWatchSignal, WorkspaceWatcherHandle, watch_targets_from_git_context,
         },
     },

@@ -2,19 +2,23 @@ use {
     crate::{
         client_conn::{ClientChannel, ClientId},
         error::DaemonError,
-        git_ops::GitSummaryProbeOutcome,
-        holder_client::HolderClient,
-        pty_flow::HolderHello,
-        pty_holder::AsyncSpawnedPtyHolder,
-        ring_log::RetainedScrollback,
+        git::ops::GitSummaryProbeOutcome,
         store::CanonicalWorkspacePath,
-        terminal_tab::{AttachmentId, HolderSupervisorEvent, TerminalTabPhase},
-        watch_coalescer::{
-            RawWatchEvent, WatchCoalescerConfig, WatchTargets, WorkspaceWatchCoalescer,
+        terminal::{
+            client::HolderClient,
+            flow::HolderHello,
+            holder::AsyncSpawnedPtyHolder,
+            ring_log::RetainedScrollback,
+            tab::{AttachmentId, HolderSupervisorEvent, TerminalTabPhase},
         },
-        workspace_watch::{
-            ExternalWatchSyncOutcome, WorkspaceWatchSignal, WorkspaceWatcherHandle,
-            compute_external_git_watch_specs,
+        workspace::{
+            coalescer::{
+                RawWatchEvent, WatchCoalescerConfig, WatchTargets, WorkspaceWatchCoalescer,
+            },
+            watch::{
+                ExternalWatchSyncOutcome, WorkspaceWatchSignal, WorkspaceWatcherHandle,
+                compute_external_git_watch_specs,
+            },
         },
     },
     atc_protocol::{

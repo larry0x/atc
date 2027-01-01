@@ -16,23 +16,28 @@ use {
         config::{AtcdConfig, load_atcd_config},
         error::DaemonError,
         fd_util::set_fd_cloexec,
-        file_ops::FileWriteLocks,
-        git_ops::{DEFAULT_GIT_COMMAND_TIMEOUT, GitEnv},
+        git::ops::{DEFAULT_GIT_COMMAND_TIMEOUT, GitEnv},
         harnesses::DEFAULT_VERSION_PROBE_TIMEOUT,
         paths::AtcdPaths,
-        pty_holder::{
-            DEFAULT_HOLDER_READINESS_TIMEOUT, DEFAULT_SHUTDOWN_GRACE_TIMEOUT, HolderShellCommand,
-        },
-        ring_log::MAX_SEGMENT_PAYLOAD_LEN,
         rpc_dispatch::{RequestDispatch, classify_request},
         store::{BootReconciliationReport, StateStore},
-        terminal_attach::TerminalAttachConfig,
-        terminal_tab::{HolderSupervisorEvent, STARTUP_REATTACH_DEADLINE, TerminalTabPhase},
+        terminal::{
+            attach::TerminalAttachConfig,
+            holder::{
+                DEFAULT_HOLDER_READINESS_TIMEOUT, DEFAULT_SHUTDOWN_GRACE_TIMEOUT,
+                HolderShellCommand,
+            },
+            ring_log::MAX_SEGMENT_PAYLOAD_LEN,
+            tab::{HolderSupervisorEvent, STARTUP_REATTACH_DEADLINE, TerminalTabPhase},
+        },
         transport::{
             DaemonInstanceLock, bind_private_unix_listener_under_lock, bind_validated_tcp_listeners,
         },
-        watch_coalescer::WatchCoalescerConfig,
-        workspace_watch::{WATCH_EVENT_CHANNEL_CAPACITY, WorkspaceWatchSignal},
+        workspace::{
+            coalescer::WatchCoalescerConfig,
+            files::FileWriteLocks,
+            watch::{WATCH_EVENT_CHANNEL_CAPACITY, WorkspaceWatchSignal},
+        },
     },
     atc_protocol::{
         BootId, ClientControl, ClientFrame, DaemonEvent, PROTOCOL_VERSION, RequestId, ResponseBody,
@@ -938,11 +943,13 @@ mod tests {
         },
         crate::{
             config::{HarnessesConfig, ListenConfig},
-            git_ops::GitSummaryProbeOutcome,
+            git::ops::GitSummaryProbeOutcome,
             rpc_dispatch::commit_create_workspace_with_id,
             store::CanonicalWorkspacePath,
-            watch_coalescer::{RawWatchEvent, RawWatchEventKind, WatchTargets},
-            workspace_watch::WorkspaceWatcherHandle,
+            workspace::{
+                coalescer::{RawWatchEvent, RawWatchEventKind, WatchTargets},
+                watch::WorkspaceWatcherHandle,
+            },
         },
         atc_protocol::{HomeSubPath, MachineName, RelFilePath, WorkspaceGitSummary, WorkspaceId},
         std::{
