@@ -1,5 +1,6 @@
 pub mod codec;
 pub mod flow;
+pub mod holder;
 
 pub use crate::acp::{
     codec::{
@@ -18,6 +19,12 @@ pub use crate::acp::{
         AcpHolderCommand, AcpHolderEvent, AcpHolderHello, AcpHolderRequestId,
         decode_acp_holder_command, decode_acp_holder_event, encode_acp_holder_command,
         encode_acp_holder_command_parts, encode_acp_holder_event, encode_acp_holder_event_parts,
+    },
+    holder::{
+        AcpHolderLaunchSpec, AsyncHolderSpawnError, AsyncSpawnedAcpHolder, BoundedStderrRing,
+        DEFAULT_ACP_HANDSHAKE_TIMEOUT, DEFAULT_ACP_HOLDER_READINESS_TIMEOUT,
+        DEFAULT_ACP_SHUTDOWN_GRACE_TIMEOUT, MAX_STDERR_RING_BYTES, run_acp_child_exec_from_json,
+        run_acp_holder_from_spec_json, run_acp_holder_process, spawn_acp_holder_async,
     },
 };
 use {

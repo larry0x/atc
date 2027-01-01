@@ -35,6 +35,14 @@ pub enum AtcdCommand {
     /// Internal child-shell session and controlling-terminal trampoline invoked by `pty-holder`.
     #[command(hide = true)]
     PtyChildExec(SpecJsonArgs),
+
+    /// Internal detached ACP stdio holder subprocess for one open Agent tab.
+    #[command(hide = true)]
+    AcpHolder(SpecJsonArgs),
+
+    /// Internal harness session trampoline invoked by `acp-holder`.
+    #[command(hide = true)]
+    AcpChildExec(SpecJsonArgs),
 }
 
 /// Arguments carrying a serialized JSON launch specification for internal holder subcommands.
@@ -54,6 +62,12 @@ pub fn run_cli_command(command: AtcdCommand) -> Result<(), DaemonError> {
         AtcdCommand::PtyHolder(args) => {
             crate::terminal::holder::run_pty_holder_from_spec_json(&args.spec_json)
         },
+        AtcdCommand::AcpChildExec(args) => {
+            crate::acp::holder::run_acp_child_exec_from_json(&args.spec_json)
+        },
+        AtcdCommand::AcpHolder(args) => {
+            crate::acp::holder::run_acp_holder_from_spec_json(&args.spec_json)
+        },
         AtcdCommand::Serve => crate::serve::run_serve_cli(),
     }
 }
@@ -68,6 +82,8 @@ fn dispatch_parsed_command(command: AtcdCommand) -> ExitCode {
     let (label, failure_code) = match &command {
         AtcdCommand::PtyChildExec(_) => ("pty-child-exec", ExitCode::from(127)),
         AtcdCommand::PtyHolder(_) => ("pty-holder", ExitCode::FAILURE),
+        AtcdCommand::AcpChildExec(_) => ("acp-child-exec", ExitCode::from(127)),
+        AtcdCommand::AcpHolder(_) => ("acp-holder", ExitCode::FAILURE),
         AtcdCommand::Serve => ("serve", ExitCode::FAILURE),
     };
     match run_cli_command(command) {
@@ -119,17 +135,45 @@ mod tests {
             })
         );
 
+        let acp_holder =
+            AtcdCli::try_parse_from(["atcd", "acp-holder", SPEC_JSON_FLAG, "{\"ok\":1}"])
+                .expect("`atcd acp-holder --spec-json` must parse");
+        assert_eq!(
+            acp_holder.into_command(),
+            AtcdCommand::AcpHolder(SpecJsonArgs {
+                spec_json: "{\"ok\":1}".to_owned(),
+            })
+        );
+
+        let acp_child_exec = AtcdCli::try_parse_from([
+            "atcd",
+            "acp-child-exec",
+            SPEC_JSON_FLAG,
+            "{\"program\":\"/bin/sh\"}",
+        ])
+        .expect("`atcd acp-child-exec --spec-json` must parse");
+        assert_eq!(
+            acp_child_exec.into_command(),
+            AtcdCommand::AcpChildExec(SpecJsonArgs {
+                spec_json: "{\"program\":\"/bin/sh\"}".to_owned(),
+            })
+        );
+
         // User-facing help mentions `serve` while hiding internal subprocess commands.
         let mut cmd = AtcdCli::command();
         let help_text = cmd.render_help().to_string();
         assert!(help_text.contains("serve"));
         assert!(!help_text.contains("pty-holder"));
         assert!(!help_text.contains("pty-child-exec"));
+        assert!(!help_text.contains("acp-holder"));
+        assert!(!help_text.contains("acp-child-exec"));
 
         // Unknown subcommands or missing required `--spec-json` flags are rejected.
         assert!(AtcdCli::try_parse_from(["atcd", "unknown-subcommand"]).is_err());
         assert!(AtcdCli::try_parse_from(["atcd", "pty-holder"]).is_err());
         assert!(AtcdCli::try_parse_from(["atcd", "pty-child-exec"]).is_err());
+        assert!(AtcdCli::try_parse_from(["atcd", "acp-holder"]).is_err());
+        assert!(AtcdCli::try_parse_from(["atcd", "acp-child-exec"]).is_err());
     }
 
     #[test]
@@ -142,6 +186,18 @@ mod tests {
         );
         assert_eq!(
             dispatch_parsed_command(AtcdCommand::PtyHolder(SpecJsonArgs {
+                spec_json: "not-json".to_owned(),
+            })),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            dispatch_parsed_command(AtcdCommand::AcpChildExec(SpecJsonArgs {
+                spec_json: "not-json".to_owned(),
+            })),
+            ExitCode::from(127)
+        );
+        assert_eq!(
+            dispatch_parsed_command(AtcdCommand::AcpHolder(SpecJsonArgs {
                 spec_json: "not-json".to_owned(),
             })),
             ExitCode::FAILURE

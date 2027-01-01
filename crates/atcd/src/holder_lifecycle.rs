@@ -1,12 +1,330 @@
 use {
     crate::{error::DaemonError, store::HolderPid},
+    core::time::Duration,
     nix::{
         errno::Errno,
-        sys::signal::{Signal, kill},
-        unistd::Pid,
+        sys::signal::{Signal, kill, killpg},
+        unistd::{Pid, dup2_stderr, dup2_stdin, dup2_stdout},
     },
-    std::{fs, io::ErrorKind, path::Path},
+    std::{
+        fs::{self, OpenOptions},
+        io::ErrorKind,
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+        time::Instant,
+    },
+    tokio::process::Child as TokioChild,
 };
+
+const SIGTERM_ESCALATION_WAIT: Duration = Duration::from_millis(250);
+const SIGKILL_CONFIRM_WAIT: Duration = Duration::from_millis(250);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Failure returned by asynchronous holder spawners preserving ownership of any still-live spawned
+/// [`tokio::process::Child`] and its PID so callers can resume, terminate, and reap it safely
+/// across readiness timeouts or daemon shutdown.
+#[derive(Debug)]
+pub struct AsyncHolderSpawnError {
+    pub error: DaemonError,
+    pub spawned_pid: Option<HolderPid>,
+    pub child: Option<TokioChild>,
+}
+
+/// Final signal escalation stage reached while terminating a child POSIX session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscalationStage {
+    Sighup,
+    Sigterm,
+    Sigkill,
+}
+
+/// Redirects the current detached holder process's `stdin`, `stdout`, and `stderr` to `/dev/null`
+/// so coordinator readiness pipes observe EOF immediately and zero coordinator descriptors remain open.
+pub fn detach_stdio_to_dev_null() -> Result<(), DaemonError> {
+    let dev_null = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .map_err(|source| DaemonError::PathIo {
+            context: "opening /dev/null to detach holder stdio",
+            path: PathBuf::from("/dev/null"),
+            source,
+        })?;
+    dup2_stdin(&dev_null).map_err(|source| DaemonError::Nix {
+        context: "redirecting holder stdin to /dev/null",
+        source,
+    })?;
+    dup2_stdout(&dev_null).map_err(|source| DaemonError::Nix {
+        context: "redirecting holder stdout to /dev/null",
+        source,
+    })?;
+    dup2_stderr(&dev_null).map_err(|source| DaemonError::Nix {
+        context: "redirecting holder stderr to /dev/null",
+        source,
+    })?;
+    Ok(())
+}
+
+/// Unlinks `socket_path` strictly when its current `(dev, ino)` identity still matches
+/// `expected_dev_ino`, preventing a dying holder from removing a replacement holder's socket.
+pub fn cleanup_bound_socket_if_same_inode(socket_path: &Path, expected_dev_ino: (u64, u64)) {
+    if let Ok(meta) = fs::symlink_metadata(socket_path)
+        && (meta.dev(), meta.ino()) == expected_dev_ino
+        && let Err(err) = fs::remove_file(socket_path)
+    {
+        tracing::debug!(%err, path = %socket_path.display(), "failed to unlink holder socket");
+    }
+}
+
+/// Terminates every process group belonging to POSIX session `session_id` (plus any pre-collected
+/// `initial_pgids`), escalating `SIGHUP` + `SIGCONT`, `SIGTERM` + `SIGCONT`, and `SIGKILL`.
+///
+/// Used both by `pty-holder`'s graceful shutdown handler and by `atcd serve` as a session-wide
+/// fallback over `shell_pid` when a `pty-holder` cannot complete its own `Shutdown` handler.
+///
+/// Non-positive `session_id` values are ignored safely so `killpg(0, ...)` or `killpg(-1, ...)`
+/// can never be issued.
+pub fn terminate_session_process_groups(
+    session_id: Pid,
+    initial_pgids: &[Pid],
+    grace_timeout: Duration,
+) {
+    if session_id.as_raw() <= 0 {
+        return;
+    }
+    let _ = escalate_session_process_groups(session_id, initial_pgids, grace_timeout, || true);
+}
+
+/// Escalates `SIGHUP` + `SIGCONT` (waiting up to `grace_timeout`), then `SIGTERM` + `SIGCONT`,
+/// then `SIGKILL` across every process group discovered in POSIX session `session_id`, polling
+/// `is_direct_child_reaped` so the caller can reap its direct child alongside session teardown.
+pub fn escalate_session_process_groups(
+    session_id: Pid,
+    initial_pgids: &[Pid],
+    grace_timeout: Duration,
+    mut is_direct_child_reaped: impl FnMut() -> bool,
+) -> EscalationStage {
+    let mut target_pgids = seed_target_pgids(session_id, initial_pgids);
+    if target_pgids.is_empty() {
+        return EscalationStage::Sighup;
+    }
+
+    if run_signal_stage(
+        session_id,
+        &mut target_pgids,
+        Signal::SIGHUP,
+        grace_timeout,
+        &mut is_direct_child_reaped,
+    ) {
+        return EscalationStage::Sighup;
+    }
+
+    if run_signal_stage(
+        session_id,
+        &mut target_pgids,
+        Signal::SIGTERM,
+        SIGTERM_ESCALATION_WAIT,
+        &mut is_direct_child_reaped,
+    ) {
+        return EscalationStage::Sigterm;
+    }
+
+    run_sigkill_stage(session_id, &mut target_pgids, &mut is_direct_child_reaped);
+    EscalationStage::Sigkill
+}
+
+/// Terminates every process group belonging to POSIX session `session_id`, sending `SIGTERM` +
+/// `SIGCONT` and escalating to `SIGKILL` after `grace_timeout` (`2` seconds in production per
+/// `docs/spec.md` Section `3.4`).
+///
+/// Used both by `acp-holder`'s graceful shutdown handler and by `atcd serve` as a session-wide
+/// fallback over `harness_pid`. Non-positive `session_id` values are ignored safely.
+pub fn terminate_session_sigterm_then_sigkill(session_id: Pid, grace_timeout: Duration) {
+    if session_id.as_raw() <= 0 {
+        return;
+    }
+    let _ = escalate_session_sigterm_then_sigkill(session_id, &[], grace_timeout, || true);
+}
+
+/// Escalates `SIGTERM` + `SIGCONT` (waiting up to `grace_timeout`) and then `SIGKILL` across
+/// every process group discovered in POSIX session `session_id`, polling `is_direct_child_reaped`.
+pub fn escalate_session_sigterm_then_sigkill(
+    session_id: Pid,
+    initial_pgids: &[Pid],
+    grace_timeout: Duration,
+    mut is_direct_child_reaped: impl FnMut() -> bool,
+) -> EscalationStage {
+    let mut target_pgids = seed_target_pgids(session_id, initial_pgids);
+    if target_pgids.is_empty() {
+        return EscalationStage::Sigterm;
+    }
+
+    if run_signal_stage(
+        session_id,
+        &mut target_pgids,
+        Signal::SIGTERM,
+        grace_timeout,
+        &mut is_direct_child_reaped,
+    ) {
+        return EscalationStage::Sigterm;
+    }
+
+    run_sigkill_stage(session_id, &mut target_pgids, &mut is_direct_child_reaped);
+    EscalationStage::Sigkill
+}
+
+fn seed_target_pgids(session_id: Pid, initial_pgids: &[Pid]) -> Vec<Pid> {
+    let mut target_pgids = Vec::with_capacity(initial_pgids.len().max(4));
+    if session_id.as_raw() > 0 {
+        target_pgids.push(session_id);
+    }
+    for &pgid in initial_pgids {
+        if pgid.as_raw() > 0 && !target_pgids.contains(&pgid) {
+            target_pgids.push(pgid);
+        }
+    }
+    target_pgids
+}
+
+fn run_signal_stage(
+    session_id: Pid,
+    target_pgids: &mut Vec<Pid>,
+    signal: Signal,
+    wait_duration: Duration,
+    is_direct_child_reaped: &mut impl FnMut() -> bool,
+) -> bool {
+    collect_session_process_groups(session_id, target_pgids);
+    signal_process_groups(target_pgids, signal);
+    signal_process_groups(target_pgids, Signal::SIGCONT);
+
+    let deadline = Instant::now() + wait_duration;
+    loop {
+        if is_direct_child_reaped() && all_process_groups_exited(target_pgids) {
+            let prev_len = target_pgids.len();
+            collect_session_process_groups(session_id, target_pgids);
+            if target_pgids.len() == prev_len && all_process_groups_exited(target_pgids) {
+                return true;
+            }
+            signal_process_groups(&target_pgids[prev_len..], signal);
+            signal_process_groups(&target_pgids[prev_len..], Signal::SIGCONT);
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+    }
+}
+
+fn run_sigkill_stage(
+    session_id: Pid,
+    target_pgids: &mut Vec<Pid>,
+    is_direct_child_reaped: &mut impl FnMut() -> bool,
+) {
+    collect_session_process_groups(session_id, target_pgids);
+    signal_process_groups(target_pgids, Signal::SIGKILL);
+
+    let sigkill_deadline = Instant::now() + SIGKILL_CONFIRM_WAIT;
+    while Instant::now() < sigkill_deadline {
+        if is_direct_child_reaped() && all_process_groups_exited(target_pgids) {
+            break;
+        }
+        signal_process_groups(target_pgids, Signal::SIGKILL);
+        std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+    }
+
+    let prev_len = target_pgids.len();
+    collect_session_process_groups(session_id, target_pgids);
+    if target_pgids.len() > prev_len {
+        let newly_found = &target_pgids[prev_len..];
+        signal_process_groups(newly_found, Signal::SIGKILL);
+        let straggler_deadline = Instant::now() + SIGKILL_CONFIRM_WAIT;
+        while Instant::now() < straggler_deadline && !all_process_groups_exited(newly_found) {
+            signal_process_groups(newly_found, Signal::SIGKILL);
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+        }
+    }
+}
+
+fn is_process_group_alive(pgid: Pid) -> bool {
+    match killpg(pgid, None) {
+        Ok(()) | Err(Errno::EPERM) => true,
+        Err(Errno::ESRCH) | Err(_) => false,
+    }
+}
+
+fn all_process_groups_exited(pgids: &[Pid]) -> bool {
+    pgids.iter().all(|&pgid| !is_process_group_alive(pgid))
+}
+
+fn signal_process_groups(pgids: &[Pid], signal: Signal) {
+    for &pgid in pgids {
+        if is_process_group_alive(pgid)
+            && let Err(err) = killpg(pgid, signal)
+        {
+            tracing::debug!(pgid = pgid.as_raw(), ?signal, %err, "killpg delivery failed");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_session_process_groups(session_id: Pid, out: &mut Vec<Pid>) {
+    let target_sid = session_id.as_raw();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let stat_path = entry.path().join("stat");
+        let Ok(stat_text) = fs::read_to_string(stat_path) else {
+            continue;
+        };
+        let Some(rparen) = stat_text.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat_text[rparen + 1..].split_whitespace().collect();
+        if fields.len() >= 4
+            && let (Ok(pgrp), Ok(sid)) = (fields[2].parse::<i32>(), fields[3].parse::<i32>())
+            && sid == target_sid
+            && pgrp > 0
+        {
+            let pgid = Pid::from_raw(pgrp);
+            if !out.contains(&pgid) {
+                out.push(pgid);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_PID_MAX: i32 = 99_999;
+
+#[cfg(target_os = "macos")]
+fn collect_session_process_groups(session_id: Pid, out: &mut Vec<Pid>) {
+    // macOS XNU (`bsd/sys/proc_internal.h`) bounds user PIDs to `1..=PID_MAX` (`99_999`), while
+    // `/bin/ps` is a setuid-root executable blocked inside macOS Seatbelt sandboxes. Probing
+    // `getsid(2)` + `getpgid(2)` discovers all foreground and background job-control groups in
+    // `session_id` under `#![forbid(unsafe_code)]`.
+    for raw_pid in 1..=MACOS_PID_MAX {
+        let pid = Pid::from_raw(raw_pid);
+        if nix::unistd::getsid(Some(pid)) == Ok(session_id)
+            && let Ok(pgid) = nix::unistd::getpgid(Some(pid))
+            && pgid.as_raw() > 0
+            && !out.contains(&pgid)
+            && nix::unistd::getsid(Some(pid)) == Ok(session_id)
+        {
+            out.push(pgid);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn collect_session_process_groups(_session_id: Pid, _out: &mut Vec<Pid>) {}
 
 /// Sends `signal` to a detached holder process, silently ignoring `ESRCH` if it already exited.
 pub fn send_signal_ignore_esrch(pid: HolderPid, signal: Signal) {
@@ -284,5 +602,11 @@ mod tests {
         assert!(victim_dir.is_dir());
         assert_eq!(fs::read(&victim_file)?, b"do-not-delete");
         Ok(())
+    }
+
+    #[test]
+    fn terminate_session_sigterm_then_sigkill_ignores_non_positive_session_id() {
+        terminate_session_sigterm_then_sigkill(Pid::from_raw(0), Duration::ZERO);
+        terminate_session_sigterm_then_sigkill(Pid::from_raw(-1), Duration::ZERO);
     }
 }
