@@ -342,6 +342,7 @@ pub fn build_auto_permission_response(
 pub struct AcpJsonRpcDecoder {
     buf: Vec<u8>,
     read_pos: usize,
+    scan_pos: usize,
     max_line_bytes: usize,
     tail_len: usize,
     tail_ends_with_cr: bool,
@@ -366,6 +367,7 @@ impl AcpJsonRpcDecoder {
         Self {
             buf: Vec::new(),
             read_pos: 0,
+            scan_pos: 0,
             max_line_bytes,
             tail_len: 0,
             tail_ends_with_cr: false,
@@ -458,6 +460,7 @@ impl AcpJsonRpcDecoder {
         if self.read_pos > 0 && self.read_pos == self.buf.len() {
             self.buf.clear();
             self.read_pos = 0;
+            self.scan_pos = 0;
         }
         self.buf.extend_from_slice(chunk);
         self.tail_len = tail_len;
@@ -477,19 +480,21 @@ impl AcpJsonRpcDecoder {
         }
 
         loop {
-            let unread = &self.buf[self.read_pos..];
-            let Some(rel_nl) = unread.iter().position(|&b| b == b'\n') else {
+            let search_slice = &self.buf[self.scan_pos..];
+            let Some(rel_nl) = search_slice.iter().position(|&b| b == b'\n') else {
+                self.scan_pos = self.buf.len();
                 return Ok(None);
             };
 
+            let nl_idx = self.scan_pos + rel_nl;
             let line_start = self.read_pos;
-            let mut line_end = line_start + rel_nl;
+            let mut line_end = nl_idx;
             if line_end > line_start && self.buf[line_end - 1] == b'\r' {
                 line_end -= 1;
             }
 
             let parsed = decode_incoming_line(&self.buf[line_start..line_end]);
-            self.advance(rel_nl + 1);
+            self.advance(nl_idx - line_start + 1);
 
             match parsed? {
                 Some(message) => return Ok(Some(message)),
@@ -520,9 +525,13 @@ impl AcpJsonRpcDecoder {
         if self.read_pos == self.buf.len() {
             self.buf.clear();
             self.read_pos = 0;
+            self.scan_pos = 0;
         } else if self.read_pos >= DECODER_COMPACT_THRESHOLD {
             self.buf.drain(..self.read_pos);
             self.read_pos = 0;
+            self.scan_pos = 0;
+        } else {
+            self.scan_pos = self.read_pos;
         }
     }
 
@@ -530,6 +539,7 @@ impl AcpJsonRpcDecoder {
         self.poisoned = true;
         self.buf.clear();
         self.read_pos = 0;
+        self.scan_pos = 0;
         self.tail_len = 0;
         self.tail_ends_with_cr = false;
     }
@@ -1169,6 +1179,64 @@ mod tests {
         let err = encode_request(RequestId::Number(1), "custom/test", Some(&raw))
             .expect_err("embedded newline in serialized payload must be rejected");
         assert!(matches!(err, AcpCodecError::EmbeddedNewline));
+    }
+
+    #[test]
+    fn decoder_tracks_scan_pos_linearly_across_chunked_large_line_and_compaction() {
+        let mut decoder = AcpJsonRpcDecoder::new();
+
+        // First push a line large enough to trigger buffer compaction upon advance, followed by
+        // the start of a second line in the same chunk.
+        let prefix_pad = "a".repeat(DECODER_COMPACT_THRESHOLD + 64);
+        let first_line = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{prefix_pad}\"}}\n");
+        let second_payload = "b".repeat(128 * 1024);
+        let second_line =
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"{second_payload}\"}}\r\n");
+
+        let mut combined = first_line.into_bytes();
+        combined.extend_from_slice(&second_line.as_bytes()[..32]);
+        decoder.push_bytes(&combined).expect("push combined");
+
+        // Decoding the first line compacts the buffer and resets `scan_pos` to `0`.
+        let msg1 = decoder.next_message().expect("decode first");
+        assert!(matches!(
+            msg1,
+            Some(IncomingAcpMessage::Response(IncomingAcpResponse::Result {
+                id: RequestId::Number(1),
+                ..
+            }))
+        ));
+        assert_eq!(decoder.read_pos, 0);
+        assert_eq!(decoder.scan_pos, 0);
+
+        // Polling `next_message` on the incomplete second line advances `scan_pos` to `buf.len()`.
+        assert_eq!(decoder.next_message().expect("incomplete"), None);
+        assert_eq!(decoder.scan_pos, 32);
+
+        // Stream the remaining 128 KiB in 4 KiB chunks; `scan_pos` must advance monotonically to
+        // `buf.len()` after each incomplete poll without rescanning earlier bytes.
+        let rest = &second_line.as_bytes()[32..];
+        let mut offset = 0;
+        let mut decoded_second = None;
+        while offset < rest.len() {
+            let end = (offset + 4096).min(rest.len());
+            decoder.push_bytes(&rest[offset..end]).expect("push chunk");
+            if let Some(msg) = decoder.next_message().expect("poll chunk") {
+                decoded_second = Some(msg);
+            } else {
+                assert_eq!(decoder.scan_pos, decoder.buf.len());
+            }
+            offset = end;
+        }
+        assert_eq!(
+            decoded_second,
+            Some(IncomingAcpMessage::Response(IncomingAcpResponse::Result {
+                id: RequestId::Number(2),
+                result: Value::String(second_payload),
+            }))
+        );
+        assert_eq!(decoder.scan_pos, 0);
+        assert!(decoder.finish().is_ok());
     }
 
     #[test]
