@@ -994,7 +994,7 @@ async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>, timeout: Duration) {
 }
 
 /// Entrypoint for `atcd serve`: builds the Tokio runtime, loads XDG paths and read-only
-/// `atcd.toml`, binds `DaemonServer`, and serves until `SIGINT` or `SIGTERM`.
+/// `atcd/config.toml`, binds `DaemonServer`, and serves until `SIGINT` or `SIGTERM`.
 pub fn run_serve_cli() -> Result<(), DaemonError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

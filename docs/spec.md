@@ -54,7 +54,7 @@ The following items are excluded from version `1`, while the architecture preser
 7. **File and image attachments in the Agent chat composer**: Invoking the native OS file-selection dialog and rendering attached file or image previews inside the chat composer are deferred from version `1`; `SendAgentPrompt` accepts structured `Vec<PromptBlock>` payloads so binary/resource blocks can be populated later without changing the RPC signature.
 8. **Interactive model and reasoning-effort selector pills in the Agent chat composer**: Exposing interactive ACP configuration pickers (`session/set_model`, `session/set_mode`, `session/set_config_option`) inside the chat composer is deferred from version `1`; the version-`1` chat composer displays solely the immutable harness badge (`Antigravity` or `OpenCode`).
 9. **Animated list reordering transitions**: Smooth row-movement animations when workspaces or agents move to the top under `Most Recent` client-side sorting are deferred from version `1` (rows reorder instantaneously upon update).
-10. **Automatic OS `"system"` theme tracking and external Ghostty theme file loading**: Version `1` ships three built-in Ghostty-aligned themes selectable in `atc.toml` (`"light"`, `"dimmed"` (`Noctis Lux`), and `"dark"`); dynamic OS appearance tracking (`theme = "system"`) and custom external theme file parsing are deferred.
+10. **Automatic OS `"system"` theme tracking and external Ghostty theme file loading**: Version `1` ships three built-in Ghostty-aligned themes selectable in `$XDG_CONFIG_HOME/atc/config.toml` (`"light"` (`GitHub Light Default`), `"dimmed"` (`Noctis Lux`), and `"dark"` (`GitHub Dark Default`)); dynamic OS appearance tracking (`theme = "system"`) and custom external theme file parsing are deferred.
 11. **Inline and display math rendering in Markdown**: LaTeX math typesetting inside Agent timeline Markdown messages is deferred from version `1`.
 
 ### 1.5 Known Flaws (To Be Addressed Later)
@@ -215,16 +215,17 @@ Let $b_{\text{stored}}$ denote the boot identifier most recently recorded in `at
 
 Both macOS and Linux use identical XDG directory lookup rules (never `~/Library/Application Support`), _assuming `$HOME` is set in the user environment_:
 
-- **Configuration root**: `$XDG_CONFIG_HOME/atc` if `$XDG_CONFIG_HOME` is non-empty and absolute; otherwise `$HOME/.config/atc`.
+- **Client configuration root**: `$XDG_CONFIG_HOME/atc` if `$XDG_CONFIG_HOME` is non-empty and absolute; otherwise `$HOME/.config/atc`.
+- **Daemon configuration root**: `$XDG_CONFIG_HOME/atcd` if `$XDG_CONFIG_HOME` is non-empty and absolute; otherwise `$HOME/.config/atcd`.
 - **State root**: `$XDG_STATE_HOME/atc` if `$XDG_STATE_HOME` is non-empty and absolute; otherwise `$HOME/.local/state/atc` (created with mode `0700`).
 
 (`$XDG_RUNTIME_DIR` is intentionally not required because macOS does not define `$XDG_RUNTIME_DIR` by default; placing sockets under the mode-`0700` `$XDG_STATE_HOME/atc/daemon/` directory provides one uniform, collision-free path contract across `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux`.)
 
 ### 4.2 Declarative Read-Only Configuration
 
-Neither `atc` nor `atcd` ever writes to `$XDG_CONFIG_HOME/atc/`. Missing configuration files fall back to deterministic compiled defaults.
+Neither `atc` nor `atcd` ever writes to `$XDG_CONFIG_HOME/atc/` or `$XDG_CONFIG_HOME/atcd/`. Missing configuration files fall back to deterministic compiled defaults.
 
-#### 4.2.1 Daemon Configuration (`$XDG_CONFIG_HOME/atc/atcd.toml`)
+#### 4.2.1 Daemon Configuration (`$XDG_CONFIG_HOME/atcd/config.toml`)
 
 ```toml
 # Optional human-readable label reported in ServerHello; defaults to OS hostname.
@@ -250,20 +251,25 @@ agy      = "agy"
 opencode = "opencode"
 ```
 
-#### 4.2.2 Client Configuration (`$XDG_CONFIG_HOME/atc/atc.toml`)
+#### 4.2.2 Client Configuration (`$XDG_CONFIG_HOME/atc/config.toml`)
 
 ```toml
 [appearance]
-# Built-in Ghostty-aligned theme: "light", "dimmed" (Noctis Lux), or "dark".
+# Built-in Ghostty-aligned theme: "light" (GitHub Light Default),
+# "dimmed" (Noctis Lux), or "dark" (GitHub Dark Default).
 # ("system" automatic OS tracking is deferred.)
-theme     = "dimmed"
+theme = "dimmed"
+# Optional font overrides. When omitted, `atc` uses the OS default sans-serif
+# and monospace fonts.
 ui_font   = "Inter"
 mono_font = "JetBrains Mono"
 
 # Ordered list of daemon machines connected concurrently by `atc`. Each
-# workspace row displays its machine's `name` badge inline so workspaces across
-# all connected machines sort in a single flat list. If omitted, defaults to a
-# single local entry connecting to `$XDG_STATE_HOME/atc/daemon/atcd.sock`.
+# entry's unique `name` is the client's authoritative display label and identity
+# key (displayed inline as the `[machine]` badge on workspace rows so
+# workspaces across all connected machines sort in a single flat list). If
+# omitted, defaults to a single local entry connecting to
+# `$XDG_STATE_HOME/atc/daemon/atcd.sock`.
 [[machines]]
 name     = "workstation"
 endpoint = "unix:///Users/alice/.local/state/atc/daemon/atcd.sock"
@@ -277,7 +283,7 @@ name     = "host-beta"
 endpoint = "tcp://host-beta.tailnet-example.ts.net:7640"
 ```
 
-Both the UI color tokens and the `16` ANSI (American National Standards Institute) terminal palette colors supplied to `alacritty_terminal` derive from the selected built-in theme (`"light"`, `"dimmed"`, or `"dark"`), _assuming external theme files are not loaded in version `1`_.
+Both the UI color tokens and the `16` ANSI (American National Standards Institute) terminal palette colors supplied to `alacritty_terminal` derive from the selected built-in theme (`"light"` matching Ghostty's `GitHub Light Default`, `"dimmed"` matching Ghostty's `Noctis Lux`, or `"dark"` matching Ghostty's `GitHub Dark Default`), _assuming external theme files are not loaded in version `1`_.
 
 ### 4.3 Daemon SQLite Schema (`$XDG_STATE_HOME/atc/daemon/state.db`)
 
@@ -321,7 +327,7 @@ Each client-to-daemon connection carries one bidirectional byte stream divided i
 
 - `atcd` maintains a single per-daemon monotonically increasing `64`-bit event sequence counter $s \in \mathbb{N}$.
 - After `ClientControl::Hello { protocol_version: 1, auth_token: None }` and `ServerControl::Hello { protocol_version: 1, machine_name, boot_id }`, the client issues `RequestOp::GetSnapshot`.
-- `DaemonSnapshot` carries `configured_harnesses: Vec<HarnessKind>` (the subset of `[Agy, Opencode]` configured under `[harnesses]` in `atcd.toml`) together with the ordered lists of open `WorkspaceRecord` and `TabRecord` items on that daemon. Because every workspace path is constrained under `~/` (`$HOME` on the daemon host), clients display and input paths directly under the immutable `~/` prefix without querying the daemon's absolute home-directory path string.
+- `DaemonSnapshot` carries `configured_harnesses: Vec<HarnessKind>` (the subset of `[Agy, Opencode]` configured under `[harnesses]` in `$XDG_CONFIG_HOME/atcd/config.toml`) together with the ordered lists of open `WorkspaceRecord` and `TabRecord` items on that daemon. Because every workspace path is constrained under `~/` (`$HOME` on the daemon host), clients display and input paths directly under the immutable `~/` prefix without querying the daemon's absolute home-directory path string.
 - Let $s_0 \in \mathbb{N}$ denote the snapshot sequence number returned in `ResponseBody::Snapshot { seq: s_0, snapshot: DaemonSnapshot }`. `atcd` streams every subsequent mutation after that snapshot as `ServerControl::Event { seq, event }` with strictly consecutive sequence numbers $s_0 + 1, s_0 + 2, \dots$ and zero gaps.
 - Let $s_{\text{local}} \in \mathbb{N}$ denote the latest sequence number applied by the client for a given daemon connection, and let $s_{\text{recv}} \in \mathbb{N}$ denote the sequence number of the next incoming `ServerControl::Event`. Both `atcd` (when updating its authoritative in-memory projection) and `atc` (when updating that machine's remote replica) apply `atc_protocol::apply_event(&mut snapshot, &event)`. Whenever $s_{\text{recv}} \ne s_{\text{local}} + 1$, or after reconnecting following a transport drop, `atc` re-issues `GetSnapshot` to resynchronize cleanly.
 
@@ -335,7 +341,7 @@ Each client-to-daemon connection carries one bidirectional byte stream divided i
 | `CreateWorkspace` | `{ sub_path: HomeSubPath }` | Joins `sub_path` onto the daemon user's `$HOME` directory. If the target directory does not yet exist on disk, creates it and any missing parent directories (`create_dir_all`); fails with `RpcErrorCode::NotADirectory` if the target or an ancestor exists as a non-directory file, or `RpcErrorCode::PermissionDenied` / `RpcErrorCode::IoError` on OS failure. Canonicalizes symlinks to $P_{\text{canon}}$ and rejects with `RpcErrorCode::InvalidPath` if $P_{\text{canon}}$ lies outside canonical `$HOME` $H_{\text{canon}}$. If a workspace with canonical path $P_{\text{canon}}$ is already open on this daemon, rejects with `RpcErrorCode::WorkspaceAlreadyOpen`; otherwise inserts a new workspace with $n_{\text{tabs}} = 0$ (recording its `HomeSubPath` for `~/...` display alongside $P_{\text{canon}}$). | `WorkspaceRecord` + `Event::WorkspaceUpserted` |
 | `CloseWorkspace` | `{ workspace_id: WorkspaceId }` | Inspects $n_{\text{tabs}}(W)$. If $n_{\text{tabs}}(W) > 0$, fails with `RpcErrorCode::WorkspaceHasOpenTabs` (carrying `open_tabs`). If $n_{\text{tabs}}(W) = 0$, deletes the workspace record and stops its filesystem watcher. | `Ack` + `Event::WorkspaceRemoved` |
 
-Workspace ordering (`Alphabetical` vs. `Most Recent` update) and agent ordering (`Creation Time` vs. `Most Recent` update) are computed strictly on the client in `atc` without any ordering RPC to `atcd`, _assuming each `WorkspaceRecord` and `TabRecord` carries `created_at_utc` and `updated_at_utc` (`YYYY-MM-DDThh:mm:ss.sssZ` UTC timestamps)_. When a configured machine endpoint in `atc.toml` is unreachable or disconnected, `atc` retries connection automatically in the background with exponential backoff (`500` milliseconds up to `10` seconds), disables selection of that machine in the workspace-creation host selector, and displays an offline entry for that machine in the workspaces list until `GetSnapshot` succeeds.
+Workspace ordering (`Alphabetical` vs. `Most Recent` update) and agent ordering (`Creation Time` vs. `Most Recent` update) are computed strictly on the client in `atc` without any ordering RPC to `atcd`, _assuming each `WorkspaceRecord` and `TabRecord` carries `created_at_utc` and `updated_at_utc` (`YYYY-MM-DDThh:mm:ss.sssZ` UTC timestamps)_. When a configured machine endpoint in `$XDG_CONFIG_HOME/atc/config.toml` is unreachable or disconnected, `atc` retries connection automatically in the background with exponential backoff (`500` milliseconds up to `10` seconds), disables selection of that machine in the workspace-creation host selector, and displays an offline entry for that machine in the workspaces list until `GetSnapshot` succeeds.
 
 Each `WorkspaceRecord` includes `git_summary: Option<WorkspaceGitSummary>` (`None` when the workspace directory is not inside a Git working tree), containing `head_branch: Option<String>`, `ahead_of_default: Option<u32>`, and `behind_default: Option<u32>`:
 
@@ -358,8 +364,8 @@ Whenever `atcd pty-holder` observes an `OSC 0` or `OSC 2` window-title escape se
 
 | Request `Op` | Parameters | Validation & Behavior | Response / Emitted Event |
 | --- | --- | --- | --- |
-| `ListHarnesses` | `{}` | Inspects the optional `[harnesses]` entries configured in `atcd.toml` (`agy` and `opencode`) and returns configured status, executable resolution, and version strings. | `Vec<HarnessAvailability>` |
-| `CreateAgentTab` | `{ workspace_id, harness: HarnessKind }` | Rejects with `RpcErrorCode::HarnessNotConfigured` if `harness` is not configured under `[harnesses]` in `atcd.toml`, or `RpcErrorCode::HarnessSpawnFailed` if the executable cannot be spawned. Otherwise spawns `atcd acp-holder` for `harness` in the workspace's `path`, executes ACP `initialize` followed by `session/new`, and records the open tab with initial title `"New agent"` and activity status `ActivityStatus::Idle`. | `TabRecord` + `Event::TabUpserted` |
+| `ListHarnesses` | `{}` | Inspects the optional `[harnesses]` entries configured in `$XDG_CONFIG_HOME/atcd/config.toml` (`agy` and `opencode`) and returns configured status, executable resolution, and version strings. | `Vec<HarnessAvailability>` |
+| `CreateAgentTab` | `{ workspace_id, harness: HarnessKind }` | Rejects with `RpcErrorCode::HarnessNotConfigured` if `harness` is not configured under `[harnesses]` in `$XDG_CONFIG_HOME/atcd/config.toml`, or `RpcErrorCode::HarnessSpawnFailed` if the executable cannot be spawned. Otherwise spawns `atcd acp-holder` for `harness` in the workspace's `path`, executes ACP `initialize` followed by `session/new`, and records the open tab with initial title `"New agent"` and activity status `ActivityStatus::Idle`. | `TabRecord` + `Event::TabUpserted` |
 | `GetAgentTabState` | `{ tab_id }` | Returns the currently open Agent tab's buffered structured transcript entries and activity status (`Idle`, `Working`, `Done`, `NeedsInput`). | `AgentTabSnapshot` |
 | `SendAgentPrompt` | `{ tab_id, blocks: Vec<PromptBlock> }` | Forwards `blocks` **100% verbatim** as an ACP `session/prompt` request. Rejects with `RpcErrorCode::TurnAlreadyActive` if another prompt turn is currently active on `tab_id`. | `Ack` + streamed `Event::AgentUpdated` |
 | `CancelAgentTurn` | `{ tab_id }` | Sends ACP `session/cancel` notification for the active `sessionId`. | `Ack` + `Event::AgentUpdated` |
@@ -412,7 +418,7 @@ Every failed `ClientControl::Request { id, op }` returns `ServerControl::Respons
 - `NotFound`: referenced `WorkspaceId`, `TabId`, or relative file path does not exist on this daemon.
 - `WorkspaceAlreadyOpen`: an open workspace on this daemon already binds the requested canonical directory path.
 - `WorkspaceHasOpenTabs`: `CloseWorkspace` was requested on a workspace $W$ while $n_{\text{tabs}}(W) > 0$.
-- `HarnessNotConfigured`: `CreateAgentTab` named a `HarnessKind` omitted from `[harnesses]` in `atcd.toml`.
+- `HarnessNotConfigured`: `CreateAgentTab` named a `HarnessKind` omitted from `[harnesses]` in `$XDG_CONFIG_HOME/atcd/config.toml`.
 - `HarnessSpawnFailed`: configured harness executable failed to start or exited before completing ACP `initialize`.
 - `TurnAlreadyActive`: `SendAgentPrompt` was issued while another prompt turn is currently executing on the target Agent tab.
 - `IoError`: unexpected filesystem, SQLite, or subprocess I/O failure not covered by a more specific code.

@@ -8,7 +8,7 @@ use {
 /// Default Tailnet TCP port when `[listen]` specifies `interface` or `addrs` without `port`.
 pub const DEFAULT_TCP_PORT: u16 = 7640;
 
-/// Validated read-only daemon configuration loaded from `$XDG_CONFIG_HOME/atc/atcd.toml`.
+/// Validated read-only daemon configuration loaded from `$XDG_CONFIG_HOME/atcd/config.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AtcdConfig {
     pub machine_name: MachineName,
@@ -111,7 +111,7 @@ fn normalize_hostname_to_machine_name(raw_host: &str) -> Result<MachineName, Dae
     })
 }
 
-/// Loads `$XDG_CONFIG_HOME/atc/atcd.toml` read-only, returning compiled defaults solely when the file does not exist.
+/// Loads `$XDG_CONFIG_HOME/atcd/config.toml` read-only, returning compiled defaults solely when the file does not exist.
 pub fn load_atcd_config(config_file: &Path) -> Result<AtcdConfig, DaemonError> {
     let default_machine = resolve_default_machine_name()?;
     load_atcd_config_with_default_machine(config_file, &default_machine)
@@ -140,7 +140,7 @@ pub fn load_atcd_config_with_default_machine(
     }
 }
 
-/// Pure validator and parser for `atcd.toml` content.
+/// Pure validator and parser for `$XDG_CONFIG_HOME/atcd/config.toml` content.
 pub fn parse_atcd_config_toml(
     toml_text: &str,
     source_path: &Path,
@@ -325,7 +325,7 @@ mod tests {
             agy      = "agy"
             opencode = "/opt/bin/opencode"
         "#;
-        let parsed = parse_atcd_config_toml(spec_toml, Path::new("atcd.toml"), &default_host)?;
+        let parsed = parse_atcd_config_toml(spec_toml, Path::new("config.toml"), &default_host)?;
         assert_eq!(parsed.machine_name.as_str(), "host-alpha");
         assert!(parsed.listen.unix_socket);
         assert_eq!(
@@ -350,7 +350,7 @@ mod tests {
             addrs       = ["100.64.0.12", "127.0.0.1", "fd7a:115c:a1e0::1", "100.64.0.12"]
         "#;
         let parsed_addrs =
-            parse_atcd_config_toml(explicit_addrs, Path::new("atcd.toml"), &default_host)?;
+            parse_atcd_config_toml(explicit_addrs, Path::new("config.toml"), &default_host)?;
         assert!(!parsed_addrs.listen.unix_socket);
         assert_eq!(
             parsed_addrs.listen.tcp,
@@ -383,7 +383,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_atcd_config_toml(forbidden_toml, Path::new("atcd.toml"), &default_host),
+                    parse_atcd_config_toml(forbidden_toml, Path::new("config.toml"), &default_host),
                     Err(DaemonError::ForbiddenBindIp { .. })
                 ),
                 "expected ForbiddenBindIp for {forbidden_toml}"
@@ -410,7 +410,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_atcd_config_toml(invalid_toml, Path::new("atcd.toml"), &default_host),
+                    parse_atcd_config_toml(invalid_toml, Path::new("config.toml"), &default_host),
                     Err(DaemonError::InvalidConfig { .. })
                 ),
                 "expected InvalidConfig for {invalid_toml}"

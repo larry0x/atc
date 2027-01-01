@@ -189,9 +189,21 @@ pub fn accept_verified_tcp_peer(
 /// and released automatically by the OS kernel even after `SIGKILL`.
 #[derive(Debug)]
 pub struct DaemonInstanceLock {
-    _file: fs::File,
+    file: fs::File,
     lock_path: PathBuf,
     parent_dir: PathBuf,
+}
+
+impl Drop for DaemonInstanceLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.file.unlock() {
+            tracing::debug!(
+                path = %self.lock_path.display(),
+                %err,
+                "failed to unlock daemon instance lock file on drop"
+            );
+        }
+    }
 }
 
 impl DaemonInstanceLock {
@@ -277,7 +289,7 @@ impl DaemonInstanceLock {
         })?;
 
         Ok(Self {
-            _file: file,
+            file,
             lock_path: lock_path.to_path_buf(),
             parent_dir: parent_dir.to_path_buf(),
         })
