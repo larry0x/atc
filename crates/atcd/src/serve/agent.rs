@@ -25,7 +25,7 @@ use {
         TabId, WorkspaceId,
     },
     core::time::Duration,
-    std::{path::PathBuf, time::Instant},
+    std::{collections::HashMap, path::PathBuf, time::Instant},
     tokio::task::JoinSet,
 };
 
@@ -1051,6 +1051,49 @@ impl DaemonServer {
         }
         rt.close_agent_tab_tasks.abort_all();
     }
+
+    pub(super) fn pump_due_agent_db_sync_flushes(&mut self, rt: &mut CoordinatorRuntime) {
+        let now = Instant::now();
+        let due_tabs: Vec<TabId> = rt
+            .agent_tabs
+            .iter()
+            .filter_map(|(&tab_id, phase)| match phase {
+                AgentTabPhase::Active(active) if active.should_retry_db_sync(now) => Some(tab_id),
+                _ => None,
+            })
+            .collect();
+        for (idx, tab_id) in due_tabs.iter().copied().enumerate() {
+            let flushed =
+                flush_agent_tab_header_to_store(&mut self.store, &self.sequenced_snapshot, tab_id);
+            let finished_at = Instant::now();
+            if let Some(AgentTabPhase::Active(active)) = rt.agent_tabs.get_mut(&tab_id) {
+                active.record_db_sync_outcome(!flushed, finished_at);
+            }
+            if !flushed {
+                for &deferred_id in &due_tabs[idx + 1..] {
+                    if let Some(AgentTabPhase::Active(active)) = rt.agent_tabs.get_mut(&deferred_id)
+                    {
+                        active.record_db_sync_outcome(true, finished_at);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn earliest_agent_db_sync_deadline(
+    tabs: &HashMap<TabId, AgentTabPhase>,
+) -> Option<tokio::time::Instant> {
+    tabs.values()
+        .filter_map(|phase| match phase {
+            AgentTabPhase::Active(tab) => tab.next_db_sync_retry_at(),
+            AgentTabPhase::Creating(_)
+            | AgentTabPhase::Closing(_)
+            | AgentTabPhase::AwaitingDbDelete { .. } => None,
+        })
+        .min()
+        .map(tokio::time::Instant::from_std)
 }
 
 fn agent_db_sync_policy(active: &ActiveAgentTab, now: Instant) -> AgentDbSyncPolicy {

@@ -2138,21 +2138,35 @@ done
             other => panic!("unexpected frame during turn 2: {other:?}"),
         }
     }
-    // 2. Shut down server 1 (flushing any backoff-deferred dirty header to SQLite), verify SQLite
-    //    caught up to `prompt_count == 2`, then `SIGKILL` the holder and inject a transient SQLite
-    //    failure on `DELETE FROM tabs` during same-boot startup pruning: the dead tab MUST remain
-    //    tracked in `AgentTabPhase::AwaitingDbDelete` so `CloseAgentTab` succeeds once SQLite recovers!
+    // Even while the tab stays completely idle (no further holder events and BEFORE server
+    // shutdown), the scheduled dirty-header retry timer MUST flush `prompt_count == 2` and
+    // `ActivityStatus::Done` to SQLite once the backoff deadline elapses!
+    let flush_deadline = Instant::now() + Duration::from_secs(4);
+    let mut flushed_while_idle = false;
+    while Instant::now() < flush_deadline {
+        let persisted = StateStore::open(&sandbox.paths.state_db_path)?
+            .get_tab(tab_id)?
+            .ok_or("expected persisted tab while idle")?;
+        if matches!(
+            persisted.record.details,
+            TabDetails::Agent(ref meta)
+                if meta.prompt_count == 2 && meta.status == ActivityStatus::Done
+        ) {
+            flushed_while_idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        flushed_while_idle,
+        "scheduled dirty-header retry timer must flush idle Agent tab details to SQLite"
+    );
+
+    // 2. Shut down server 1, `SIGKILL` the holder, and inject a transient SQLite failure on
+    //    `DELETE FROM tabs` during same-boot startup pruning: the dead tab MUST remain tracked in
+    //    `AgentTabPhase::AwaitingDbDelete` so `CloseAgentTab` succeeds once SQLite recovers!
     drop(c1);
     server1.shutdown().await?;
-
-    let persisted_after_recovery = StateStore::open(&sandbox.paths.state_db_path)?
-        .get_tab(tab_id)?
-        .ok_or("expected persisted tab after recovery")?;
-    assert!(matches!(
-        persisted_after_recovery.record.details,
-        TabDetails::Agent(ref meta)
-            if meta.prompt_count == 2 && meta.status == ActivityStatus::Done
-    ));
 
     kill(holder_pid, Signal::SIGKILL)?;
     wait_for_pid_esrch(holder_pid, Duration::from_secs(5)).await?;

@@ -308,6 +308,16 @@ impl ActiveAgentTab {
         self.db_sync_dirty
     }
 
+    /// Returns the earliest [`Instant`] at which a deferred dirty SQLite header write should be
+    /// retried, or `None` when the tab's header is already synchronized with SQLite.
+    pub const fn next_db_sync_retry_at(&self) -> Option<Instant> {
+        if self.db_sync_dirty {
+            self.next_db_sync_retry_at
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` when this tab has an unpersisted header change AND the retry backoff
     /// window has elapsed as of `now`.
     pub fn should_retry_db_sync(&self, now: Instant) -> bool {

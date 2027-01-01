@@ -8,6 +8,7 @@ mod workspace_rpc;
 use {
     self::{
         accept::{BoundUnixSocketGuard, run_tcp_accept_loop, run_unix_accept_loop},
+        agent::earliest_agent_db_sync_deadline,
         state::{AcceptedPeer, ClientEntry, ClientPhase, CoordinatorEvent, CoordinatorRuntime},
         terminal::{earliest_spill_backoff_deadline, pump_tab_by_id},
     },
@@ -329,8 +330,11 @@ impl DaemonServer {
 
             loop {
                 let next_timer = earliest_optional_instant(
-                    earliest_spill_backoff_deadline(&rt.tabs),
-                    rt.watch_state.earliest_flush_deadline(),
+                    earliest_optional_instant(
+                        earliest_spill_backoff_deadline(&rt.tabs),
+                        rt.watch_state.earliest_flush_deadline(),
+                    ),
+                    earliest_agent_db_sync_deadline(&rt.agent_tabs),
                 );
 
                 tokio::select! {
@@ -340,6 +344,7 @@ impl DaemonServer {
                     () = sleep_until_optional_instant(next_timer) => {
                         self.pump_due_spill_refills(&mut rt);
                         self.pump_due_watch_flushes(&mut rt);
+                        self.pump_due_agent_db_sync_flushes(&mut rt);
                     }
                     Some(join_res) = rt.client_tasks.join_next(), if !rt.client_tasks.is_empty() => {
                         if let Err(err) = join_res {
