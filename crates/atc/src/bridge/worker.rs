@@ -1617,8 +1617,10 @@ impl WorkerActor {
     fn push_pending_terminal_update(&mut self, update: BridgeUpdate) {
         let BridgeUpdate::TerminalOutput {
             ref machine,
+            tab_id,
+            stream_offset,
             ref data,
-            ..
+            gap_detected,
         } = update
         else {
             return;
@@ -1628,9 +1630,43 @@ impl WorkerActor {
             .get(machine)
             .copied()
             .unwrap_or_default();
-        let next_frames = current.frames.saturating_add(1);
         let next_bytes = current.bytes.saturating_add(data.len());
 
+        // Coalesce contiguous live output chunks for the same `(machine, tab_id)` so valid small
+        // PTY chunks within `atcd`'s 256-KiB byte flow-control window never trip the per-machine
+        // frame-count ceiling. Non-contiguous `gap_detected` frames start a fresh entry to
+        // preserve the gap marker and post-gap `stream_offset`.
+        if !gap_detected
+            && next_bytes <= self.max_pending_terminal_bytes_per_machine
+            && let Some(BridgeUpdate::TerminalOutput {
+                stream_offset: existing_offset,
+                data: existing_data,
+                ..
+            }) = self
+                .pending_terminal_updates
+                .iter_mut()
+                .rev()
+                .find(|entry| {
+                    matches!(
+                        entry,
+                        BridgeUpdate::TerminalOutput {
+                            machine: m,
+                            tab_id: t,
+                            ..
+                        } if m == machine && *t == tab_id
+                    )
+                })
+            && existing_offset.checked_add(existing_data.len() as u64) == Some(stream_offset)
+        {
+            existing_data.extend_from_slice(data);
+            if let Some(usage) = self.pending_terminal_usage.get_mut(machine) {
+                usage.bytes = next_bytes;
+            }
+            self.notify_on_update();
+            return;
+        }
+
+        let next_frames = current.frames.saturating_add(1);
         if next_frames > self.max_pending_terminal_updates_per_machine
             || next_bytes > self.max_pending_terminal_bytes_per_machine
         {
@@ -3416,13 +3452,14 @@ mod tests {
             harnesses: Vec::new(),
         });
 
-        // Now drain `updates` and confirm every single TerminalOutput chunk arrives in exact FIFO
-        // order with zero bytes lost.
+        // Now drain `updates` and confirm every single TerminalOutput chunk arrives contiguously
+        // in exact FIFO order with zero bytes lost.
         let mut expected = Vec::new();
         for i in 0..chunk_count {
             expected.extend_from_slice(format!("frame-{i:02}|").as_bytes());
         }
         let mut received = Vec::new();
+        let mut expected_offset = 0_u64;
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while received.len() < expected.len() {
             let update = tokio::time::timeout_at(drain_deadline, updates.recv())
@@ -3430,13 +3467,16 @@ mod tests {
                 .expect("update channel must remain open");
             if let BridgeUpdate::TerminalOutput {
                 tab_id: t,
+                stream_offset,
                 data,
                 gap_detected,
                 ..
             } = update
             {
                 assert_eq!(t, tab_id);
+                assert_eq!(stream_offset, expected_offset);
                 assert!(!gap_detected);
+                expected_offset += data.len() as u64;
                 received.extend_from_slice(&data);
             }
         }
@@ -3624,12 +3664,13 @@ mod tests {
         }
 
         // Now drain `updates` and confirm ALL 5 TerminalOutput chunks survived TabRemoved + EOF
-        // in exact FIFO order!
+        // contiguously in exact FIFO order!
         let mut expected = Vec::new();
         for i in 0..chunk_count {
             expected.extend_from_slice(format!("tail-{i}|").as_bytes());
         }
         let mut received = Vec::new();
+        let mut expected_offset = 0_u64;
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while received.len() < expected.len() {
             let update = tokio::time::timeout_at(drain_deadline, updates.recv())
@@ -3637,13 +3678,16 @@ mod tests {
                 .expect("update channel must remain open");
             if let BridgeUpdate::TerminalOutput {
                 tab_id: t,
+                stream_offset,
                 data,
                 gap_detected,
                 ..
             } = update
             {
                 assert_eq!(t, tab_id);
+                assert_eq!(stream_offset, expected_offset);
                 assert!(!gap_detected);
+                expected_offset += data.len() as u64;
                 received.extend_from_slice(&data);
             }
         }
@@ -3846,10 +3890,11 @@ mod tests {
             updated_at_utc: ts,
         };
         let tab_a_id = tab_a.tab_id;
-        let max_buffered_frames: usize = 8;
+        let max_buffered_bytes: usize = 8 * 1_024;
+        let chunk_bytes: usize = 1_024;
 
-        // Machine A floods 32 (> max_buffered_frames = 8) TerminalOutput frames immediately upon
-        // AttachTerminalTab while ignoring `0x04` flow control.
+        // Machine A floods 32 KiB (> max_buffered_bytes = 8 KiB) of contiguous TerminalOutput
+        // immediately upon AttachTerminalTab while ignoring `0x04` flow control.
         let peer_a = tokio::spawn(async move {
             let Ok((mut stream, _)) = listener_a.accept().await else {
                 return;
@@ -3923,8 +3968,8 @@ mod tests {
                                 return;
                             }
                             let mut offset = 0_u64;
-                            for i in 0_usize..32 {
-                                let payload = format!("flood-{i:02}|").into_bytes();
+                            for i in 0_u8..32 {
+                                let payload = vec![b'A' + (i % 26); chunk_bytes];
                                 let Ok(out) = ServerFrame::TerminalOutput {
                                     tab_id: tab_a_id,
                                     stream_offset: offset,
@@ -4036,7 +4081,7 @@ mod tests {
             ],
             BridgeWorkerConfig {
                 update_channel_capacity: 1,
-                max_pending_terminal_updates_per_machine: max_buffered_frames,
+                max_pending_terminal_bytes_per_machine: max_buffered_bytes,
                 ..BridgeWorkerConfig::default()
             },
         )?;
@@ -4055,7 +4100,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        // Trigger the 32-frame flood on Machine A while `updates` is unread.
+        // Trigger the 32 KiB flood on Machine A while `updates` is unread.
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
             handle.call(&machine_a, RequestOp::AttachTerminalTab {
@@ -4064,8 +4109,8 @@ mod tests {
         )
         .await??;
 
-        // Machine A must trip its per-machine terminal buffer budget and disconnect cleanly
-        // while Machine B stays online.
+        // Machine A must trip its per-machine byte budget even with contiguous coalescing,
+        // disconnecting cleanly while Machine B stays online.
         let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             let view = handle.snapshot_view().await?;
@@ -4098,13 +4143,14 @@ mod tests {
             });
         }
 
-        // Draining `updates` must still deliver Machine A's 8 already-accepted TerminalOutput
-        // chunks in exact FIFO order.
-        let mut expected = Vec::new();
-        for i in 0..max_buffered_frames {
-            expected.extend_from_slice(format!("flood-{i:02}|").as_bytes());
+        // Draining `updates` must still deliver Machine A's 8 KiB of already-accepted
+        // TerminalOutput contiguously in exact FIFO order.
+        let mut expected = Vec::with_capacity(max_buffered_bytes);
+        for i in 0_u8..8 {
+            expected.extend(core::iter::repeat_n(b'A' + (i % 26), chunk_bytes));
         }
         let mut received = Vec::new();
+        let mut expected_offset = 0_u64;
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while received.len() < expected.len() {
             let update = tokio::time::timeout_at(drain_deadline, updates.recv())
@@ -4113,14 +4159,16 @@ mod tests {
             if let BridgeUpdate::TerminalOutput {
                 machine: m,
                 tab_id: t,
+                stream_offset,
                 data,
                 gap_detected,
-                ..
             } = update
                 && m == machine_a
             {
                 assert_eq!(t, tab_a_id);
+                assert_eq!(stream_offset, expected_offset);
                 assert!(!gap_detected);
+                expected_offset += data.len() as u64;
                 received.extend_from_slice(&data);
             }
         }
@@ -4130,6 +4178,295 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await?;
         let _ = peer_a.await;
         let _ = peer_b.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn many_small_contiguous_terminal_chunks_coalesce_without_disconnecting_healthy_machine()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let ts = atc_protocol::UtcTimestamp::from_unix_millis(1_798_600_000_000)?;
+        let ws = atc_protocol::WorkspaceRecord {
+            workspace_id: WorkspaceId::from_bytes([0xa1; 16]),
+            sub_path: atc_protocol::HomeSubPath::try_new("coalesce-ws")?,
+            git_summary: None,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts.clone(),
+        };
+        let tab1 = atc_protocol::TabRecord {
+            tab_id: TabId::from_bytes([0xa2; 16]),
+            workspace_id: ws.workspace_id,
+            title: "Terminal 1".to_owned(),
+            details: TabDetails::Terminal,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts.clone(),
+        };
+        let tab2 = atc_protocol::TabRecord {
+            tab_id: TabId::from_bytes([0xa3; 16]),
+            workspace_id: ws.workspace_id,
+            title: "Terminal 2".to_owned(),
+            details: TabDetails::Terminal,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts,
+        };
+        let tab1_id = tab1.tab_id;
+        let tab2_id = tab2.tab_id;
+        let chunks_per_tab: usize = 300;
+        let chunk_len: usize = 64;
+        let gap_offset: u64 = (chunks_per_tab * chunk_len) as u64 + 1_024;
+        let gap_payload: &[u8] = b"post-gap-marker";
+
+        let peer_task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            let mut attached_count = 0_u32;
+            loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("coalesce-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-coalesce") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let snap = DaemonSnapshot {
+                                configured_harnesses: Vec::new(),
+                                workspaces: vec![ws.clone()],
+                                tabs: vec![tab1.clone(), tab2.clone()],
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: snap,
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::AttachTerminalTab { .. },
+                        }) => {
+                            let Ok(resp) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::TerminalAttached { ring_offset: 0 }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&resp).await.is_err() {
+                                return;
+                            }
+                            attached_count += 1;
+                            if attached_count == 2 {
+                                // Interleave 300 x 64-byte contiguous chunks per tab (600 total,
+                                // far exceeding `max_pending_terminal_updates_per_machine = 8`,
+                                // well within the 256 KiB flow window), followed by one gap frame
+                                // on tab 1.
+                                let mut off1 = 0_u64;
+                                let mut off2 = 0_u64;
+                                for i in 0..chunks_per_tab {
+                                    let p1 = vec![b'a' + (i % 26) as u8; chunk_len];
+                                    let p2 = vec![b'A' + (i % 26) as u8; chunk_len];
+                                    let Ok(w1) = ServerFrame::TerminalOutput {
+                                        tab_id: tab1_id,
+                                        stream_offset: off1,
+                                        data: p1,
+                                    }
+                                    .encode_to_vec() else {
+                                        return;
+                                    };
+                                    let Ok(w2) = ServerFrame::TerminalOutput {
+                                        tab_id: tab2_id,
+                                        stream_offset: off2,
+                                        data: p2,
+                                    }
+                                    .encode_to_vec() else {
+                                        return;
+                                    };
+                                    off1 += chunk_len as u64;
+                                    off2 += chunk_len as u64;
+                                    if stream.write_all(&w1).await.is_err()
+                                        || stream.write_all(&w2).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                let Ok(gap_wire) = ServerFrame::TerminalOutput {
+                                    tab_id: tab1_id,
+                                    stream_offset: gap_offset,
+                                    data: gap_payload.to_vec(),
+                                }
+                                .encode_to_vec() else {
+                                    return;
+                                };
+                                if stream.write_all(&gap_wire).await.is_err() {
+                                    return;
+                                }
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::ListHarnesses,
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Harnesses {
+                                    harnesses: Vec::new(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let machine = MachineName::try_new("coalesce-box")?;
+        let (handle, mut updates) = spawn_bridge_worker(
+            &[MachineConfig {
+                name: machine.clone(),
+                endpoint: MachineEndpoint::parse(&format!("tcp://{addr}"))?,
+            }],
+            BridgeWorkerConfig {
+                update_channel_capacity: 1,
+                max_pending_terminal_updates_per_machine: 8,
+                ..BridgeWorkerConfig::default()
+            },
+        )?;
+
+        // Wait for Online without draining `updates` (`update_tx` stays full with `BecameOnline`).
+        let online_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if handle.snapshot_view().await?.is_machine_online(&machine) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < online_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Attach both tabs -> peer streams 600 interleaved small chunks + 1 gap chunk while
+        // `updates` remains completely unread!
+        let _ = handle
+            .call(&machine, RequestOp::AttachTerminalTab { tab_id: tab1_id })
+            .await?;
+        let _ = handle
+            .call(&machine, RequestOp::AttachTerminalTab { tab_id: tab2_id })
+            .await?;
+
+        // Machine MUST remain Online and serve `ListHarnesses` promptly BEFORE `updates` is
+        // drained (proving all 600 small chunks coalesced without tripping the 8-frame limit!).
+        let harnesses = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.call(&machine, RequestOp::ListHarnesses),
+        )
+        .await??;
+        assert_eq!(harnesses, ResponseBody::Harnesses {
+            harnesses: Vec::new(),
+        });
+        assert!(handle.snapshot_view().await?.is_machine_online(&machine));
+
+        // Drain `updates` and verify every byte for both tabs AND the preserved post-gap entry.
+        let mut expected1 = Vec::with_capacity(chunks_per_tab * chunk_len);
+        let mut expected2 = Vec::with_capacity(chunks_per_tab * chunk_len);
+        for i in 0..chunks_per_tab {
+            expected1.extend(core::iter::repeat_n(b'a' + (i % 26) as u8, chunk_len));
+            expected2.extend(core::iter::repeat_n(b'A' + (i % 26) as u8, chunk_len));
+        }
+
+        let mut received1 = Vec::new();
+        let mut received2 = Vec::new();
+        let mut off1 = 0_u64;
+        let mut off2 = 0_u64;
+        let mut saw_gap_entry = false;
+        let mut tab1_updates = 0_usize;
+        let mut tab2_updates = 0_usize;
+
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(received1.len() == expected1.len()
+            && received2.len() == expected2.len()
+            && saw_gap_entry)
+        {
+            let update = tokio::time::timeout_at(drain_deadline, updates.recv())
+                .await?
+                .expect("update channel must remain open");
+            if let BridgeUpdate::TerminalOutput {
+                tab_id,
+                stream_offset,
+                data,
+                gap_detected,
+                ..
+            } = update
+            {
+                if tab_id == tab1_id {
+                    tab1_updates += 1;
+                    if gap_detected {
+                        assert_eq!(stream_offset, gap_offset);
+                        assert_eq!(data, gap_payload);
+                        saw_gap_entry = true;
+                    } else {
+                        assert_eq!(stream_offset, off1);
+                        off1 += data.len() as u64;
+                        received1.extend_from_slice(&data);
+                    }
+                } else if tab_id == tab2_id {
+                    tab2_updates += 1;
+                    assert!(!gap_detected);
+                    assert_eq!(stream_offset, off2);
+                    off2 += data.len() as u64;
+                    received2.extend_from_slice(&data);
+                }
+            }
+        }
+        assert_eq!(received1, expected1);
+        assert_eq!(received2, expected2);
+        assert!(saw_gap_entry);
+        // Contiguous chunks coalesced into far fewer updates than the 300 raw chunks per tab.
+        assert!(tab1_updates <= 3);
+        assert!(tab2_updates <= 2);
+
+        handle.shutdown().await;
+        let _ = peer_task.await;
         Ok(())
     }
 }
