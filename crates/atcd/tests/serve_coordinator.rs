@@ -4,12 +4,13 @@ use {
         HarnessKind, HomeSubPath, MAX_EDITABLE_FILE_LEN, MAX_FRAME_PAYLOAD_LEN, MachineName,
         MatchedDirEntry, NonEditableReason, PROTOCOL_VERSION, RelFilePath, RequestId, RequestOp,
         ResponseBody, RpcErrorCode, SeqNo, SequencedSnapshot, ServerControl, ServerFrame, TabId,
-        WorkspaceId, WriteFileResult, encode_client_control, encode_terminal_ack,
-        encode_terminal_input,
+        WorkspaceGitSummary, WorkspaceId, WriteFileResult, encode_client_control,
+        encode_terminal_ack, encode_terminal_input,
     },
     atcd::{
         config::{AtcdConfig, HarnessesConfig, ListenConfig, TcpListenTarget},
         error::DaemonError,
+        git_ops::GitEnv,
         paths::AtcdPaths,
         pty_flow::TerminalWindowSize,
         pty_holder::{
@@ -152,6 +153,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TestRpcClient<S> {
                 Err("unexpected 0x02 terminal frame in control-only test".into())
             },
             None => Ok(None),
+        }
+    }
+
+    /// Reads the next `ServerControl` frame while discarding asynchronous `WorkspaceFilesChanged`
+    /// broadcast events (for RPC tests on subscribed clients that mutate files inside open
+    /// workspaces).
+    async fn next_non_watch_control(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<ServerControl>, Box<dyn core::error::Error>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out waiting for non-watch ServerControl".into());
+            }
+            match self.next_control(remaining).await? {
+                Some(ServerControl::Event {
+                    event: DaemonEvent::WorkspaceFilesChanged { .. },
+                    ..
+                }) => continue,
+                other => return Ok(other),
+            }
         }
     }
 
@@ -3211,7 +3235,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
         })
         .await?;
     let updated_exact_max_sha = match client1
-        .next_control(Duration::from_secs(5))
+        .next_non_watch_control(Duration::from_secs(5))
         .await?
         .ok_or("missing 8-MiB WriteFile response")?
     {
@@ -3237,7 +3261,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
         })
         .await?;
     assert!(matches!(
-        client1.next_control(Duration::from_secs(5)).await?,
+        client1.next_non_watch_control(Duration::from_secs(5)).await?,
         Some(ServerControl::Response {
             id,
             result: Err(ref err),
@@ -3257,7 +3281,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
         })
         .await?;
     assert!(matches!(
-        client1.next_control(Duration::from_secs(2)).await?,
+        client1.next_non_watch_control(Duration::from_secs(2)).await?,
         Some(ServerControl::Response {
             id,
             result: Ok(ResponseBody::FileRead(FileReadResult::NonEditable {
@@ -3277,7 +3301,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
         })
         .await?;
     assert!(matches!(
-        client1.next_control(Duration::from_secs(2)).await?,
+        client1.next_non_watch_control(Duration::from_secs(2)).await?,
         Some(ServerControl::Response {
             id,
             result: Ok(ResponseBody::FileRead(FileReadResult::NonEditable {
@@ -3304,7 +3328,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
             })
             .await?;
         assert!(matches!(
-            client1.next_control(Duration::from_secs(2)).await?,
+            client1.next_non_watch_control(Duration::from_secs(2)).await?,
             Some(ServerControl::Response {
                 id,
                 result: Err(ref err),
@@ -3326,7 +3350,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
         })
         .await?;
     let v2_sha = match client1
-        .next_control(Duration::from_secs(2))
+        .next_non_watch_control(Duration::from_secs(2))
         .await?
         .ok_or("missing WriteFile v2 response")?
     {
@@ -3358,7 +3382,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
         })
         .await?;
     let external_sha = match client1
-        .next_control(Duration::from_secs(2))
+        .next_non_watch_control(Duration::from_secs(2))
         .await?
         .ok_or("missing WriteFile conflict response")?
     {
@@ -3383,7 +3407,7 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
         })
         .await?;
     let v3_sha = match client1
-        .next_control(Duration::from_secs(2))
+        .next_non_watch_control(Duration::from_secs(2))
         .await?
         .ok_or("missing guarded WriteFile response")?
     {
@@ -3419,8 +3443,8 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
     send1?;
     send2?;
     let (r1, r2) = tokio::join!(
-        client1.next_control(Duration::from_secs(2)),
-        client2.next_control(Duration::from_secs(2)),
+        client1.next_non_watch_control(Duration::from_secs(2)),
+        client2.next_non_watch_control(Duration::from_secs(2)),
     );
     let w1 = match r1?.ok_or("missing concurrent response 1")? {
         ServerControl::Response {
@@ -3448,6 +3472,463 @@ async fn read_and_write_file_enforce_boundaries_conflicts_mode_preservation_and_
 
     let _ = shutdown_tx.send(());
     server_task.await??;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+fn run_git_isolated(
+    cwd: &Path,
+    args: &[&str],
+    git_env: &GitEnv,
+) -> Result<(), Box<dyn core::error::Error>> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("GIT_AUTHOR_NAME", "ATC Test")
+        .env("GIT_AUTHOR_EMAIL", "atc-test@example.com")
+        .env("GIT_COMMITTER_NAME", "ATC Test")
+        .env("GIT_COMMITTER_EMAIL", "atc-test@example.com");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(var);
+    }
+    if let Some(cfg) = &git_env.git_config_global {
+        cmd.env("GIT_CONFIG_GLOBAL", cfg);
+    }
+    if let Some(xdg) = &git_env.xdg_config_home {
+        cmd.env("XDG_CONFIG_HOME", xdg);
+    }
+    if let Some(home) = &git_env.home {
+        cmd.env("HOME", home);
+    }
+    if git_env.disable_system_config {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {:?} failed ({:?}): {}",
+            args,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_watcher_coalesces_bursts_refreshes_git_summary_handles_git_init_and_tears_down()
+-> Result<(), Box<dyn core::error::Error>> {
+    let root = make_test_root("watch")?;
+    let home = root.join("home");
+    let git_repo = home.join("git_repo");
+    let plain_repo = home.join("plain_repo");
+    fs::create_dir_all(&git_repo)?;
+    fs::create_dir_all(&plain_repo)?;
+
+    let git_env = GitEnv {
+        disable_system_config: true,
+        home: Some(root.join("fake_home")),
+        xdg_config_home: Some(root.join("fake_xdg")),
+        ..GitEnv::default()
+    };
+
+    run_git_isolated(&git_repo, &["init", "-b", "main"], &git_env)?;
+    fs::write(git_repo.join("README.md"), "# Watch Test\n")?;
+    run_git_isolated(&git_repo, &["add", "README.md"], &git_env)?;
+    run_git_isolated(&git_repo, &["commit", "-m", "initial"], &git_env)?;
+
+    let paths = AtcdPaths::from_roots(home.clone(), root.join("config"), root.join("state"));
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("watch-test")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig::default(),
+    };
+    let opts = ServeOptions {
+        boot_id_override: Some(BootId::try_new("boot-watch-1")?),
+        git_env: git_env.clone(),
+        ..ServeOptions::default()
+    };
+    let server = DaemonServer::bind(paths, cfg, opts)?;
+    let unix_path = server
+        .bound_unix_socket_path()
+        .expect("unix socket bound")
+        .to_path_buf();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        server
+            .run_until(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let mut client = TestRpcClient::new(UnixStream::connect(&unix_path).await?);
+    let (_hello, mut replica) = client.handshake_and_subscribe(RequestId::new(1)).await?;
+
+    // Helper to drain any pending events for up to `quiet_window` while validating consecutive SeqNo.
+    async fn drain_events_quiet(
+        client: &mut TestRpcClient<UnixStream>,
+        replica: &mut SequencedSnapshot,
+        quiet_window: Duration,
+    ) -> Result<Vec<DaemonEvent>, Box<dyn core::error::Error>> {
+        let mut drained = Vec::new();
+        loop {
+            match client.next_control(quiet_window).await {
+                Ok(Some(ServerControl::Event { seq, event })) => {
+                    replica.apply(seq, &event)?;
+                    drained.push(event);
+                },
+                Ok(Some(other)) => {
+                    return Err(format!("unexpected non-event during drain: {other:?}").into());
+                },
+                Ok(None) => return Err("daemon closed unexpectedly during drain".into()),
+                Err(_) => return Ok(drained),
+            }
+        }
+    }
+
+    // 1. Create Git workspace -> initial git_summary is main (0 ahead, 0 behind).
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(2),
+            op: RequestOp::CreateWorkspace {
+                sub_path: HomeSubPath::try_new("git_repo")?,
+            },
+        })
+        .await?;
+    let mut git_ws = None;
+    let mut saw_create_evt = false;
+    while git_ws.is_none() || !saw_create_evt {
+        match client.next_control(Duration::from_secs(5)).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                if matches!(event, DaemonEvent::WorkspaceUpserted { .. }) {
+                    saw_create_evt = true;
+                }
+            },
+            Some(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Workspace(ws)),
+            }) if id == RequestId::new(2) => {
+                git_ws = Some(ws);
+            },
+            other => return Err(format!("unexpected CreateWorkspace message: {other:?}").into()),
+        }
+    }
+    let git_ws = git_ws.ok_or("missing git_ws")?;
+    let git_ws_id = git_ws.workspace_id;
+    assert_eq!(
+        git_ws.git_summary,
+        Some(WorkspaceGitSummary {
+            head_branch: Some("main".to_owned()),
+            ahead_of_default: Some(0),
+            behind_default: Some(0),
+        })
+    );
+    let _ = drain_events_quiet(&mut client, &mut replica, Duration::from_millis(250)).await?;
+
+    // 2. Coalesced create, modify, and delete burst emits `WorkspaceFilesChanged` without `.git`
+    //    paths and without redundant `WorkspaceUpserted`.
+    fs::write(git_repo.join("alpha.txt"), "v1\n")?;
+    fs::write(git_repo.join("alpha.txt"), "v2\n")?;
+    fs::write(git_repo.join("beta.txt"), "temp\n")?;
+    fs::remove_file(git_repo.join("beta.txt"))?;
+
+    let alpha_rel = RelFilePath::try_new("alpha.txt")?;
+    let mut saw_alpha = false;
+    let burst_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_alpha && Instant::now() < burst_deadline {
+        let remaining = burst_deadline.saturating_duration_since(Instant::now());
+        match client.next_control(remaining).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                match event {
+                    DaemonEvent::WorkspaceFilesChanged {
+                        workspace_id,
+                        changed_paths,
+                        git_changed,
+                    } if workspace_id == git_ws_id => {
+                        for p in &changed_paths {
+                            assert!(
+                                !p.segments().any(|seg| seg == ".git"),
+                                ".git path leaked into WorkspaceFilesChanged: {p}"
+                            );
+                        }
+                        if changed_paths.contains(&alpha_rel) {
+                            saw_alpha = true;
+                            assert!(!git_changed, "plain file burst should not set git_changed");
+                        }
+                    },
+                    DaemonEvent::WorkspaceUpserted { workspace }
+                        if workspace.workspace_id == git_ws_id =>
+                    {
+                        return Err(format!(
+                            "unexpected WorkspaceUpserted for plain file edits: {workspace:?}"
+                        )
+                        .into());
+                    },
+                    _ => {},
+                }
+            },
+            other => return Err(format!("unexpected message during burst: {other:?}").into()),
+        }
+    }
+    assert!(
+        saw_alpha,
+        "expected coalesced WorkspaceFilesChanged for alpha.txt"
+    );
+
+    // 3. Branch checkout emits `WorkspaceFilesChanged { git_changed: true }` followed by
+    //    `WorkspaceUpserted` preserving `sub_path`, `created_at_utc`, and `updated_at_utc`.
+    run_git_isolated(&git_repo, &["checkout", "-b", "feat/watch"], &git_env)?;
+    let mut saw_checkout_git_changed = false;
+    let mut saw_checkout_upsert = false;
+    let checkout_deadline = Instant::now() + Duration::from_secs(5);
+    while !(saw_checkout_git_changed && saw_checkout_upsert) && Instant::now() < checkout_deadline {
+        let remaining = checkout_deadline.saturating_duration_since(Instant::now());
+        match client.next_control(remaining).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                match event {
+                    DaemonEvent::WorkspaceFilesChanged {
+                        workspace_id,
+                        git_changed: true,
+                        ..
+                    } if workspace_id == git_ws_id => {
+                        saw_checkout_git_changed = true;
+                    },
+                    DaemonEvent::WorkspaceUpserted { workspace }
+                        if workspace.workspace_id == git_ws_id
+                            && workspace.git_summary
+                                == Some(WorkspaceGitSummary {
+                                    head_branch: Some("feat/watch".to_owned()),
+                                    ahead_of_default: Some(0),
+                                    behind_default: Some(0),
+                                }) =>
+                    {
+                        assert_eq!(workspace.sub_path, git_ws.sub_path);
+                        assert_eq!(workspace.created_at_utc, git_ws.created_at_utc);
+                        assert_eq!(workspace.updated_at_utc, git_ws.updated_at_utc);
+                        saw_checkout_upsert = true;
+                    },
+                    _ => {},
+                }
+            },
+            other => return Err(format!("unexpected message during checkout: {other:?}").into()),
+        }
+    }
+    assert!(saw_checkout_git_changed);
+    assert!(saw_checkout_upsert);
+
+    // 4. `git commit` emits `WorkspaceFilesChanged { git_changed: true }` followed by
+    //    `WorkspaceUpserted` updating `ahead_of_default` from 0 to 1.
+    run_git_isolated(&git_repo, &["add", "alpha.txt"], &git_env)?;
+    run_git_isolated(&git_repo, &["commit", "-m", "add alpha"], &git_env)?;
+    let mut saw_commit_git_changed = false;
+    let mut saw_commit_upsert = false;
+    let commit_deadline = Instant::now() + Duration::from_secs(5);
+    while !(saw_commit_git_changed && saw_commit_upsert) && Instant::now() < commit_deadline {
+        let remaining = commit_deadline.saturating_duration_since(Instant::now());
+        match client.next_control(remaining).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                match event {
+                    DaemonEvent::WorkspaceFilesChanged {
+                        workspace_id,
+                        git_changed: true,
+                        ..
+                    } if workspace_id == git_ws_id => {
+                        saw_commit_git_changed = true;
+                    },
+                    DaemonEvent::WorkspaceUpserted { workspace }
+                        if workspace.workspace_id == git_ws_id
+                            && workspace.git_summary
+                                == Some(WorkspaceGitSummary {
+                                    head_branch: Some("feat/watch".to_owned()),
+                                    ahead_of_default: Some(1),
+                                    behind_default: Some(0),
+                                }) =>
+                    {
+                        saw_commit_upsert = true;
+                    },
+                    _ => {},
+                }
+            },
+            other => return Err(format!("unexpected message during commit: {other:?}").into()),
+        }
+    }
+    assert!(saw_commit_git_changed);
+    assert!(saw_commit_upsert);
+
+    // 5. Staging a file mutates `.git/index` (`git_changed: true`) without changing `git_summary`,
+    //    so redundant `WorkspaceUpserted` MUST be suppressed.
+    let _ = drain_events_quiet(&mut client, &mut replica, Duration::from_millis(250)).await?;
+    fs::write(git_repo.join("staged_only.txt"), "stage me\n")?;
+    run_git_isolated(&git_repo, &["add", "staged_only.txt"], &git_env)?;
+    let mut saw_stage_git_changed = false;
+    let stage_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_stage_git_changed && Instant::now() < stage_deadline {
+        let remaining = stage_deadline.saturating_duration_since(Instant::now());
+        match client.next_control(remaining).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                match event {
+                    DaemonEvent::WorkspaceFilesChanged {
+                        workspace_id,
+                        git_changed: true,
+                        ..
+                    } if workspace_id == git_ws_id => {
+                        saw_stage_git_changed = true;
+                    },
+                    DaemonEvent::WorkspaceUpserted { workspace }
+                        if workspace.workspace_id == git_ws_id =>
+                    {
+                        return Err(format!(
+                            "redundant WorkspaceUpserted emitted when git_summary was unchanged: {workspace:?}"
+                        )
+                        .into());
+                    },
+                    _ => {},
+                }
+            },
+            other => return Err(format!("unexpected message during stage: {other:?}").into()),
+        }
+    }
+    assert!(saw_stage_git_changed);
+    let post_stage_events =
+        drain_events_quiet(&mut client, &mut replica, Duration::from_millis(450)).await?;
+    for evt in post_stage_events {
+        assert!(
+            !matches!(
+                evt,
+                DaemonEvent::WorkspaceUpserted { ref workspace }
+                    if workspace.workspace_id == git_ws_id
+            ),
+            "redundant WorkspaceUpserted emitted after unchanged git_summary: {evt:?}"
+        );
+    }
+
+    // 6. `CloseWorkspace` tears down the watcher cleanly; subsequent writes emit zero events.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(3),
+            op: RequestOp::CloseWorkspace {
+                workspace_id: git_ws_id,
+            },
+        })
+        .await?;
+    let mut saw_removed = false;
+    let mut saw_close_ack = false;
+    while !(saw_removed && saw_close_ack) {
+        match client.next_control(Duration::from_secs(5)).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                if matches!(
+                    event,
+                    DaemonEvent::WorkspaceRemoved { workspace_id } if workspace_id == git_ws_id
+                ) {
+                    saw_removed = true;
+                }
+            },
+            Some(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Ack),
+            }) if id == RequestId::new(3) => {
+                saw_close_ack = true;
+            },
+            other => {
+                return Err(format!("unexpected message during CloseWorkspace: {other:?}").into());
+            },
+        }
+    }
+    fs::write(git_repo.join("after_close.txt"), "should not emit\n")?;
+    let post_close_events =
+        drain_events_quiet(&mut client, &mut replica, Duration::from_millis(350)).await?;
+    assert!(
+        post_close_events.is_empty(),
+        "closed workspace must not emit watch events: {post_close_events:?}"
+    );
+
+    // 7. `git init` inside an open non-Git workspace transitions `git_summary` from `None` -> `Some`.
+    client
+        .send_control(&ClientControl::Request {
+            id: RequestId::new(4),
+            op: RequestOp::CreateWorkspace {
+                sub_path: HomeSubPath::try_new("plain_repo")?,
+            },
+        })
+        .await?;
+    let mut plain_ws = None;
+    let mut saw_plain_evt = false;
+    while plain_ws.is_none() || !saw_plain_evt {
+        match client.next_control(Duration::from_secs(5)).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                if matches!(event, DaemonEvent::WorkspaceUpserted { .. }) {
+                    saw_plain_evt = true;
+                }
+            },
+            Some(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::Workspace(ws)),
+            }) if id == RequestId::new(4) => {
+                plain_ws = Some(ws);
+            },
+            other => return Err(format!("unexpected plain CreateWorkspace: {other:?}").into()),
+        }
+    }
+    let plain_ws = plain_ws.ok_or("missing plain_ws")?;
+    let plain_ws_id = plain_ws.workspace_id;
+    assert_eq!(plain_ws.git_summary, None);
+    let _ = drain_events_quiet(&mut client, &mut replica, Duration::from_millis(250)).await?;
+
+    run_git_isolated(&plain_repo, &["init", "-b", "main"], &git_env)?;
+    let mut saw_init_upsert = false;
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_init_upsert && Instant::now() < init_deadline {
+        let remaining = init_deadline.saturating_duration_since(Instant::now());
+        match client.next_control(remaining).await? {
+            Some(ServerControl::Event { seq, event }) => {
+                replica.apply(seq, &event)?;
+                if let DaemonEvent::WorkspaceUpserted { workspace } = event
+                    && workspace.workspace_id == plain_ws_id
+                    && workspace.git_summary
+                        == Some(WorkspaceGitSummary {
+                            head_branch: Some("main".to_owned()),
+                            ahead_of_default: None,
+                            behind_default: None,
+                        })
+                {
+                    saw_init_upsert = true;
+                }
+            },
+            other => return Err(format!("unexpected message during git init: {other:?}").into()),
+        }
+    }
+    assert!(
+        saw_init_upsert,
+        "expected git_summary transition None -> Some on git init"
+    );
+
+    // 8. Clean daemon shutdown tears down all remaining watchers promptly.
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_task).await???;
     fs::remove_dir_all(&root)?;
     Ok(())
 }

@@ -242,6 +242,27 @@ pub fn commit_create_workspace(
     canonical_path: &CanonicalWorkspacePath,
     git_summary: Option<WorkspaceGitSummary>,
 ) -> Result<(ResponseBody, (SeqNo, DaemonEvent)), RpcError> {
+    commit_create_workspace_with_id(
+        store,
+        sequenced,
+        generate_workspace_id(),
+        sub_path,
+        canonical_path,
+        git_summary,
+    )
+}
+
+/// Same as [`commit_create_workspace`] using a caller-supplied [`WorkspaceId`] (allowing
+/// `DaemonServer` to arm the workspace's filesystem watcher with that exact ID prior to
+/// committing and replying to the client).
+pub fn commit_create_workspace_with_id(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    workspace_id: WorkspaceId,
+    sub_path: &HomeSubPath,
+    canonical_path: &CanonicalWorkspacePath,
+    git_summary: Option<WorkspaceGitSummary>,
+) -> Result<(ResponseBody, (SeqNo, DaemonEvent)), RpcError> {
     let next_seq = sequenced.seq().next().ok_or_else(|| {
         RpcError::new(
             RpcErrorCode::IoError,
@@ -249,7 +270,6 @@ pub fn commit_create_workspace(
         )
     })?;
     let now = current_utc_timestamp().map_err(|err| map_daemon_error_to_rpc(&err))?;
-    let workspace_id = generate_workspace_id();
 
     let mut persisted = store
         .insert_workspace_with_event_seq(workspace_id, canonical_path, sub_path, &now, next_seq)

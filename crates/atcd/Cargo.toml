@@ -9,6 +9,7 @@ atc-protocol = { workspace = true }
 clap         = { workspace = true }
 imara-diff   = { workspace = true }
 nix          = { workspace = true }
+notify       = { workspace = true }
 rusqlite     = { workspace = true }
 rustix       = { workspace = true }
 serde        = { workspace = true }

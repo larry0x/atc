@@ -13,6 +13,7 @@ clap          = { version = "4.6", default-features = false, features = ["derive
 data-encoding = { version = "2.12", default-features = false, features = ["alloc"] }
 imara-diff    = { version = "0.2", default-features = false }
 nix           = { version = "0.32", default-features = false, features = ["dir", "fs", "hostname", "net", "poll", "process", "signal", "socket", "term", "user"] }
+notify        = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
 proptest      = { version = "1.12", default-features = false, features = ["std"] }
 rusqlite      = { version = "0.44", default-features = false, features = ["bundled"] }
 rustix        = { version = "1.1", default-features = false, features = ["process", "std", "termios"] }

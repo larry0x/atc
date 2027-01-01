@@ -323,31 +323,53 @@ fn resolve_git_path(workspace_root: &Path, raw: &str) -> PathBuf {
     fs::canonicalize(&joined).unwrap_or(joined)
 }
 
-/// Computes the offline local [`WorkspaceGitSummary`] for `workspace_canon` (`docs/spec.md`
-/// Section `5.4.1`), performing zero network calls.
+/// Result of probing a workspace for its local Git context and offline [`WorkspaceGitSummary`],
+/// keeping transient subprocess failures distinct from a confirmed non-Git directory so callers
+/// never tear down working external Git watches or clear valid summaries on temporary timeouts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitSummaryProbeOutcome {
+    /// Confirmed Git working tree with resolved context and offline summary.
+    GitRepo {
+        context: WorkspaceGitContext,
+        summary: WorkspaceGitSummary,
+    },
+    /// Confirmed non-Git directory (or `git` executable unavailable in `PATH`).
+    NotAGitRepo,
+    /// Transient `git` failure (timeout, I/O error, or parse failure): preserve prior summary and
+    /// existing watches.
+    ProbeFailed,
+}
+
+/// Computes both the resolved local [`WorkspaceGitContext`] and offline [`WorkspaceGitSummary`]
+/// for `workspace_canon` in one pass, performing zero network calls.
 ///
-/// Returns `None` when `workspace_canon` is not inside a Git working tree (or if `git` is
-/// unavailable). Returns `Some(WorkspaceGitSummary { head_branch, ahead_of_default,
-/// behind_default })` inside a Git working tree, including unborn branches (`ahead_of_default:
-/// None, behind_default: None`) and detached `HEAD` (`head_branch: None`).
-pub async fn compute_workspace_git_summary(
+/// Distinguishes [`GitSummaryProbeOutcome::NotAGitRepo`] from
+/// [`GitSummaryProbeOutcome::ProbeFailed`] (for example `git` timeout or I/O failure) so callers
+/// preserve working external watches and the last known summary across transient errors.
+pub async fn compute_workspace_git_summary_and_context(
     workspace_canon: &CanonicalWorkspacePath,
     git_env: &GitEnv,
     timeout: Duration,
-) -> Option<WorkspaceGitSummary> {
+) -> GitSummaryProbeOutcome {
     let ctx = match probe_git_context(workspace_canon, git_env, timeout).await {
         Ok(Some(ctx)) => ctx,
-        Ok(None) => return None,
+        Ok(None) => return GitSummaryProbeOutcome::NotAGitRepo,
+        Err(GitExecError::GitNotFound) => {
+            tracing::debug!(
+                workspace = %workspace_canon,
+                "git executable unavailable; treating workspace as non-Git"
+            );
+            return GitSummaryProbeOutcome::NotAGitRepo;
+        },
         Err(err) => {
             tracing::debug!(
                 workspace = %workspace_canon,
                 %err,
-                "skipping WorkspaceGitSummary after git probe error"
+                "preserving existing Git summary/watches after transient git probe error"
             );
-            return None;
+            return GitSummaryProbeOutcome::ProbeFailed;
         },
     };
-    let _ = ctx;
 
     let head_branch = match run_git_command(
         workspace_canon.as_path(),
@@ -368,13 +390,24 @@ pub async fn compute_workspace_git_summary(
             tracing::debug!(
                 workspace = %workspace_canon,
                 %err,
-                "failed to query symbolic HEAD branch"
+                "transient failure querying symbolic HEAD branch"
             );
-            None
+            return GitSummaryProbeOutcome::ProbeFailed;
         },
     };
 
-    let base_ref = resolve_offline_base_ref(workspace_canon.as_path(), git_env, timeout).await;
+    let base_ref = match resolve_offline_base_ref(workspace_canon.as_path(), git_env, timeout).await
+    {
+        Ok(base) => base,
+        Err(err) => {
+            tracing::debug!(
+                workspace = %workspace_canon,
+                %err,
+                "transient failure resolving offline base ref"
+            );
+            return GitSummaryProbeOutcome::ProbeFailed;
+        },
+    };
     let (ahead_of_default, behind_default) = match base_ref {
         Some(base) => {
             let range = format!("{base}...HEAD");
@@ -399,27 +432,48 @@ pub async fn compute_workspace_git_summary(
                     tracing::debug!(
                         workspace = %workspace_canon,
                         %err,
-                        "failed to compute rev-list ahead/behind counts"
+                        "transient failure computing rev-list ahead/behind counts"
                     );
-                    (None, None)
+                    return GitSummaryProbeOutcome::ProbeFailed;
                 },
             }
         },
         None => (None, None),
     };
 
-    Some(WorkspaceGitSummary {
-        head_branch,
-        ahead_of_default,
-        behind_default,
-    })
+    GitSummaryProbeOutcome::GitRepo {
+        context: ctx,
+        summary: WorkspaceGitSummary {
+            head_branch,
+            ahead_of_default,
+            behind_default,
+        },
+    }
+}
+
+/// Computes the offline local [`WorkspaceGitSummary`] for `workspace_canon` (`docs/spec.md`
+/// Section `5.4.1`), performing zero network calls.
+///
+/// Returns `None` when `workspace_canon` is not inside a Git working tree (or if `git` is
+/// unavailable or fails). Returns `Some(WorkspaceGitSummary { head_branch, ahead_of_default,
+/// behind_default })` inside a Git working tree, including unborn branches (`ahead_of_default:
+/// None, behind_default: None`) and detached `HEAD` (`head_branch: None`).
+pub async fn compute_workspace_git_summary(
+    workspace_canon: &CanonicalWorkspacePath,
+    git_env: &GitEnv,
+    timeout: Duration,
+) -> Option<WorkspaceGitSummary> {
+    match compute_workspace_git_summary_and_context(workspace_canon, git_env, timeout).await {
+        GitSummaryProbeOutcome::GitRepo { summary, .. } => Some(summary),
+        GitSummaryProbeOutcome::NotAGitRepo | GitSummaryProbeOutcome::ProbeFailed => None,
+    }
 }
 
 async fn resolve_offline_base_ref(
     workspace_dir: &Path,
     git_env: &GitEnv,
     timeout: Duration,
-) -> Option<String> {
+) -> Result<Option<String>, GitExecError> {
     let out = run_git_command(
         workspace_dir,
         &[
@@ -436,13 +490,14 @@ async fn resolve_offline_base_ref(
         timeout,
         DEFAULT_GIT_META_STDOUT_LIMIT,
     )
-    .await
-    .ok()?;
+    .await?;
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
 
-    let text = core::str::from_utf8(&out.stdout).ok()?;
+    let text = core::str::from_utf8(&out.stdout).map_err(|_| GitParseError::InvalidUtf8 {
+        context: "parsing git for-each-ref output",
+    })?;
     let mut origin_head_symref: Option<String> = None;
     let mut has_origin_main = false;
     let mut has_origin_master = false;
@@ -474,7 +529,7 @@ async fn resolve_offline_base_ref(
     let valid_origin_head = match origin_head_symref {
         Some(target) => {
             let commit_spec = format!("{target}^{{commit}}");
-            match run_git_command(
+            let verify = run_git_command(
                 workspace_dir,
                 &["rev-parse", "--verify", "--quiet", &commit_spec],
                 None,
@@ -482,10 +537,11 @@ async fn resolve_offline_base_ref(
                 timeout,
                 DEFAULT_GIT_META_STDOUT_LIMIT,
             )
-            .await
-            {
-                Ok(verify) if verify.status.success() => Some(target),
-                _ => None,
+            .await?;
+            if verify.status.success() {
+                Some(target)
+            } else {
+                None
             }
         },
         None => None,
@@ -498,7 +554,7 @@ async fn resolve_offline_base_ref(
         has_heads_main,
         has_heads_master,
     };
-    select_default_base_ref(&candidates).map(str::to_owned)
+    Ok(select_default_base_ref(&candidates).map(str::to_owned))
 }
 
 /// Computes staged and unstaged Git changes for `workspace_canon` (`docs/spec.md` Section `5.4.4`).
@@ -1160,6 +1216,33 @@ mod tests {
         assert!(is_null_oid(&"0".repeat(64)));
         assert!(!is_null_oid("000000000000000000000000000000000000000a"));
         assert!(!is_null_oid("HEAD:src/main.rs"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compute_workspace_git_summary_and_context_distinguishes_timeout_from_non_git()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let dir = PathBuf::from(format!("/tmp/atc-git-timeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let canon =
+            CanonicalWorkspacePath::try_new(fs::canonicalize(&dir)?.to_str().ok_or("utf8")?)?;
+        let env = GitEnv {
+            disable_system_config: true,
+            ..GitEnv::default()
+        };
+
+        // Zero-duration timeout triggers `ProbeFailed` (not `NotAGitRepo`).
+        let timed_out =
+            compute_workspace_git_summary_and_context(&canon, &env, Duration::ZERO).await;
+        assert_eq!(timed_out, GitSummaryProbeOutcome::ProbeFailed);
+
+        // Normal timeout on a plain directory confirms `NotAGitRepo`.
+        let confirmed =
+            compute_workspace_git_summary_and_context(&canon, &env, Duration::from_secs(5)).await;
+        assert_eq!(confirmed, GitSummaryProbeOutcome::NotAGitRepo);
+
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }
