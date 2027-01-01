@@ -28,7 +28,7 @@ use {
     },
     core::{fmt, time::Duration},
     std::{
-        collections::{BTreeMap, HashMap},
+        collections::{BTreeMap, HashMap, VecDeque},
         net::SocketAddr,
         sync::Arc,
         time::Instant,
@@ -43,6 +43,7 @@ use {
 };
 
 const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_UPDATE_CHANNEL_CAPACITY: usize = 1_024;
 const DEFAULT_CONTROL_OUTBOUND_CAPACITY: usize = 256;
@@ -55,6 +56,10 @@ const READER_SCRATCH_BUFFER_LEN: usize = 32 * 1_024;
 pub struct BridgeWorkerConfig {
     /// Maximum time allowed for a single Unix or TCP socket connect attempt.
     pub dial_timeout: Duration,
+    /// Maximum time allowed for the initial `Hello` + `GetSnapshot` handshake after a socket
+    /// connects before closing the stalled connection and entering the exponential-backoff retry
+    /// path.
+    pub handshake_timeout: Duration,
     /// Bounded capacity of the UI-to-worker command channel.
     pub command_channel_capacity: usize,
     /// Bounded capacity of the worker-to-UI [`BridgeUpdate`] notification channel.
@@ -73,6 +78,7 @@ impl Default for BridgeWorkerConfig {
     fn default() -> Self {
         Self {
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             command_channel_capacity: DEFAULT_COMMAND_CHANNEL_CAPACITY,
             update_channel_capacity: DEFAULT_UPDATE_CHANNEL_CAPACITY,
             control_outbound_capacity: DEFAULT_CONTROL_OUTBOUND_CAPACITY,
@@ -86,6 +92,7 @@ impl fmt::Debug for BridgeWorkerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BridgeWorkerConfig")
             .field("dial_timeout", &self.dial_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
             .field("command_channel_capacity", &self.command_channel_capacity)
             .field("update_channel_capacity", &self.update_channel_capacity)
             .field("control_outbound_capacity", &self.control_outbound_capacity)
@@ -176,10 +183,26 @@ pub enum BridgeUpdate {
         data: Vec<u8>,
         gap_detected: bool,
     },
-    /// Emitted once capacity frees on the bounded update channel after one or more updates were
-    /// dropped due to a slow consumer; callers should refresh state via
-    /// [`BridgeHandle::snapshot_view`].
+    /// Emitted once capacity frees on the bounded update channel after one or more
+    /// snapshot-restorable updates (`BecameOnline`, `SnapshotResynced`, `DaemonEventApplied`,
+    /// `ResyncRequested`, `WentOffline`, `UnexpectedRpcResponse`) were dropped due to a slow
+    /// consumer; callers should refresh state via [`BridgeHandle::snapshot_view`].
+    ///
+    /// Non-restorable updates (`TerminalOutput`, `RpcResponse`, and `RpcFailed`) are never
+    /// dropped into `Lagged` and instead use a reliable bounded FIFO delivery path.
     Lagged { dropped_count: u64 },
+}
+
+impl BridgeUpdate {
+    /// Returns `true` for updates that cannot be reconstructed from [`BridgeHandle::snapshot_view`]
+    /// (`TerminalOutput`, `RpcResponse`, and `RpcFailed`) and therefore require reliable bounded
+    /// FIFO delivery rather than drop-and-refresh coalescing.
+    const fn is_reliable(&self) -> bool {
+        matches!(
+            self,
+            Self::TerminalOutput { .. } | Self::RpcResponse { .. } | Self::RpcFailed { .. }
+        )
+    }
 }
 
 /// Point-in-time read-only view of one configured machine inside [`BridgeViewSnapshot`].
@@ -634,6 +657,7 @@ enum ActiveTransport {
         control_tx: mpsc::Sender<Vec<u8>>,
         input_tx: mpsc::Sender<Vec<u8>>,
         cancel_tx: watch::Sender<bool>,
+        handshake_deadline: Option<Instant>,
     },
 }
 
@@ -641,6 +665,15 @@ impl ActiveTransport {
     const fn conn_id(&self) -> u64 {
         match self {
             Self::Dialing { conn_id, .. } | Self::Connected { conn_id, .. } => *conn_id,
+        }
+    }
+
+    const fn handshake_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Connected {
+                handshake_deadline, ..
+            } => *handshake_deadline,
+            Self::Dialing { .. } => None,
         }
     }
 
@@ -674,6 +707,8 @@ struct WorkerActor {
     config: BridgeWorkerConfig,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     update_tx: mpsc::Sender<BridgeUpdate>,
+    pending_reliable_updates: VecDeque<BridgeUpdate>,
+    reliable_pending_capacity: usize,
     dropped_updates: u64,
     shutdown_rx: watch::Receiver<bool>,
     transport_tx: mpsc::Sender<TransportEvent>,
@@ -693,6 +728,7 @@ impl WorkerActor {
         update_tx: mpsc::Sender<BridgeUpdate>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
+        let reliable_pending_capacity = config.update_channel_capacity.max(1);
         let (transport_tx, transport_rx) =
             mpsc::channel::<TransportEvent>(INTERNAL_TRANSPORT_EVENT_CAPACITY);
         Self {
@@ -700,6 +736,8 @@ impl WorkerActor {
             config,
             cmd_rx,
             update_tx,
+            pending_reliable_updates: VecDeque::new(),
+            reliable_pending_capacity,
             dropped_updates: 0,
             shutdown_rx,
             transport_tx,
@@ -721,25 +759,36 @@ impl WorkerActor {
                 break;
             }
 
-            self.dispatch_due_retries();
+            self.dispatch_due_timers();
 
-            let next_retry = self.state.next_retry_deadline();
+            let next_timer = self.next_timer_deadline();
+            let has_pending_delivery =
+                !self.pending_reliable_updates.is_empty() || self.dropped_updates > 0;
+            let can_accept_transport =
+                self.pending_reliable_updates.len() < self.reliable_pending_capacity;
+
             tokio::select! {
                 () = wait_cancelled(&mut self.shutdown_rx) => {
                     tracing::debug!("bridge worker received shutdown signal");
                     break;
                 }
-                () = sleep_until_optional_instant(next_retry) => {
-                    self.dispatch_due_retries();
+                () = sleep_until_optional_instant(next_timer) => {
+                    self.dispatch_due_timers();
                 }
-                permit = self.update_tx.clone().reserve_owned(), if self.dropped_updates > 0 => {
+                permit = self.update_tx.clone().reserve_owned(), if has_pending_delivery => {
                     match permit {
                         Ok(permit) => {
-                            let dropped_count = core::mem::take(&mut self.dropped_updates);
-                            drop(permit.send(BridgeUpdate::Lagged { dropped_count }));
-                            self.notify_on_update();
+                            if let Some(next) = self.pending_reliable_updates.pop_front() {
+                                drop(permit.send(next));
+                                self.notify_on_update();
+                            } else if self.dropped_updates > 0 {
+                                let dropped_count = core::mem::take(&mut self.dropped_updates);
+                                drop(permit.send(BridgeUpdate::Lagged { dropped_count }));
+                                self.notify_on_update();
+                            }
                         },
                         Err(_) => {
+                            self.pending_reliable_updates.clear();
                             self.dropped_updates = 0;
                         },
                     }
@@ -751,7 +800,7 @@ impl WorkerActor {
                         tracing::warn!(%err, "bridge transport task terminated abnormally");
                     }
                 }
-                Some(transport_evt) = self.transport_rx.recv() => {
+                Some(transport_evt) = self.transport_rx.recv(), if can_accept_transport => {
                     self.handle_transport_event(transport_evt);
                 }
                 maybe_cmd = self.cmd_rx.recv() => {
@@ -768,6 +817,9 @@ impl WorkerActor {
     }
 
     async fn shutdown_cleanup(mut self) {
+        self.pending_reliable_updates.clear();
+        self.dropped_updates = 0;
+
         for (_, transport) in core::mem::take(&mut self.active_transports) {
             transport.cancel();
         }
@@ -790,6 +842,66 @@ impl WorkerActor {
             }
         }
         tracing::debug!("bridge worker shutdown complete");
+    }
+
+    fn next_timer_deadline(&self) -> Option<Instant> {
+        let handshake_min = self
+            .active_transports
+            .values()
+            .filter_map(ActiveTransport::handshake_deadline)
+            .min();
+        match (self.state.next_retry_deadline(), handshake_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn dispatch_due_timers(&mut self) {
+        self.dispatch_due_handshake_timeouts();
+        self.dispatch_due_retries();
+    }
+
+    fn dispatch_due_handshake_timeouts(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<(MachineName, u64)> = self
+            .active_transports
+            .iter()
+            .filter_map(|(machine, active)| match active {
+                ActiveTransport::Connected {
+                    conn_id,
+                    handshake_deadline: Some(deadline),
+                    ..
+                } if *deadline <= now => Some((machine.clone(), *conn_id)),
+                _ => None,
+            })
+            .collect();
+
+        let timeout_ms = self.config.handshake_timeout.as_millis();
+        for (machine, conn_id) in expired {
+            if !self.is_current_connection(&machine, conn_id)
+                || self.state.is_machine_online(&machine)
+            {
+                continue;
+            }
+            let reason = format!(
+                "initial daemon handshake (Hello + GetSnapshot) timed out after {timeout_ms} ms"
+            );
+            tracing::warn!(
+                machine = machine.as_str(),
+                conn_id,
+                timeout_ms,
+                "daemon handshake timed out; closing connection"
+            );
+            self.teardown_transport(&machine);
+            if let Ok(transition) =
+                self.state
+                    .on_transport_disconnected(&machine, &reason, Instant::now())
+            {
+                self.apply_transition(transition);
+            }
+        }
     }
 
     fn dispatch_due_retries(&mut self) {
@@ -1031,6 +1143,7 @@ impl WorkerActor {
             },
         }
 
+        let handshake_deadline = Instant::now().checked_add(self.config.handshake_timeout);
         if let Some(prev) =
             self.active_transports
                 .insert(machine.clone(), ActiveTransport::Connected {
@@ -1038,6 +1151,7 @@ impl WorkerActor {
                     control_tx,
                     input_tx,
                     cancel_tx,
+                    handshake_deadline,
                 })
         {
             prev.cancel();
@@ -1092,6 +1206,12 @@ impl WorkerActor {
                 seq,
                 reboot_detected,
             } => {
+                if let Some(ActiveTransport::Connected {
+                    handshake_deadline, ..
+                }) = self.active_transports.get_mut(&machine)
+                {
+                    *handshake_deadline = None;
+                }
                 let snapshot = self
                     .state
                     .machine_snapshot(&machine)
@@ -1356,7 +1476,36 @@ impl WorkerActor {
         }
     }
 
-    fn emit_update(&mut self, update: BridgeUpdate) {
+    fn record_dropped_update(&mut self) {
+        if self.dropped_updates == 0 {
+            self.dropped_updates = 1;
+            tracing::warn!(
+                "bridge update channel full; dropping snapshot-restorable updates and scheduling Lagged notification"
+            );
+            self.notify_on_update();
+        } else {
+            self.dropped_updates = self.dropped_updates.saturating_add(1);
+        }
+    }
+
+    fn flush_pending_updates(&mut self) -> bool {
+        while let Some(front) = self.pending_reliable_updates.pop_front() {
+            match self.update_tx.try_send(front) {
+                Ok(()) => {
+                    self.notify_on_update();
+                },
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    self.pending_reliable_updates.push_front(item);
+                    return false;
+                },
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.pending_reliable_updates.clear();
+                    self.dropped_updates = 0;
+                    return false;
+                },
+            }
+        }
+
         if self.dropped_updates > 0 {
             match self.update_tx.try_send(BridgeUpdate::Lagged {
                 dropped_count: self.dropped_updates,
@@ -1366,28 +1515,45 @@ impl WorkerActor {
                     self.notify_on_update();
                 },
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.dropped_updates = self.dropped_updates.saturating_add(1);
-                    return;
+                    return false;
                 },
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.dropped_updates = 0;
-                    return;
+                    return false;
                 },
             }
         }
 
-        match self.update_tx.try_send(update) {
-            Ok(()) => {
-                self.notify_on_update();
-            },
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.dropped_updates = 1;
-                tracing::warn!(
-                    "bridge update channel full; dropping updates and scheduling Lagged notification"
-                );
-                self.notify_on_update();
-            },
-            Err(mpsc::error::TrySendError::Closed(_)) => {},
+        true
+    }
+
+    fn emit_update(&mut self, update: BridgeUpdate) {
+        let is_reliable = update.is_reliable();
+        let flushed = self.flush_pending_updates();
+        if self.update_tx.is_closed() {
+            return;
+        }
+
+        if flushed {
+            match self.update_tx.try_send(update) {
+                Ok(()) => {
+                    self.notify_on_update();
+                },
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    if is_reliable {
+                        self.pending_reliable_updates.push_back(item);
+                        self.notify_on_update();
+                    } else {
+                        self.record_dropped_update();
+                    }
+                },
+                Err(mpsc::error::TrySendError::Closed(_)) => {},
+            }
+        } else if is_reliable {
+            self.pending_reliable_updates.push_back(update);
+            self.notify_on_update();
+        } else {
+            self.record_dropped_update();
         }
     }
 }
@@ -2437,5 +2603,434 @@ mod tests {
         handle.shutdown().await;
         let _ = peer_task.await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn reliable_terminal_output_and_send_request_never_drop_under_update_channel_saturation()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let ts = atc_protocol::UtcTimestamp::from_unix_millis(1_798_600_000_000)?;
+        let ws = atc_protocol::WorkspaceRecord {
+            workspace_id: WorkspaceId::from_bytes([0x31; 16]),
+            sub_path: atc_protocol::HomeSubPath::try_new("rel-ws")?,
+            git_summary: None,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts.clone(),
+        };
+        let tab = atc_protocol::TabRecord {
+            tab_id: TabId::from_bytes([0x32; 16]),
+            workspace_id: ws.workspace_id,
+            title: "Terminal".to_owned(),
+            details: TabDetails::Terminal,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts,
+        };
+        let ws_id = ws.workspace_id;
+        let tab_id = tab.tab_id;
+
+        let peer_task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("rel-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-rel") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let snap = DaemonSnapshot {
+                                configured_harnesses: Vec::new(),
+                                workspaces: vec![ws.clone()],
+                                tabs: vec![tab.clone()],
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: snap,
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::AttachTerminalTab { .. },
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::TerminalAttached { ring_offset: 0 }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::ListHarnesses,
+                        }) => {
+                            // Flood the 1-slot update channel with snapshot-restorable events,
+                            // interleaved with 3 ordered TerminalOutput chunks and the
+                            // send_request RpcResponse.
+                            for seq_num in 1_u64..=3 {
+                                let Ok(evt_wire) = ServerFrame::Control(ServerControl::Event {
+                                    seq: SeqNo::new(seq_num),
+                                    event: DaemonEvent::WorkspaceFilesChanged {
+                                        workspace_id: ws_id,
+                                        changed_paths: Vec::new(),
+                                        git_changed: false,
+                                    },
+                                })
+                                .encode_to_vec() else {
+                                    return;
+                                };
+                                if stream.write_all(&evt_wire).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let chunks: [&[u8]; 3] = [b"chunk-0|", b"chunk-1|", b"chunk-2|"];
+                            let mut offset = 0_u64;
+                            for chunk in chunks {
+                                let Ok(out_wire) = ServerFrame::TerminalOutput {
+                                    tab_id,
+                                    stream_offset: offset,
+                                    data: chunk.to_vec(),
+                                }
+                                .encode_to_vec() else {
+                                    return;
+                                };
+                                offset += chunk.len() as u64;
+                                if stream.write_all(&out_wire).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let Ok(resp_wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Harnesses {
+                                    harnesses: Vec::new(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&resp_wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let machine = MachineName::try_new("rel-box")?;
+        let (handle, mut updates) = spawn_bridge_worker(
+            &[MachineConfig {
+                name: machine.clone(),
+                endpoint: MachineEndpoint::parse(&format!("tcp://{addr}"))?,
+            }],
+            BridgeWorkerConfig {
+                update_channel_capacity: 1,
+                ..BridgeWorkerConfig::default()
+            },
+        )?;
+
+        let online = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await?
+            .expect("BecameOnline");
+        assert!(matches!(online, BridgeUpdate::BecameOnline { .. }));
+
+        // Attach terminal tab via `call()` (emits no BridgeUpdate).
+        let attached = handle
+            .call(&machine, RequestOp::AttachTerminalTab { tab_id })
+            .await?;
+        assert_eq!(attached, ResponseBody::TerminalAttached { ring_offset: 0 });
+
+        // Fire `send_request` without reading `updates`, saturating the 1-slot channel and
+        // exercising `pending_reliable_updates` backpressure.
+        let req_id = handle
+            .send_request(&machine, RequestOp::ListHarnesses)
+            .await?;
+
+        // Give the peer a brief moment to saturate `update_tx` + `pending_reliable_updates`,
+        // then confirm `snapshot_view()` remains responsive even while `update_rx` is unread!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let view = handle.snapshot_view().await?;
+            if view
+                .machine_snapshot(&machine)
+                .is_some_and(|s| s.seq() >= SeqNo::new(1))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for burst to begin"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Now drain `updates` and verify ALL 3 TerminalOutput chunks arrive in exact FIFO order,
+        // the `send_request` RpcResponse arrives, AND `Lagged` reports the dropped snapshot events.
+        let mut received_terminal = Vec::new();
+        let mut saw_rpc_response = false;
+        let mut saw_lagged = false;
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(received_terminal == b"chunk-0|chunk-1|chunk-2|" && saw_rpc_response && saw_lagged)
+        {
+            let update = tokio::time::timeout_at(drain_deadline, updates.recv())
+                .await?
+                .expect("update channel must stay open while draining");
+            match update {
+                BridgeUpdate::TerminalOutput {
+                    tab_id: t,
+                    data,
+                    gap_detected,
+                    ..
+                } => {
+                    assert_eq!(t, tab_id);
+                    assert!(!gap_detected);
+                    received_terminal.extend_from_slice(&data);
+                },
+                BridgeUpdate::RpcResponse {
+                    request_id,
+                    result: Ok(ResponseBody::Harnesses { .. }),
+                    ..
+                } if request_id == req_id => {
+                    saw_rpc_response = true;
+                },
+                BridgeUpdate::Lagged { dropped_count } => {
+                    assert!(dropped_count >= 1);
+                    saw_lagged = true;
+                },
+                _ => {},
+            }
+        }
+        assert_eq!(received_terminal, b"chunk-0|chunk-1|chunk-2|");
+
+        // Trigger another saturation burst and verify `shutdown()` returns promptly even when
+        // `update_rx` is completely unread and backpressured.
+        let _ = handle
+            .send_request(&machine, RequestOp::ListHarnesses)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await?;
+        let _ = peer_task.await;
+        Ok(())
+    }
+
+    async fn run_handshake_timeout_recovery_test(
+        stall_after_hello: bool,
+    ) -> Result<(), Box<dyn core::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let (stalled_closed_tx, stalled_closed_rx) = oneshot::channel::<bool>();
+        let peer_task = tokio::spawn(async move {
+            // Connection 1: accept and stall either before Hello or before GetSnapshot reply.
+            let Ok((mut stalled_stream, _)) = listener.accept().await else {
+                return;
+            };
+            if stall_after_hello {
+                let mut dec = FrameDecoder::new();
+                let mut buf = [0_u8; 4_096];
+                'await_hello: loop {
+                    let Ok(n) = stalled_stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    dec.extend_from_slice(&buf[..n]);
+                    while let Ok(Some(frame)) = dec.decode_client_frame() {
+                        if matches!(frame, ClientFrame::Control(ClientControl::Hello { .. })) {
+                            let Ok(machine_name) = MachineName::try_new("hs-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-hs") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stalled_stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                            break 'await_hello;
+                        }
+                    }
+                }
+            }
+
+            // Wait for Connection 2 (reconnect after handshake timeout + backoff) while confirming
+            // the client closed `stalled_stream` on timeout.
+            let Ok((mut healthy_stream, _)) = listener.accept().await else {
+                return;
+            };
+            let closed = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut drain = [0_u8; 256];
+                loop {
+                    match stalled_stream.read(&mut drain).await {
+                        Ok(0) | Err(_) => break true,
+                        Ok(_) => continue,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+            let _ = stalled_closed_tx.send(closed);
+
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            loop {
+                let Ok(n) = healthy_stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("hs-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-hs") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if healthy_stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: DaemonSnapshot::default(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if healthy_stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let machine = MachineName::try_new("hs-box")?;
+        let (handle, mut updates) = spawn_bridge_worker(
+            &[MachineConfig {
+                name: machine.clone(),
+                endpoint: MachineEndpoint::parse(&format!("tcp://{addr}"))?,
+            }],
+            BridgeWorkerConfig {
+                handshake_timeout: Duration::from_millis(100),
+                ..BridgeWorkerConfig::default()
+            },
+        )?;
+
+        // First attempt times out at ~100 ms and enters Offline { attempt: 1 }.
+        let offline = tokio::time::timeout(Duration::from_secs(2), updates.recv())
+            .await?
+            .expect("WentOffline after handshake timeout");
+        assert!(matches!(
+            offline,
+            BridgeUpdate::WentOffline {
+                machine: ref m,
+                attempt: 1,
+                ref reason,
+                ..
+            } if m == &machine && reason.contains("handshake") && reason.contains("timed out")
+        ));
+
+        // After 500 ms exponential backoff, attempt 2 succeeds and reaches Online.
+        let online = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await?
+            .expect("BecameOnline on reconnect attempt 2");
+        assert!(matches!(
+            online,
+            BridgeUpdate::BecameOnline { machine: ref m, .. } if m == &machine
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stalled_closed_rx).await??,
+            "stalled handshake socket must be closed on timeout"
+        );
+
+        handle.shutdown().await;
+        let _ = peer_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_before_hello_recovers_on_retry()
+    -> Result<(), Box<dyn core::error::Error>> {
+        run_handshake_timeout_recovery_test(false).await
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_before_initial_snapshot_recovers_on_retry()
+    -> Result<(), Box<dyn core::error::Error>> {
+        run_handshake_timeout_recovery_test(true).await
     }
 }
