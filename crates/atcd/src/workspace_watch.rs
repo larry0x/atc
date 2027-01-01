@@ -8,13 +8,15 @@ use {
     nix::errno::Errno,
     notify::{
         Config, ErrorKind as NotifyErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode,
-        Watcher,
+        WatchedPath, Watcher,
         event::{AccessKind, AccessMode, EventKindMask},
     },
     std::{
+        fs,
+        os::unix::fs::MetadataExt,
         path::PathBuf,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
     },
@@ -44,6 +46,72 @@ pub fn watch_targets_from_git_context(
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WatchedExternalEntry {
+    path: PathBuf,
+    mode: RecursiveMode,
+    inode: (u64, u64),
+}
+
+/// Thread-safe handle to a per-workspace [`WorkspaceWatcher`] separating lock-free atomic
+/// overflow checks on the async coordinator from blocking watch registration, re-sync, and
+/// teardown executed on `tokio::task::spawn_blocking` workers.
+#[derive(Clone)]
+pub struct WorkspaceWatcherHandle {
+    overflow_flagged: Arc<AtomicBool>,
+    inner: Arc<Mutex<Option<WorkspaceWatcher>>>,
+}
+
+impl WorkspaceWatcherHandle {
+    /// Starts watching `targets.workspace_root` recursively plus targeted external `git_dir` /
+    /// `git_common_dir` paths.
+    ///
+    /// Must be called inside `tokio::task::spawn_blocking` so OS watcher registration never blocks
+    /// the async coordinator loop.
+    pub fn start(
+        workspace_id: WorkspaceId,
+        targets: &WatchTargets,
+        tx: mpsc::Sender<WorkspaceWatchSignal>,
+    ) -> Self {
+        let watcher = WorkspaceWatcher::start(workspace_id, targets, tx);
+        let overflow_flagged = Arc::clone(&watcher.overflow_flagged);
+        Self {
+            overflow_flagged,
+            inner: Arc::new(Mutex::new(Some(watcher))),
+        }
+    }
+
+    /// Lock-free atomic check returning `true` if the OS watcher callback overflowed the bounded
+    /// channel since the previous check, clearing the flag atomically.
+    pub fn take_overflow(&self) -> bool {
+        self.overflow_flagged.swap(false, Ordering::AcqRel)
+    }
+
+    /// Synchronizes targeted external Git directory watches (including detecting newly created,
+    /// restored, inode-replaced, or OS-dropped `refs` / `info` subdirectories).
+    ///
+    /// Must be called inside `tokio::task::spawn_blocking`. Returns `true` if at least one
+    /// external watch was newly added or re-registered.
+    pub fn sync_external_git_watches(&self, targets: &WatchTargets) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(watcher) = guard.as_mut() else {
+            return false;
+        };
+        watcher.sync_external_git_watches(targets)
+    }
+
+    /// Stops and drops the underlying [`WorkspaceWatcher`].
+    ///
+    /// Must be called inside `tokio::task::spawn_blocking`.
+    pub fn close(&self) {
+        let removed = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.take()
+        };
+        drop(removed);
+    }
+}
+
 /// Per-workspace OS filesystem watcher bridging `notify` callbacks (`macos_fsevent` on macOS,
 /// `inotify` on Linux) over a bounded non-blocking `try_send` channel with an atomic overflow flag.
 ///
@@ -53,7 +121,7 @@ pub fn watch_targets_from_git_context(
 pub struct WorkspaceWatcher {
     workspace_id: WorkspaceId,
     watcher: Option<RecommendedWatcher>,
-    watched_external_paths: Vec<(PathBuf, RecursiveMode)>,
+    watched_external_paths: Vec<WatchedExternalEntry>,
     overflow_flagged: Arc<AtomicBool>,
 }
 
@@ -61,9 +129,6 @@ impl WorkspaceWatcher {
     /// Starts watching `targets.workspace_root` recursively plus targeted external `git_dir` /
     /// `git_common_dir` paths when the workspace is a linked Git worktree, subdirectory workspace,
     /// or uses an external `--separate-git-dir`.
-    ///
-    /// Intended to be invoked inside `tokio::task::spawn_blocking` so recursive Linux `inotify`
-    /// registration never blocks the async coordinator loop.
     pub fn start(
         workspace_id: WorkspaceId,
         targets: &WatchTargets,
@@ -128,7 +193,7 @@ impl WorkspaceWatcher {
             watched_external_paths: Vec::new(),
             overflow_flagged,
         };
-        instance.sync_external_git_watches(targets);
+        let _ = instance.sync_external_git_watches(targets);
         instance
     }
 
@@ -138,48 +203,102 @@ impl WorkspaceWatcher {
         self.overflow_flagged.swap(false, Ordering::AcqRel)
     }
 
-    /// Synchronizes targeted watches on external `git_dir` / `git_common_dir` paths when a
-    /// workspace's Git context changes (for example after `git init` or removing `.git`).
-    pub fn sync_external_git_watches(&mut self, targets: &WatchTargets) {
+    /// Synchronizes targeted watches on external `git_dir` / `git_common_dir` paths, detecting:
+    /// - newly created external Git directories (`refs`, `info`) that were absent during startup,
+    /// - directories deleted and recreated with a new `(dev, ino)` inode, and
+    /// - watches dropped by the OS backend (verified via `Watcher::watched_paths()`).
+    ///
+    /// Returns `true` if at least one external watch was newly registered or re-registered.
+    pub fn sync_external_git_watches(&mut self, targets: &WatchTargets) -> bool {
         let Some(watcher) = self.watcher.as_mut() else {
-            return;
+            return false;
         };
 
         let desired = compute_external_git_watch_specs(targets);
-        if desired == self.watched_external_paths {
-            return;
-        }
+        let live_watched: Option<Vec<WatchedPath>> = watcher.watched_paths().ok();
 
-        // Unwatch obsolete external paths no longer needed.
-        for (old_path, _) in &self.watched_external_paths {
-            if !desired.iter().any(|(p, _)| p == old_path)
-                && let Err(err) = watcher.unwatch(old_path)
+        // Unwatch obsolete external paths no longer in `desired`.
+        for old in &self.watched_external_paths {
+            if !desired.iter().any(|(p, _)| p == &old.path)
+                && let Err(err) = watcher.unwatch(&old.path)
                 && !matches!(err.kind, NotifyErrorKind::WatchNotFound)
             {
                 tracing::debug!(
                     workspace_id = %self.workspace_id,
-                    path = %old_path.display(),
+                    path = %old.path.display(),
                     %err,
                     "failed to unwatch obsolete external Git path"
                 );
             }
         }
 
-        let mut active = Vec::new();
+        let mut active: Vec<WatchedExternalEntry> = Vec::new();
+        let mut added_or_restored = false;
+
         for (path, mode) in desired {
-            let already_watched = self
+            let current_inode = match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
+                _ => {
+                    // Directory does not currently exist; clear any stale watch if present.
+                    if self.watched_external_paths.iter().any(|e| e.path == path)
+                        && let Err(err) = watcher.unwatch(&path)
+                        && !matches!(err.kind, NotifyErrorKind::WatchNotFound)
+                    {
+                        tracing::debug!(
+                            workspace_id = %self.workspace_id,
+                            path = %path.display(),
+                            %err,
+                            "failed to unwatch missing external Git path"
+                        );
+                    }
+                    continue;
+                },
+            };
+
+            let tracked_same_inode = self
                 .watched_external_paths
                 .iter()
-                .any(|(p, m)| p == &path && *m == mode);
-            if already_watched {
-                active.push((path, mode));
+                .any(|e| e.path == path && e.mode == mode && e.inode == current_inode);
+            let backend_has_watch = live_watched.as_ref().is_none_or(|list| {
+                list.iter()
+                    .any(|wp| wp.path == path && wp.recursive_mode == mode)
+            });
+
+            if tracked_same_inode && backend_has_watch {
+                active.push(WatchedExternalEntry {
+                    path,
+                    mode,
+                    inode: current_inode,
+                });
                 continue;
             }
-            if !path.is_dir() {
-                continue;
+
+            // Directory was newly created, replaced with a new inode, or dropped by the OS backend.
+            // Unwatch any stale entry before re-registering cleanly.
+            if (self.watched_external_paths.iter().any(|e| e.path == path)
+                || live_watched
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|wp| wp.path == path)))
+                && let Err(err) = watcher.unwatch(&path)
+                && !matches!(err.kind, NotifyErrorKind::WatchNotFound)
+            {
+                tracing::debug!(
+                    workspace_id = %self.workspace_id,
+                    path = %path.display(),
+                    %err,
+                    "failed to unwatch stale external Git path before re-registering"
+                );
             }
+
             match watcher.watch(&path, mode) {
-                Ok(()) => active.push((path, mode)),
+                Ok(()) => {
+                    added_or_restored = true;
+                    active.push(WatchedExternalEntry {
+                        path,
+                        mode,
+                        inode: current_inode,
+                    });
+                },
                 Err(err) if is_watch_limit_error(&err) => {
                     tracing::warn!(
                         workspace_id = %self.workspace_id,
@@ -201,6 +320,7 @@ impl WorkspaceWatcher {
         }
 
         self.watched_external_paths = active;
+        added_or_restored
     }
 }
 
@@ -298,9 +418,12 @@ fn forward_notify_result(
 mod tests {
     use {
         super::*,
+        core::time::Duration,
         notify::event::{CreateKind, Flag, ModifyKind, RemoveKind},
-        std::io,
+        std::{io, sync::atomic::AtomicU64},
     };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn compute_external_git_watch_specs_skips_in_workspace_git_and_targets_external_metadata() {
@@ -433,5 +556,71 @@ mod tests {
         // Channel capacity 1 is full -> second event sets atomic overflow flag without blocking.
         forward_notify_result(ws_id, Ok(evt2), &tx, &overflow);
         assert!(overflow.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn sync_external_git_watches_reattaches_restored_and_replaced_child_dirs()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!(
+            "/tmp/atc-watch-restore-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ws_dir = root.join("sub");
+        let ext_git = root.join("ext_git");
+        fs::create_dir_all(&ws_dir)?;
+        fs::create_dir_all(ext_git.join("refs/heads"))?;
+        // Deliberately omit `ext_git/info` initially.
+
+        let ws_canon = fs::canonicalize(&ws_dir)?;
+        let ext_git_canon = fs::canonicalize(&ext_git)?;
+        let targets = WatchTargets::new(
+            ws_canon,
+            Some(ext_git_canon.clone()),
+            Some(ext_git_canon.clone()),
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let ws_id = WorkspaceId::from_bytes([0x22; 16]);
+
+        let handle = WorkspaceWatcherHandle::start(ws_id, &targets, tx);
+        // Second immediate sync with unchanged inodes is a no-op.
+        assert!(!handle.sync_external_git_watches(&targets));
+
+        // 1. Create previously missing `info/` directory -> sync attaches watch.
+        fs::create_dir_all(ext_git_canon.join("info"))?;
+        assert!(handle.sync_external_git_watches(&targets));
+
+        // 2. Replace `refs/` with a fresh directory (new inode) -> sync detects inode change and
+        //    re-attaches recursive watch so writes inside `refs/heads/main` deliver events.
+        fs::remove_dir_all(ext_git_canon.join("refs"))?;
+        fs::create_dir_all(ext_git_canon.join("refs/heads"))?;
+        assert!(handle.sync_external_git_watches(&targets));
+
+        // Drain any setup signals, then write to both restored directories and verify live delivery.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        while rx.try_recv().is_ok() {}
+
+        let ref_file = ext_git_canon.join("refs/heads/main");
+        fs::write(&ref_file, "0123456789abcdef\n")?;
+        let saw_ref = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(sig) = rx.recv().await {
+                if let RawWatchEvent::Paths { paths, .. } = sig.event
+                    && paths.iter().any(|p| p == &ref_file)
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await?;
+        assert!(
+            saw_ref,
+            "expected watch event on replaced external refs/heads/main"
+        );
+
+        handle.close();
+        fs::remove_dir_all(&root)?;
+        Ok(())
     }
 }

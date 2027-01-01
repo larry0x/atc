@@ -10,8 +10,9 @@ use {
         fd_util::set_fd_cloexec,
         file_ops::{FileWriteLocks, read_workspace_file, write_workspace_file},
         git_ops::{
-            DEFAULT_GIT_COMMAND_TIMEOUT, GitEnv, WorkspaceGitContext,
-            compute_workspace_git_summary_and_context, read_git_changes, read_git_diff_cancellable,
+            DEFAULT_GIT_COMMAND_TIMEOUT, GitEnv, GitSummaryProbeOutcome,
+            compute_workspace_git_summary_and_context, probe_git_context, read_git_changes,
+            read_git_diff_cancellable,
         },
         harnesses::{DEFAULT_VERSION_PROBE_TIMEOUT, list_harnesses, list_harnesses_with_env},
         holder_client::HolderClient,
@@ -51,8 +52,8 @@ use {
         },
         workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
         workspace_watch::{
-            WATCH_EVENT_CHANNEL_CAPACITY, WorkspaceWatchSignal, WorkspaceWatcher,
-            watch_targets_from_git_context,
+            WATCH_EVENT_CHANNEL_CAPACITY, WorkspaceWatchSignal, WorkspaceWatcherHandle,
+            compute_external_git_watch_specs, watch_targets_from_git_context,
         },
     },
     atc_protocol::{
@@ -88,6 +89,7 @@ const CREATE_TAB_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const CLOSE_TAB_HANDOFF_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_STARTUP_GIT_PROBES: usize = 8;
 const MAX_WATCH_SIGNALS_PER_TURN: usize = 256;
+const MAX_EARLY_EVENTS_PER_WORKSPACE: usize = 128;
 
 /// Optional runtime overrides for [`DaemonServer::bind`], primarily used for deterministic tests
 /// without mutating process-global environment variables.
@@ -173,21 +175,33 @@ struct PreparedWorkspaceWatch {
     workspace_id: WorkspaceId,
     canonical_path: CanonicalWorkspacePath,
     targets: WatchTargets,
-    watcher: Option<WorkspaceWatcher>,
+    watcher: Option<WorkspaceWatcherHandle>,
     git_summary: Option<WorkspaceGitSummary>,
 }
 
 struct ActiveWorkspaceWatch {
     canonical_path: CanonicalWorkspacePath,
-    watcher: Option<WorkspaceWatcher>,
+    watcher: Option<WorkspaceWatcherHandle>,
     coalescer: WorkspaceWatchCoalescer,
+    has_external_watches: bool,
     git_refresh_in_flight: bool,
     git_refresh_dirty: bool,
+    watch_sync_in_flight: bool,
+    watch_sync_dirty: bool,
+}
+
+struct WatchSyncCompleted {
+    workspace_id: WorkspaceId,
+    restored_watches: bool,
 }
 
 struct WorkspaceWatchState {
     watchers: HashMap<WorkspaceId, ActiveWorkspaceWatch>,
+    /// Bounded buffer holding early watcher signals delivered between `WorkspaceWatcherHandle::start`
+    /// in an in-flight `CreateWorkspace` worker and coordinator installation of that workspace.
+    pending_creates: HashMap<WorkspaceId, Vec<RawWatchEvent>>,
     watch_tx: mpsc::Sender<WorkspaceWatchSignal>,
+    sync_tasks: JoinSet<WatchSyncCompleted>,
     teardown_tasks: JoinSet<()>,
 }
 
@@ -195,8 +209,32 @@ impl WorkspaceWatchState {
     fn new(watch_tx: mpsc::Sender<WorkspaceWatchSignal>) -> Self {
         Self {
             watchers: HashMap::new(),
+            pending_creates: HashMap::new(),
             watch_tx,
+            sync_tasks: JoinSet::new(),
             teardown_tasks: JoinSet::new(),
+        }
+    }
+
+    fn register_pending_create(&mut self, workspace_id: WorkspaceId) {
+        self.pending_creates.insert(workspace_id, Vec::new());
+    }
+
+    fn take_pending_create(&mut self, workspace_id: WorkspaceId) -> Vec<RawWatchEvent> {
+        self.pending_creates
+            .remove(&workspace_id)
+            .unwrap_or_default()
+    }
+
+    fn ingest_signal(&mut self, signal: WorkspaceWatchSignal, now: Instant) {
+        if let Some(active) = self.watchers.get_mut(&signal.workspace_id) {
+            let _ = active.coalescer.ingest(&signal.event, now);
+        } else if let Some(buf) = self.pending_creates.get_mut(&signal.workspace_id) {
+            if buf.len() < MAX_EARLY_EVENTS_PER_WORKSPACE {
+                buf.push(signal.event);
+            } else if !matches!(buf.last(), Some(RawWatchEvent::Overflow)) {
+                buf.push(RawWatchEvent::Overflow);
+            }
         }
     }
 
@@ -204,30 +242,76 @@ impl WorkspaceWatchState {
         &mut self,
         prepared: PreparedWorkspaceWatch,
         coalescer_config: WatchCoalescerConfig,
+        early_events: Vec<RawWatchEvent>,
+        now: Instant,
     ) {
+        let has_external_watches = !compute_external_git_watch_specs(&prepared.targets).is_empty();
+        let mut coalescer = WorkspaceWatchCoalescer::new(prepared.targets, coalescer_config);
+        for event in &early_events {
+            let _ = coalescer.ingest(event, now);
+        }
+        if prepared
+            .watcher
+            .as_ref()
+            .is_some_and(WorkspaceWatcherHandle::take_overflow)
+        {
+            let _ = coalescer.ingest(&RawWatchEvent::Overflow, now);
+        }
         self.watchers
             .insert(prepared.workspace_id, ActiveWorkspaceWatch {
                 canonical_path: prepared.canonical_path,
                 watcher: prepared.watcher,
-                coalescer: WorkspaceWatchCoalescer::new(prepared.targets, coalescer_config),
+                coalescer,
+                has_external_watches,
                 git_refresh_in_flight: false,
                 git_refresh_dirty: false,
+                watch_sync_in_flight: false,
+                watch_sync_dirty: false,
             });
     }
 
-    fn discard_watcher(&mut self, watcher: Option<WorkspaceWatcher>) {
-        if let Some(watcher) = watcher {
-            self.teardown_tasks.spawn_blocking(move || drop(watcher));
+    fn schedule_external_watch_sync(&mut self, workspace_id: WorkspaceId) {
+        let Some(active) = self.watchers.get_mut(&workspace_id) else {
+            return;
+        };
+        let targets = active.coalescer.targets().clone();
+        let desired_non_empty = !compute_external_git_watch_specs(&targets).is_empty();
+        if !desired_non_empty && !active.has_external_watches {
+            return;
+        }
+        let Some(handle) = active.watcher.clone() else {
+            return;
+        };
+        if active.watch_sync_in_flight {
+            active.watch_sync_dirty = true;
+            return;
+        }
+        active.watch_sync_in_flight = true;
+        active.watch_sync_dirty = false;
+        self.sync_tasks.spawn_blocking(move || {
+            let restored_watches = handle.sync_external_git_watches(&targets);
+            WatchSyncCompleted {
+                workspace_id,
+                restored_watches,
+            }
+        });
+    }
+
+    fn discard_watcher(&mut self, watcher: Option<WorkspaceWatcherHandle>) {
+        if let Some(handle) = watcher {
+            self.teardown_tasks.spawn_blocking(move || handle.close());
         }
     }
 
     fn remove_and_teardown(&mut self, workspace_id: WorkspaceId) {
+        let _ = self.pending_creates.remove(&workspace_id);
         if let Some(mut active) = self.watchers.remove(&workspace_id) {
             self.discard_watcher(active.watcher.take());
         }
     }
 
     fn teardown_all(&mut self) {
+        self.pending_creates.clear();
         let removed: Vec<ActiveWorkspaceWatch> =
             self.watchers.drain().map(|(_, active)| active).collect();
         for mut active in removed {
@@ -248,7 +332,7 @@ impl WorkspaceWatchState {
             if active
                 .watcher
                 .as_ref()
-                .is_some_and(WorkspaceWatcher::take_overflow)
+                .is_some_and(WorkspaceWatcherHandle::take_overflow)
             {
                 let _ = active.coalescer.ingest(&RawWatchEvent::Overflow, now);
             }
@@ -258,8 +342,7 @@ impl WorkspaceWatchState {
 
 struct GitRefreshCompleted {
     workspace_id: WorkspaceId,
-    git_context: Option<WorkspaceGitContext>,
-    git_summary: Option<WorkspaceGitSummary>,
+    outcome: GitSummaryProbeOutcome,
 }
 
 enum AsyncRpcOutcome {
@@ -267,6 +350,7 @@ enum AsyncRpcOutcome {
         result: Result<WorkspacePathMatches, RpcError>,
     },
     CreateWorkspace {
+        workspace_id: WorkspaceId,
         sub_path: HomeSubPath,
         result: Result<Box<PreparedWorkspaceWatch>, RpcError>,
     },
@@ -576,6 +660,20 @@ impl DaemonServer {
                             tracing::debug!(%err, "workspace watcher teardown task failed");
                         }
                     }
+                    Some(join_res) = watch_state.sync_tasks.join_next(), if !watch_state.sync_tasks.is_empty() => {
+                        match join_res {
+                            Ok(completed) => {
+                                self.handle_watch_sync_completed(
+                                    completed,
+                                    &mut watch_state,
+                                    &mut git_refresh_tasks,
+                                );
+                            },
+                            Err(err) => {
+                                tracing::debug!(%err, "workspace external watch sync task failed");
+                            },
+                        }
+                    }
                     Some(join_res) = git_refresh_tasks.join_next(), if !git_refresh_tasks.is_empty() => {
                         match join_res {
                             Ok(completed) => {
@@ -762,6 +860,7 @@ impl DaemonServer {
 
         // 7. Drain remaining JoinSets within a bounded deadline, aborting stragglers if needed.
         drain_join_set(&mut git_refresh_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
+        drain_join_set(&mut watch_state.sync_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut watch_state.teardown_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut tab_supervisor_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut rpc_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
@@ -950,33 +1049,18 @@ impl DaemonServer {
                         git_summary: None,
                     };
                 };
-                let (git_ctx, git_summary) =
-                    compute_workspace_git_summary_and_context(&canonical_path, &env, git_timeout)
-                        .await;
-                let targets = watch_targets_from_git_context(&canonical_path, git_ctx.as_ref());
-                let targets_for_watch = targets.clone();
-                let watcher = tokio::task::spawn_blocking(move || {
-                    WorkspaceWatcher::start(ws_id, &targets_for_watch, watch_tx)
-                })
-                .await
-                .ok();
-                PreparedWorkspaceWatch {
-                    workspace_id: ws_id,
-                    canonical_path,
-                    targets,
-                    watcher,
-                    git_summary,
-                }
+                prepare_workspace_watch(ws_id, canonical_path, &env, git_timeout, watch_tx).await
             });
         }
 
         let mut summaries: HashMap<WorkspaceId, Option<WorkspaceGitSummary>> = HashMap::new();
         let coalescer_config = self.options.watch_coalescer_config;
+        let now = Instant::now();
         while let Some(res) = probe_tasks.join_next().await {
             match res {
                 Ok(prepared) => {
                     summaries.insert(prepared.workspace_id, prepared.git_summary.clone());
-                    watch_state.insert_prepared(prepared, coalescer_config);
+                    watch_state.insert_prepared(prepared, coalescer_config, Vec::new(), now);
                 },
                 Err(err) => {
                     tracing::debug!(%err, "startup git summary and watcher probe task failed");
@@ -1383,6 +1467,9 @@ impl DaemonServer {
                     return;
                 };
 
+                let workspace_id = generate_workspace_id();
+                watch_state.register_pending_create(workspace_id);
+
                 let home_dir = self.paths.home_dir.clone();
                 let git_env = self.options.git_env.clone();
                 let git_timeout = self.options.git_command_timeout;
@@ -1403,37 +1490,27 @@ impl DaemonServer {
                         )),
                     };
                     let result = match dir_result {
-                        Ok(canonical_path) => {
-                            let workspace_id = generate_workspace_id();
-                            let (git_ctx, git_summary) = compute_workspace_git_summary_and_context(
-                                &canonical_path,
-                                &git_env,
-                                git_timeout,
-                            )
-                            .await;
-                            let targets =
-                                watch_targets_from_git_context(&canonical_path, git_ctx.as_ref());
-                            let targets_for_watch = targets.clone();
-                            let watcher = tokio::task::spawn_blocking(move || {
-                                WorkspaceWatcher::start(workspace_id, &targets_for_watch, watch_tx)
-                            })
-                            .await
-                            .ok();
-                            Ok(Box::new(PreparedWorkspaceWatch {
+                        Ok(canonical_path) => Ok(Box::new(
+                            prepare_workspace_watch(
                                 workspace_id,
                                 canonical_path,
-                                targets,
-                                watcher,
-                                git_summary,
-                            }))
-                        },
+                                &git_env,
+                                git_timeout,
+                                watch_tx,
+                            )
+                            .await,
+                        )),
                         Err(rpc_err) => Err(rpc_err),
                     };
                     if let Err(err) = tx
                         .send(CoordinatorEvent::AsyncRpcCompleted {
                             client_id,
                             request_id,
-                            outcome: AsyncRpcOutcome::CreateWorkspace { sub_path, result },
+                            outcome: AsyncRpcOutcome::CreateWorkspace {
+                                workspace_id,
+                                sub_path,
+                                result,
+                            },
                         })
                         .await
                     {
@@ -2642,17 +2719,13 @@ impl DaemonServer {
         git_refresh_tasks: &mut JoinSet<GitRefreshCompleted>,
     ) {
         let now = Instant::now();
-        if let Some(active) = watch_state.watchers.get_mut(&first_signal.workspace_id) {
-            let _ = active.coalescer.ingest(&first_signal.event, now);
-        }
+        watch_state.ingest_signal(first_signal, now);
 
         for _ in 1..MAX_WATCH_SIGNALS_PER_TURN {
             let Ok(sig) = watch_rx.try_recv() else {
                 break;
             };
-            if let Some(active) = watch_state.watchers.get_mut(&sig.workspace_id) {
-                let _ = active.coalescer.ingest(&sig.event, now);
-            }
+            watch_state.ingest_signal(sig, now);
         }
 
         // Check every watcher's atomic overflow flag (a flooded sibling workspace can fill the
@@ -2692,18 +2765,27 @@ impl DaemonServer {
             self.emit_in_memory_event(clients, tabs, event);
 
             if git_changed {
-                if active.git_refresh_in_flight {
-                    active.git_refresh_dirty = true;
-                } else {
-                    active.git_refresh_in_flight = true;
-                    active.git_refresh_dirty = false;
-                    self.spawn_git_summary_refresh(
-                        workspace_id,
-                        active.canonical_path.clone(),
-                        git_refresh_tasks,
-                    );
-                }
+                self.schedule_git_summary_refresh(workspace_id, watch_state, git_refresh_tasks);
             }
+        }
+    }
+
+    fn schedule_git_summary_refresh(
+        &self,
+        workspace_id: WorkspaceId,
+        watch_state: &mut WorkspaceWatchState,
+        git_refresh_tasks: &mut JoinSet<GitRefreshCompleted>,
+    ) {
+        let Some(active) = watch_state.watchers.get_mut(&workspace_id) else {
+            return;
+        };
+        if active.git_refresh_in_flight {
+            active.git_refresh_dirty = true;
+        } else {
+            active.git_refresh_in_flight = true;
+            active.git_refresh_dirty = false;
+            let canonical_path = active.canonical_path.clone();
+            self.spawn_git_summary_refresh(workspace_id, canonical_path, git_refresh_tasks);
         }
     }
 
@@ -2716,15 +2798,44 @@ impl DaemonServer {
         let git_env = self.options.git_env.clone();
         let git_timeout = self.options.git_command_timeout;
         git_refresh_tasks.spawn(async move {
-            let (git_context, git_summary) =
+            let outcome =
                 compute_workspace_git_summary_and_context(&canonical_path, &git_env, git_timeout)
                     .await;
             GitRefreshCompleted {
                 workspace_id,
-                git_context,
-                git_summary,
+                outcome,
             }
         });
+    }
+
+    fn handle_watch_sync_completed(
+        &self,
+        completed: WatchSyncCompleted,
+        watch_state: &mut WorkspaceWatchState,
+        git_refresh_tasks: &mut JoinSet<GitRefreshCompleted>,
+    ) {
+        let workspace_id = completed.workspace_id;
+        let should_resync = match watch_state.watchers.get_mut(&workspace_id) {
+            Some(active) => {
+                active.has_external_watches =
+                    !compute_external_git_watch_specs(active.coalescer.targets()).is_empty();
+                active.watch_sync_in_flight = false;
+                let dirty = active.watch_sync_dirty;
+                active.watch_sync_dirty = false;
+                dirty
+            },
+            None => return,
+        };
+
+        if should_resync {
+            watch_state.schedule_external_watch_sync(workspace_id);
+        }
+        // If any external watch (for example a restored `refs/` directory) was newly attached,
+        // schedule a follow-up `git_summary` check so ref updates written during restoration are
+        // never missed.
+        if completed.restored_watches {
+            self.schedule_git_summary_refresh(workspace_id, watch_state, git_refresh_tasks);
+        }
     }
 
     fn handle_git_refresh_completed(
@@ -2736,20 +2847,64 @@ impl DaemonServer {
         git_refresh_tasks: &mut JoinSet<GitRefreshCompleted>,
     ) {
         let workspace_id = completed.workspace_id;
-        let Some(active) = watch_state.watchers.get_mut(&workspace_id) else {
+        if !watch_state.watchers.contains_key(&workspace_id) {
             // Workspace was closed while the refresh was in flight.
             return;
-        };
-
-        let new_targets =
-            watch_targets_from_git_context(&active.canonical_path, completed.git_context.as_ref());
-        if new_targets != *active.coalescer.targets() {
-            active.coalescer.set_targets(new_targets.clone());
-            if let Some(watcher) = active.watcher.as_mut() {
-                watcher.sync_external_git_watches(&new_targets);
-            }
         }
 
+        match completed.outcome {
+            GitSummaryProbeOutcome::ProbeFailed => {
+                // Transient `git` failure (for example timeout): preserve the last known
+                // `git_summary`, existing watch targets, and working external watches untouched.
+                tracing::debug!(
+                    %workspace_id,
+                    "preserving existing git_summary and external watches after failed Git probe"
+                );
+            },
+            GitSummaryProbeOutcome::NotAGitRepo => {
+                if let Some(active) = watch_state.watchers.get_mut(&workspace_id) {
+                    let new_targets = watch_targets_from_git_context(&active.canonical_path, None);
+                    if new_targets != *active.coalescer.targets() {
+                        active.coalescer.set_targets(new_targets);
+                    }
+                }
+                watch_state.schedule_external_watch_sync(workspace_id);
+                self.apply_refreshed_git_summary(workspace_id, None, clients, tabs);
+            },
+            GitSummaryProbeOutcome::GitRepo { context, summary } => {
+                if let Some(active) = watch_state.watchers.get_mut(&workspace_id) {
+                    let new_targets =
+                        watch_targets_from_git_context(&active.canonical_path, Some(&context));
+                    if new_targets != *active.coalescer.targets() {
+                        active.coalescer.set_targets(new_targets);
+                    }
+                }
+                // Always schedule blocking external watch verification for workspaces with external
+                // Git dirs so restored or inode-replaced `refs/` / `info/` directories are
+                // re-watched even when `git_dir` path strings themselves did not change.
+                watch_state.schedule_external_watch_sync(workspace_id);
+                self.apply_refreshed_git_summary(workspace_id, Some(summary), clients, tabs);
+            },
+        }
+
+        if let Some(active) = watch_state.watchers.get_mut(&workspace_id) {
+            if active.git_refresh_dirty {
+                active.git_refresh_dirty = false;
+                let canonical_path = active.canonical_path.clone();
+                self.spawn_git_summary_refresh(workspace_id, canonical_path, git_refresh_tasks);
+            } else {
+                active.git_refresh_in_flight = false;
+            }
+        }
+    }
+
+    fn apply_refreshed_git_summary(
+        &mut self,
+        workspace_id: WorkspaceId,
+        new_summary: Option<WorkspaceGitSummary>,
+        clients: &mut HashMap<ClientId, ClientEntry>,
+        tabs: &mut HashMap<TabId, TerminalTabPhase>,
+    ) {
         // Preserve `sub_path`, `created_at_utc`, and `updated_at_utc` verbatim; emit
         // `WorkspaceUpserted` strictly when `git_summary` changed.
         let updated_workspace = self
@@ -2759,25 +2914,17 @@ impl DaemonServer {
             .iter()
             .find(|ws| ws.workspace_id == workspace_id)
             .and_then(|ws| {
-                if ws.git_summary == completed.git_summary {
+                if ws.git_summary == new_summary {
                     None
                 } else {
                     let mut cloned = ws.clone();
-                    cloned.git_summary = completed.git_summary;
+                    cloned.git_summary = new_summary;
                     Some(cloned)
                 }
             });
 
         if let Some(workspace) = updated_workspace {
             self.emit_in_memory_event(clients, tabs, DaemonEvent::WorkspaceUpserted { workspace });
-        }
-
-        if active.git_refresh_dirty {
-            active.git_refresh_dirty = false;
-            let canonical_path = active.canonical_path.clone();
-            self.spawn_git_summary_refresh(workspace_id, canonical_path, git_refresh_tasks);
-        } else {
-            active.git_refresh_in_flight = false;
         }
     }
 
@@ -2821,31 +2968,42 @@ impl DaemonServer {
                     result.map(ResponseBody::WorkspacePathMatches),
                 );
             },
-            AsyncRpcOutcome::CreateWorkspace { sub_path, result } => match result {
-                Ok(mut prepared) => {
-                    match commit_create_workspace_with_id(
-                        &mut self.store,
-                        &mut self.sequenced_snapshot,
-                        prepared.workspace_id,
-                        &sub_path,
-                        &prepared.canonical_path,
-                        prepared.git_summary.clone(),
-                    ) {
-                        Ok((body, (seq, event))) => {
-                            watch_state
-                                .insert_prepared(*prepared, self.options.watch_coalescer_config);
-                            self.broadcast_event(clients, tabs, seq, event);
-                            send_response(clients, tabs, client_id, request_id, Ok(body));
-                        },
-                        Err(rpc_err) => {
-                            watch_state.discard_watcher(prepared.watcher.take());
-                            send_response(clients, tabs, client_id, request_id, Err(rpc_err));
-                        },
-                    }
-                },
-                Err(rpc_err) => {
-                    send_response(clients, tabs, client_id, request_id, Err(rpc_err));
-                },
+            AsyncRpcOutcome::CreateWorkspace {
+                workspace_id,
+                sub_path,
+                result,
+            } => {
+                let early_events = watch_state.take_pending_create(workspace_id);
+                match result {
+                    Ok(mut prepared) => {
+                        match commit_create_workspace_with_id(
+                            &mut self.store,
+                            &mut self.sequenced_snapshot,
+                            prepared.workspace_id,
+                            &sub_path,
+                            &prepared.canonical_path,
+                            prepared.git_summary.clone(),
+                        ) {
+                            Ok((body, (seq, event))) => {
+                                watch_state.insert_prepared(
+                                    *prepared,
+                                    self.options.watch_coalescer_config,
+                                    early_events,
+                                    Instant::now(),
+                                );
+                                self.broadcast_event(clients, tabs, seq, event);
+                                send_response(clients, tabs, client_id, request_id, Ok(body));
+                            },
+                            Err(rpc_err) => {
+                                watch_state.discard_watcher(prepared.watcher.take());
+                                send_response(clients, tabs, client_id, request_id, Err(rpc_err));
+                            },
+                        }
+                    },
+                    Err(rpc_err) => {
+                        send_response(clients, tabs, client_id, request_id, Err(rpc_err));
+                    },
+                }
             },
             AsyncRpcOutcome::ListHarnesses { harnesses } => {
                 send_response(
@@ -3247,6 +3405,61 @@ async fn run_tcp_accept_loop(
     }
 }
 
+/// Arms the workspace's OS watcher **before** computing its initial offline `git_summary`, so no
+/// filesystem or Git mutation can slip between the initial summary snapshot and watcher startup.
+async fn prepare_workspace_watch(
+    workspace_id: WorkspaceId,
+    canonical_path: CanonicalWorkspacePath,
+    git_env: &GitEnv,
+    git_timeout: Duration,
+    watch_tx: mpsc::Sender<WorkspaceWatchSignal>,
+) -> PreparedWorkspaceWatch {
+    let initial_ctx = probe_git_context(&canonical_path, git_env, git_timeout)
+        .await
+        .ok()
+        .flatten();
+    let mut targets = watch_targets_from_git_context(&canonical_path, initial_ctx.as_ref());
+    let targets_for_watch = targets.clone();
+    let watcher = tokio::task::spawn_blocking(move || {
+        WorkspaceWatcherHandle::start(workspace_id, &targets_for_watch, watch_tx)
+    })
+    .await
+    .ok();
+
+    let git_summary = match compute_workspace_git_summary_and_context(
+        &canonical_path,
+        git_env,
+        git_timeout,
+    )
+    .await
+    {
+        GitSummaryProbeOutcome::GitRepo { context, summary } => {
+            let final_targets = watch_targets_from_git_context(&canonical_path, Some(&context));
+            if final_targets != targets {
+                targets = final_targets.clone();
+                if let Some(handle) = watcher.clone()
+                    && let Err(err) = tokio::task::spawn_blocking(move || {
+                        handle.sync_external_git_watches(&final_targets)
+                    })
+                    .await
+                {
+                    tracing::debug!(%err, "failed to sync external git watches during prepare");
+                }
+            }
+            Some(summary)
+        },
+        GitSummaryProbeOutcome::NotAGitRepo | GitSummaryProbeOutcome::ProbeFailed => None,
+    };
+
+    PreparedWorkspaceWatch {
+        workspace_id,
+        canonical_path,
+        targets,
+        watcher,
+        git_summary,
+    }
+}
+
 async fn drain_join_set<T: 'static>(set: &mut JoinSet<T>, timeout: Duration) {
     let drain_res = tokio::time::timeout(timeout, async {
         while let Some(res) = set.join_next().await {
@@ -3285,4 +3498,209 @@ pub fn run_serve_cli() -> Result<(), DaemonError> {
     // indefinitely after `SIGINT` / `SIGTERM`.
     runtime.shutdown_timeout(SHUTDOWN_TASK_DRAIN_TIMEOUT);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            config::{HarnessesConfig, ListenConfig},
+            watch_coalescer::RawWatchEventKind,
+        },
+        atc_protocol::{MachineName, RelFilePath},
+        std::sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static SERVE_UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn watch_state_buffers_and_replays_early_events_for_pending_create_workspace()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (tx, _rx) = mpsc::channel(16);
+        let mut state = WorkspaceWatchState::new(tx);
+        let ws_id = WorkspaceId::from_bytes([0x44; 16]);
+        let unknown_id = WorkspaceId::from_bytes([0x55; 16]);
+        let root = PathBuf::from("/tmp/fake-early-ws");
+        let git_dir = root.join(".git");
+        let now = Instant::now();
+
+        state.register_pending_create(ws_id);
+        // Signal for pending create is buffered; signal for unknown workspace is ignored.
+        state.ingest_signal(
+            WorkspaceWatchSignal {
+                workspace_id: ws_id,
+                event: RawWatchEvent::Paths {
+                    kind: RawWatchEventKind::Mutation,
+                    paths: vec![root.join("early.rs"), git_dir.join("HEAD")],
+                    need_rescan: false,
+                },
+            },
+            now,
+        );
+        state.ingest_signal(
+            WorkspaceWatchSignal {
+                workspace_id: unknown_id,
+                event: RawWatchEvent::Overflow,
+            },
+            now,
+        );
+
+        let early = state.take_pending_create(ws_id);
+        assert_eq!(early.len(), 1);
+        assert!(state.pending_creates.is_empty());
+
+        let targets = WatchTargets::new(root.clone(), Some(git_dir.clone()), Some(git_dir));
+        let prepared = PreparedWorkspaceWatch {
+            workspace_id: ws_id,
+            canonical_path: CanonicalWorkspacePath::try_new("/tmp/fake-early-ws")?,
+            targets,
+            watcher: None,
+            git_summary: None,
+        };
+        state.insert_prepared(prepared, WatchCoalescerConfig::default(), early, now);
+
+        let active = state
+            .watchers
+            .get_mut(&ws_id)
+            .ok_or("expected installed workspace watch")?;
+        let batch = active
+            .coalescer
+            .flush_if_ready(now + Duration::from_millis(100))
+            .ok_or("expected replayed early batch to flush")?;
+        assert_eq!(batch.changed_paths, vec![RelFilePath::try_new("early.rs")?]);
+        assert!(batch.git_changed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_git_probe_preserves_existing_git_summary_and_external_watch_targets()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let id = SERVE_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!(
+            "/tmp/atc-probe-preserve-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo_sub = home.join("mono/sub");
+        let ext_git = home.join("mono/.git");
+        fs::create_dir_all(&repo_sub)?;
+        fs::create_dir_all(ext_git.join("refs/heads"))?;
+
+        let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+        let cfg = AtcdConfig {
+            machine_name: MachineName::try_new("probe-preserve")?,
+            listen: ListenConfig {
+                unix_socket: true,
+                tcp: None,
+            },
+            harnesses: HarnessesConfig::default(),
+        };
+        let opts = ServeOptions {
+            boot_id_override: Some(BootId::try_new("boot-preserve-1")?),
+            ..ServeOptions::default()
+        };
+        let mut server = DaemonServer::bind(paths, cfg, opts)?;
+
+        let ws_id = WorkspaceId::from_bytes([0x66; 16]);
+        let canon =
+            CanonicalWorkspacePath::try_new(fs::canonicalize(&repo_sub)?.to_str().ok_or("utf8")?)?;
+        let ext_git_canon = fs::canonicalize(&ext_git)?;
+        let initial_summary = Some(WorkspaceGitSummary {
+            head_branch: Some("main".to_owned()),
+            ahead_of_default: Some(2),
+            behind_default: Some(0),
+        });
+        let _ = commit_create_workspace_with_id(
+            &mut server.store,
+            &mut server.sequenced_snapshot,
+            ws_id,
+            &HomeSubPath::try_new("mono/sub")?,
+            &canon,
+            initial_summary.clone(),
+        )
+        .map_err(|err| format!("commit workspace failed: {err:?}"))?;
+
+        let (tx, _rx) = mpsc::channel(16);
+        let mut watch_state = WorkspaceWatchState::new(tx);
+        let initial_targets = WatchTargets::new(
+            canon.as_path().to_path_buf(),
+            Some(ext_git_canon.clone()),
+            Some(ext_git_canon),
+        );
+        watch_state.insert_prepared(
+            PreparedWorkspaceWatch {
+                workspace_id: ws_id,
+                canonical_path: canon,
+                targets: initial_targets.clone(),
+                watcher: None,
+                git_summary: initial_summary.clone(),
+            },
+            WatchCoalescerConfig::default(),
+            Vec::new(),
+            Instant::now(),
+        );
+        let mut clients = HashMap::new();
+        let mut tabs = HashMap::new();
+        let mut git_refresh_tasks = JoinSet::new();
+
+        // A transient `ProbeFailed` completion MUST keep `git_summary` and external watch targets
+        // intact (never clearing `git_summary` or removing external watches).
+        server.handle_git_refresh_completed(
+            GitRefreshCompleted {
+                workspace_id: ws_id,
+                outcome: GitSummaryProbeOutcome::ProbeFailed,
+            },
+            &mut watch_state,
+            &mut clients,
+            &mut tabs,
+            &mut git_refresh_tasks,
+        );
+
+        let ws_record = server
+            .sequenced_snapshot
+            .snapshot()
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == ws_id)
+            .ok_or("missing workspace record")?;
+        assert_eq!(ws_record.git_summary, initial_summary);
+        let active = watch_state
+            .watchers
+            .get(&ws_id)
+            .ok_or("missing active watch")?;
+        assert_eq!(active.coalescer.targets(), &initial_targets);
+        assert!(active.has_external_watches);
+
+        // By contrast, a confirmed `NotAGitRepo` clears `git_summary` and external watch targets.
+        server.handle_git_refresh_completed(
+            GitRefreshCompleted {
+                workspace_id: ws_id,
+                outcome: GitSummaryProbeOutcome::NotAGitRepo,
+            },
+            &mut watch_state,
+            &mut clients,
+            &mut tabs,
+            &mut git_refresh_tasks,
+        );
+        let ws_record_after = server
+            .sequenced_snapshot
+            .snapshot()
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == ws_id)
+            .ok_or("missing workspace record")?;
+        assert_eq!(ws_record_after.git_summary, None);
+        let active_after = watch_state
+            .watchers
+            .get(&ws_id)
+            .ok_or("missing active watch")?;
+        assert_eq!(active_after.coalescer.targets().git_dir, None);
+        assert_eq!(active_after.coalescer.targets().git_common_dir, None);
+
+        drop(server);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }
