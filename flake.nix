@@ -63,17 +63,41 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          linuxGuiLibs = [
+            pkgs.fontconfig
+            pkgs.freetype
+            pkgs.libglvnd
+            pkgs.libx11
+            pkgs.libxcb
+            pkgs.libxcursor
+            pkgs.libxi
+            pkgs.libxkbcommon
+            pkgs.libxrandr
+            pkgs.vulkan-loader
+            pkgs.wayland
+          ];
         in
         {
           default = pkgs.mkShell {
-            packages = tools.lib.packages pkgs ++ [
-              (pkgs.rustfmt.override { asNightly = true; })
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.git
-              pkgs.rustc
-              pkgs.svgo
-            ];
+            nativeBuildInputs =
+              tools.lib.packages pkgs
+              ++ [
+                (pkgs.rustfmt.override { asNightly = true; })
+                pkgs.cargo
+                pkgs.clippy
+                pkgs.git
+                pkgs.rustc
+                pkgs.svgo
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.pkg-config
+              ];
+
+            buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxGuiLibs;
+
+            shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath linuxGuiLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            '';
           };
         }
       );
