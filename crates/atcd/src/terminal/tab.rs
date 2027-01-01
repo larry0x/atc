@@ -2,6 +2,10 @@ use {
     crate::{
         client_conn::ClientId,
         error::DaemonError,
+        holder_lifecycle::{
+            is_confirmed_dead_connect_error, is_pid_confirmed_dead, remove_dir_all_if_not_symlink,
+            remove_file_if_not_symlink, send_signal_ignore_esrch,
+        },
         paths::AtcdPaths,
         store::{HolderPid, PersistedTab},
         terminal::{
@@ -16,13 +20,12 @@ use {
     core::time::Duration,
     nix::{
         errno::Errno,
-        sys::signal::{Signal, kill, killpg},
+        sys::signal::{Signal, killpg},
         unistd::Pid,
     },
     std::{
         collections::{HashMap, HashSet, VecDeque},
         fs,
-        io::ErrorKind,
         path::{Path, PathBuf},
         time::Instant,
     },
@@ -1414,140 +1417,9 @@ async fn wait_for_holder_exit(
     }
 }
 
-fn send_signal_ignore_esrch(pid: HolderPid, signal: Signal) {
-    if let Err(err) = kill(Pid::from_raw(pid.as_raw()), signal)
-        && err != Errno::ESRCH
-    {
-        tracing::debug!(pid = pid.as_raw(), ?signal, %err, "signal to pty-holder failed");
-    }
-}
-
-/// Returns `true` strictly when a non-blocking `UnixStream::connect` failed with `ENOENT` or
-/// `ECONNREFUSED`, proving no live `pty-holder` listener is bound to `holders/<tab_id>.sock`.
-pub fn is_confirmed_dead_connect_error(err: &DaemonError) -> bool {
-    match err {
-        DaemonError::PathIo { source, .. } | DaemonError::Io { source, .. } => {
-            matches!(
-                source.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            )
-        },
-        _ => false,
-    }
-}
-
-/// Returns `true` strictly when OS process inspection proves `pid` has exited (`ESRCH`, or Linux
-/// `/proc/<pid>/stat` state `'Z'`/`'X'`/`'x'`). Never treats `SIGSTOP` (`'T'`/`'t'`) as dead.
-pub fn is_pid_confirmed_dead(pid: HolderPid) -> bool {
-    match kill(Pid::from_raw(pid.as_raw()), None) {
-        Err(Errno::ESRCH) => true,
-        Err(_) => false,
-        Ok(()) => is_proc_zombie_or_dead(pid.as_raw()),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_proc_zombie_or_dead(pid: i32) -> bool {
-    let path = format!("/proc/{pid}/stat");
-    match fs::read_to_string(path) {
-        Ok(contents) => parse_linux_proc_stat_state(&contents)
-            .is_some_and(|state| matches!(state, 'Z' | 'X' | 'x')),
-        Err(err) => err.kind() == ErrorKind::NotFound,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-const fn is_proc_zombie_or_dead(_pid: i32) -> bool {
-    false
-}
-
-/// Pure parser extracting the single-character process state from Linux `/proc/<pid>/stat`
-/// (tolerating arbitrary spaces or `')'` characters inside the parenthesized `comm` field).
-pub fn parse_linux_proc_stat_state(stat_line: &str) -> Option<char> {
-    let close_paren = stat_line.rfind(')')?;
-    stat_line[close_paren + 1..].trim_start().chars().next()
-}
-
-fn remove_file_if_not_symlink(path: &Path) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            tracing::warn!(path = %path.display(), "refusing to unlink symlink during tab cleanup");
-        },
-        Ok(_) => {
-            if let Err(err) = fs::remove_file(path)
-                && err.kind() != ErrorKind::NotFound
-            {
-                tracing::debug!(path = %path.display(), %err, "failed to remove tab artifact file");
-            }
-        },
-        Err(_) => {},
-    }
-}
-
-fn remove_dir_all_if_not_symlink(path: &Path) {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            tracing::warn!(path = %path.display(), "refusing to remove symlink directory during tab cleanup");
-        },
-        Ok(meta) if meta.file_type().is_dir() => {
-            if let Err(err) = fs::remove_dir_all(path)
-                && err.kind() != ErrorKind::NotFound
-            {
-                tracing::debug!(path = %path.display(), %err, "failed to remove tab scrollback directory");
-            }
-        },
-        _ => {},
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_linux_proc_stat_handles_stopped_zombie_and_parens_in_comm() {
-        assert_eq!(
-            parse_linux_proc_stat_state("1234 (atcd) T 1 1234 1234 0 -1"),
-            Some('T')
-        );
-        assert_eq!(
-            parse_linux_proc_stat_state("1234 (atcd (worker) 1) Z 1 1234 1234 0 -1"),
-            Some('Z')
-        );
-        assert_eq!(
-            parse_linux_proc_stat_state("1234 (atcd) S 1 1234 1234 0 -1"),
-            Some('S')
-        );
-        assert_eq!(parse_linux_proc_stat_state("malformed"), None);
-    }
-
-    #[test]
-    fn confirmed_dead_connect_error_classifies_enoent_and_econnrefused_only() {
-        let enoent = DaemonError::PathIo {
-            context: "connect",
-            path: PathBuf::from("/tmp/missing.sock"),
-            source: std::io::Error::new(ErrorKind::NotFound, "not found"),
-        };
-        let refused = DaemonError::PathIo {
-            context: "connect",
-            path: PathBuf::from("/tmp/dead.sock"),
-            source: std::io::Error::new(ErrorKind::ConnectionRefused, "refused"),
-        };
-        let would_block = DaemonError::PathIo {
-            context: "connect",
-            path: PathBuf::from("/tmp/paused.sock"),
-            source: std::io::Error::new(ErrorKind::WouldBlock, "would block"),
-        };
-        let timed_out = DaemonError::Io {
-            context: "connect",
-            source: std::io::Error::new(ErrorKind::TimedOut, "timed out"),
-        };
-
-        assert!(is_confirmed_dead_connect_error(&enoent));
-        assert!(is_confirmed_dead_connect_error(&refused));
-        assert!(!is_confirmed_dead_connect_error(&would_block));
-        assert!(!is_confirmed_dead_connect_error(&timed_out));
-    }
 
     #[test]
     fn input_frame_accounting_tracks_partial_and_multi_frame_grants() {

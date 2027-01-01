@@ -1014,7 +1014,7 @@ async fn wait_until_pid_stopped(pid: i32, timeout: Duration) -> bool {
     let stat_path = format!("/proc/{pid}/stat");
     while Instant::now() < deadline {
         if let Ok(contents) = fs::read_to_string(&stat_path)
-            && atcd::terminal::tab::parse_linux_proc_stat_state(&contents)
+            && atcd::holder_lifecycle::parse_linux_proc_stat_state(&contents)
                 .is_some_and(|state| matches!(state, 'T' | 't'))
         {
             return true;
