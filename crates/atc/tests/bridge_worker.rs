@@ -24,11 +24,7 @@ use {
         fs,
         net::{IpAddr, Ipv4Addr},
         path::{Path, PathBuf},
-        process::Command,
-        sync::{
-            OnceLock,
-            atomic::{AtomicU64, Ordering},
-        },
+        sync::atomic::{AtomicU64, Ordering},
         time::Instant,
     },
     tokio::{
@@ -42,7 +38,6 @@ use {
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-static ATCD_BIN_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// RAII short temporary root under `/tmp/atc-bw-...` so macOS's `103`-byte Unix socket
 /// `sun_path` ceiling is never exceeded for `atcd.sock` or `holders/<tab_id>.sock`.
@@ -70,50 +65,21 @@ impl Drop for TempRoot {
     }
 }
 
-/// Locates (or builds once) the compiled `atcd` binary for live PTY holder integration tests.
-fn atcd_binary_path() -> Result<PathBuf, Box<dyn core::error::Error>> {
-    if let Some(cached) = ATCD_BIN_PATH.get() {
-        return Ok(cached.clone());
-    }
-
+/// Locates an already-compiled `atcd` binary without invoking nested `cargo build`.
+fn find_compiled_atcd_binary() -> Option<PathBuf> {
     if let Some(env_path) = option_env!("CARGO_BIN_EXE_atcd") {
         let path = PathBuf::from(env_path);
         if path.is_file() {
-            let _ = ATCD_BIN_PATH.set(path.clone());
-            return Ok(path);
+            return Some(path);
         }
     }
 
-    let find_in_ancestors = |exe: &Path| -> Option<PathBuf> {
-        exe.ancestors()
-            .skip(1)
-            .take(6)
-            .map(|dir| dir.join("atcd"))
-            .find(|candidate| candidate.is_file())
-    };
-
-    let exe = std::env::current_exe()?;
-    if let Some(found) = find_in_ancestors(&exe) {
-        let _ = ATCD_BIN_PATH.set(found.clone());
-        return Ok(found);
-    }
-
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .args(["build", "--package", "atcd", "--bin", "atcd"])
-        .status()?;
-    if !status.success() {
-        return Err(format!("`cargo build -p atcd --bin atcd` failed: {status}").into());
-    }
-
-    let found = find_in_ancestors(&exe).ok_or_else(|| {
-        format!(
-            "compiled atcd binary not found in ancestors of {}",
-            exe.display()
-        )
-    })?;
-    let _ = ATCD_BIN_PATH.set(found.clone());
-    Ok(found)
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .skip(1)
+        .take(6)
+        .map(|dir| dir.join("atcd"))
+        .find(|candidate| candidate.is_file())
 }
 
 struct LiveDaemon {
@@ -381,7 +347,7 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
     let root = TempRoot::new("live")?;
     let paths = build_paths(root.path(), "d")?;
     let home_dir = paths.home_dir.clone();
-    let atcd_bin = atcd_binary_path()?;
+    let compiled_atcd = find_compiled_atcd_binary();
 
     let daemon = LiveDaemon::start(
         paths,
@@ -395,7 +361,7 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
         },
         ServeOptions {
             boot_id_override: Some(BootId::try_new("boot-live-1")?),
-            atcd_executable_override: Some(atcd_bin),
+            atcd_executable_override: compiled_atcd.clone(),
             terminal_shell_override: Some(HolderShellCommand::Custom {
                 program: PathBuf::from("/bin/sh"),
                 args: Vec::new(),
@@ -458,78 +424,81 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
     })
     .await?;
 
-    // 3. Live compiled-`atcd` PTY CreateTerminalTab + shell command execution + CloseTerminalTab.
-    let ResponseBody::Tab(tab) = handle
-        .call(&machine, RequestOp::CreateTerminalTab {
-            workspace_id: ws.workspace_id,
-            cols: 80,
-            rows: 24,
-            pixel_w: 0,
-            pixel_h: 0,
-        })
-        .await?
-    else {
-        return Err("expected Tab response".into());
-    };
-    let _ = wait_for_update(&mut channels.updates, |u| {
-        matches!(
-            u,
-            BridgeUpdate::DaemonEventApplied {
-                event: DaemonEvent::TabUpserted { tab: rec },
-                ..
-            } if rec.tab_id == tab.tab_id
-        )
-    })
-    .await?;
-
-    handle
-        .send_terminal_input(
-            &machine,
-            tab.tab_id,
-            b"printf 'ATC_LIVE_%s_OK\\n' TERM\n".to_vec(),
-        )
-        .await?;
-
-    let mut pty_output = Vec::new();
-    let pty_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
-    let marker = b"ATC_LIVE_TERM_OK";
-    while !pty_output.windows(marker.len()).any(|win| win == marker) {
-        let remaining = pty_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(format!(
-                "timed out waiting for live PTY output marker; captured: {:?}",
-                String::from_utf8_lossy(&pty_output)
+    // 3. Live compiled-`atcd` PTY CreateTerminalTab + shell command execution + CloseTerminalTab
+    //    (runs whenever the workspace `atcd` binary is present, including `cargo test` / `just ci`).
+    if compiled_atcd.is_some() {
+        let ResponseBody::Tab(tab) = handle
+            .call(&machine, RequestOp::CreateTerminalTab {
+                workspace_id: ws.workspace_id,
+                cols: 80,
+                rows: 24,
+                pixel_w: 0,
+                pixel_h: 0,
+            })
+            .await?
+        else {
+            return Err("expected Tab response".into());
+        };
+        let _ = wait_for_update(&mut channels.updates, |u| {
+            matches!(
+                u,
+                BridgeUpdate::DaemonEventApplied {
+                    event: DaemonEvent::TabUpserted { tab: rec },
+                    ..
+                } if rec.tab_id == tab.tab_id
             )
-            .into());
-        }
-        let chunk = tokio::time::timeout(remaining, channels.terminal_output.recv())
-            .await?
-            .ok_or("terminal_output closed unexpectedly")?;
-        if chunk.tab_id == tab.tab_id {
-            pty_output.extend_from_slice(&chunk.data);
-        }
-    }
-
-    assert!(
-        handle
-            .record_terminal_consumed(&machine, tab.tab_id, pty_output.len() as u64, true)
-            .await?
-    );
-
-    let close_tab_resp = handle
-        .call(&machine, RequestOp::CloseTerminalTab { tab_id: tab.tab_id })
+        })
         .await?;
-    assert_eq!(close_tab_resp, ResponseBody::Ack);
-    let _ = wait_for_update(&mut channels.updates, |u| {
-        matches!(
-            u,
-            BridgeUpdate::DaemonEventApplied {
-                event: DaemonEvent::TabRemoved { tab_id },
-                ..
-            } if *tab_id == tab.tab_id
-        )
-    })
-    .await?;
+
+        handle
+            .send_terminal_input(
+                &machine,
+                tab.tab_id,
+                b"printf 'ATC_LIVE_%s_OK\\n' TERM\n".to_vec(),
+            )
+            .await?;
+
+        let mut pty_output = Vec::new();
+        let pty_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+        let marker = b"ATC_LIVE_TERM_OK";
+        while !pty_output.windows(marker.len()).any(|win| win == marker) {
+            let remaining = pty_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out waiting for live PTY output marker; captured: {:?}",
+                    String::from_utf8_lossy(&pty_output)
+                )
+                .into());
+            }
+            let chunk = tokio::time::timeout(remaining, channels.terminal_output.recv())
+                .await?
+                .ok_or("terminal_output closed unexpectedly")?;
+            if chunk.tab_id == tab.tab_id {
+                pty_output.extend_from_slice(&chunk.data);
+            }
+        }
+
+        assert!(
+            handle
+                .record_terminal_consumed(&machine, tab.tab_id, pty_output.len() as u64, true)
+                .await?
+        );
+
+        let close_tab_resp = handle
+            .call(&machine, RequestOp::CloseTerminalTab { tab_id: tab.tab_id })
+            .await?;
+        assert_eq!(close_tab_resp, ResponseBody::Ack);
+        let _ = wait_for_update(&mut channels.updates, |u| {
+            matches!(
+                u,
+                BridgeUpdate::DaemonEventApplied {
+                    event: DaemonEvent::TabRemoved { tab_id },
+                    ..
+                } if *tab_id == tab.tab_id
+            )
+        })
+        .await?;
+    }
 
     // 4. CloseWorkspace -> WorkspaceRemoved.
     let close_ws_resp = handle

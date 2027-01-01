@@ -345,11 +345,20 @@ pub(super) async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 }
 
 /// Sleeps until `deadline` when `Some`, or pends indefinitely when `None`.
+///
+/// Loops until `Instant::now() >= target` so a slightly early Tokio timer-wheel wakeup can never
+/// cause `WorkerActor` to busy-spin on an unelapsed `std::time::Instant` deadline.
 pub(super) async fn sleep_until_optional_instant(deadline: Option<Instant>) {
     match deadline {
         Some(target) => {
             let target_tokio = tokio::time::Instant::from_std(target);
             tokio::time::sleep_until(target_tokio).await;
+            while let Some(remaining) = target.checked_duration_since(Instant::now()) {
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(remaining).await;
+            }
         },
         None => core::future::pending::<()>().await,
     }

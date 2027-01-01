@@ -455,6 +455,16 @@ pub struct BridgeHandle {
 }
 
 impl BridgeHandle {
+    async fn send_command(&self, cmd: WorkerCommand) -> Result<(), BridgeCallError> {
+        if *self.shutdown_tx.borrow() {
+            return Err(BridgeCallError::WorkerStopped);
+        }
+        self.cmd_tx
+            .send(cmd)
+            .await
+            .map_err(|_| BridgeCallError::WorkerStopped)
+    }
+
     /// Dispatches a correlated caller RPC request to `machine` and awaits its response directly.
     pub async fn call(
         &self,
@@ -462,14 +472,12 @@ impl BridgeHandle {
         op: RequestOp,
     ) -> Result<ResponseBody, BridgeCallError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(WorkerCommand::Call {
-                machine: machine.clone(),
-                op,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| BridgeCallError::WorkerStopped)?;
+        self.send_command(WorkerCommand::Call {
+            machine: machine.clone(),
+            op,
+            reply: reply_tx,
+        })
+        .await?;
         reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
     }
 
@@ -479,13 +487,11 @@ impl BridgeHandle {
     /// was already in flight.
     pub async fn request_resync(&self, machine: &MachineName) -> Result<bool, BridgeCallError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(WorkerCommand::RequestResync {
-                machine: machine.clone(),
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| BridgeCallError::WorkerStopped)?;
+        self.send_command(WorkerCommand::RequestResync {
+            machine: machine.clone(),
+            reply: reply_tx,
+        })
+        .await?;
         reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
     }
 
@@ -500,15 +506,13 @@ impl BridgeHandle {
         data: Vec<u8>,
     ) -> Result<(), BridgeCallError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(WorkerCommand::SendTerminalInput {
-                machine: machine.clone(),
-                tab_id,
-                data,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| BridgeCallError::WorkerStopped)?;
+        self.send_command(WorkerCommand::SendTerminalInput {
+            machine: machine.clone(),
+            tab_id,
+            data,
+            reply: reply_tx,
+        })
+        .await?;
         reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
     }
 
@@ -524,26 +528,22 @@ impl BridgeHandle {
         force_ack: bool,
     ) -> Result<bool, BridgeCallError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(WorkerCommand::RecordTerminalConsumed {
-                machine: machine.clone(),
-                tab_id,
-                consumed_offset,
-                force_ack,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| BridgeCallError::WorkerStopped)?;
+        self.send_command(WorkerCommand::RecordTerminalConsumed {
+            machine: machine.clone(),
+            tab_id,
+            consumed_offset,
+            force_ack,
+            reply: reply_tx,
+        })
+        .await?;
         reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
     }
 
     /// Captures a consistent point-in-time [`BridgeViewSnapshot`] across all configured machines.
     pub async fn snapshot_view(&self) -> Result<BridgeViewSnapshot, BridgeCallError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(WorkerCommand::SnapshotView { reply: reply_tx })
-            .await
-            .map_err(|_| BridgeCallError::WorkerStopped)?;
+        self.send_command(WorkerCommand::SnapshotView { reply: reply_tx })
+            .await?;
         reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)
     }
 

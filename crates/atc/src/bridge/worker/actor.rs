@@ -144,8 +144,10 @@ impl WorkerActor {
                     self.flush_pending_terminal_chunk(permit);
                 }
                 Some(join_res) = self.transport_tasks.join_next(), if !self.transport_tasks.is_empty() => {
-                    if let Err(err) = join_res {
-                        tracing::debug!(%err, "bridge transport task terminated abnormally");
+                    if let Err(err) = join_res
+                        && !err.is_cancelled()
+                    {
+                        tracing::warn!(%err, "bridge transport task panicked");
                     }
                 }
                 Some(event) = self.transport_rx.recv() => {
@@ -590,14 +592,18 @@ impl WorkerActor {
         }
 
         let handshake_deadline = Instant::now().checked_add(self.config.handshake_timeout);
-        self.transports
+        if let Some(prev) = self
+            .transports
             .insert(machine.clone(), ActiveTransport::Connected {
                 conn_id,
                 control_tx,
                 input_tx,
                 cancel_tx,
                 handshake_deadline,
-            });
+            })
+        {
+            prev.cancel();
+        }
     }
 
     fn send_client_frame(
@@ -775,6 +781,7 @@ impl WorkerActor {
             if let Some(entry) = self.pending_terminal_usage.get_mut(&chunk.machine) {
                 entry.bytes = next_bytes;
             }
+            self.notify_on_terminal_output();
             return;
         }
 
@@ -805,6 +812,7 @@ impl WorkerActor {
                 bytes: next_bytes,
             });
         self.pending_terminal.push_back(chunk);
+        self.notify_on_terminal_output();
     }
 
     fn flush_pending_terminal_chunk(
@@ -879,10 +887,16 @@ impl WorkerActor {
             transport.cancel();
         }
 
+        self.pending_terminal.clear();
+        self.pending_terminal_usage.clear();
+        self.dropped_updates = 0;
+
         let drain_result = tokio::time::timeout(SHUTDOWN_TRANSPORT_DRAIN_TIMEOUT, async {
             while let Some(res) = self.transport_tasks.join_next().await {
-                if let Err(err) = res {
-                    tracing::debug!(%err, "bridge transport task failed during shutdown");
+                if let Err(err) = res
+                    && !err.is_cancelled()
+                {
+                    tracing::warn!(%err, "bridge transport task panicked during shutdown");
                 }
             }
         })
