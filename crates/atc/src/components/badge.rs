@@ -8,7 +8,11 @@ use {
         typography::{FontRole, TypeScale, TypeWeight},
     },
     atc_protocol::{ActivityStatus, HarnessKind},
-    gpui::{App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div},
+    gpui::{
+        App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, TimedTransformation,
+        Transformation, Window, div,
+    },
+    std::time::Duration,
 };
 
 /// Semantic color tone for [`Pill`] (`UI/Pill` in `design/atc.fig`).
@@ -225,36 +229,45 @@ impl RenderOnce for CodeTag {
     }
 }
 
+/// Full clockwise revolution period for the spinning [`ActivityStatus::Working`] indicator.
+pub const WORKING_SPIN_PERIOD: Duration = Duration::from_secs(1);
+
 /// Pure visual specification for one [`ActivityStatus`] state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActivityStatusVisual {
     pub icon: IconName,
     pub color: ColorToken,
     pub label: &'static str,
+    pub spin_period: Option<Duration>,
 }
 
-/// Maps every [`ActivityStatus`] variant to its exact `design/atc.fig` icon, semantic color, and label.
+/// Maps every [`ActivityStatus`] variant to its exact `design/atc.fig` icon, semantic color,
+/// label, and optional continuous spin period.
 pub const fn activity_status_visual(status: ActivityStatus) -> ActivityStatusVisual {
     match status {
         ActivityStatus::Idle => ActivityStatusVisual {
             icon: IconName::StatusIdle,
             color: ColorToken::InkSubtle,
             label: "Idle",
+            spin_period: None,
         },
         ActivityStatus::Working => ActivityStatusVisual {
             icon: IconName::StatusWorking,
             color: ColorToken::Accent,
             label: "Working",
+            spin_period: Some(WORKING_SPIN_PERIOD),
         },
         ActivityStatus::Done => ActivityStatusVisual {
             icon: IconName::StatusDone,
             color: ColorToken::Success,
             label: "Done",
+            spin_period: None,
         },
         ActivityStatus::NeedsInput => ActivityStatusVisual {
             icon: IconName::StatusNeedsInput,
             color: ColorToken::Danger,
             label: "Needs input",
+            spin_period: None,
         },
     }
 }
@@ -288,6 +301,14 @@ impl RenderOnce for ActivityStatusIndicator {
         let visual = activity_status_visual(self.status);
         let color = theme.color(visual.color);
 
+        let mut icon = render_icon(visual.icon, color);
+        if let Some(period) = visual.spin_period {
+            icon = icon.with_timed_transformation(TimedTransformation::rotation(
+                period,
+                Transformation::default(),
+            ));
+        }
+
         let icon_slot = div()
             .w(LayoutMetric::StatusIconSlotW.px())
             .h(LayoutMetric::StatusIconSlotH.px())
@@ -295,7 +316,7 @@ impl RenderOnce for ActivityStatusIndicator {
             .flex()
             .items_center()
             .justify_center()
-            .child(render_icon(visual.icon, color));
+            .child(icon);
 
         if self.show_label {
             apply_text_style(
@@ -353,24 +374,30 @@ mod tests {
 
     #[test]
     fn activity_status_visuals_cover_all_four_protocol_states() {
+        assert!(!WORKING_SPIN_PERIOD.is_zero());
+
         let idle = activity_status_visual(ActivityStatus::Idle);
         assert_eq!(idle.icon, IconName::StatusIdle);
         assert_eq!(idle.color, ColorToken::InkSubtle);
         assert_eq!(idle.label, "Idle");
+        assert_eq!(idle.spin_period, None);
 
         let working = activity_status_visual(ActivityStatus::Working);
         assert_eq!(working.icon, IconName::StatusWorking);
         assert_eq!(working.color, ColorToken::Accent);
         assert_eq!(working.label, "Working");
+        assert_eq!(working.spin_period, Some(WORKING_SPIN_PERIOD));
 
         let done = activity_status_visual(ActivityStatus::Done);
         assert_eq!(done.icon, IconName::StatusDone);
         assert_eq!(done.color, ColorToken::Success);
         assert_eq!(done.label, "Done");
+        assert_eq!(done.spin_period, None);
 
         let needs_input = activity_status_visual(ActivityStatus::NeedsInput);
         assert_eq!(needs_input.icon, IconName::StatusNeedsInput);
         assert_eq!(needs_input.color, ColorToken::Danger);
         assert_eq!(needs_input.label, "Needs input");
+        assert_eq!(needs_input.spin_period, None);
     }
 }
