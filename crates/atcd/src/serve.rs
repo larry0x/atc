@@ -3710,10 +3710,11 @@ mod tests {
     #[tokio::test]
     async fn queued_external_watch_cleanup_runs_when_targets_clear_during_in_flight_sync()
     -> Result<(), Box<dyn core::error::Error>> {
-        let root = std::env::temp_dir().join(format!(
-            "atc-watch-cleanup-race-{}-{}",
-            std::process::id(),
-            current_utc_timestamp()?.as_str().replace([':', '.'], "-")
+        // Use a short `/tmp` root so Unix `sun_path` stays well under the 104-byte macOS limit.
+        let id = SERVE_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!(
+            "/tmp/atc-watch-cleanup-race-{}-{id}",
+            std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
         let home = root.join("home");
