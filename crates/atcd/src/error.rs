@@ -212,7 +212,7 @@ pub enum DaemonError {
         detail: String,
     },
 
-    #[error("pty-holder failed to start for tab '{tab_id}': {detail}")]
+    #[error("holder failed to start for tab '{tab_id}': {detail}")]
     HolderStartupFailed {
         tab_id: atc_protocol::TabId,
         detail: String,

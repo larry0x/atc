@@ -1,9 +1,14 @@
+pub use crate::holder_lifecycle::{AsyncHolderSpawnError, terminate_session_process_groups};
 use {
     crate::{
         cli::SPEC_JSON_FLAG,
         error::DaemonError,
         fd_util::{set_fd_cloexec, set_fd_nonblocking},
         holder_ipc::NonblockingFramedConn,
+        holder_lifecycle::{
+            EscalationStage, cleanup_bound_socket_if_same_inode, detach_stdio_to_dev_null,
+            escalate_session_process_groups,
+        },
         store::HolderPid,
         terminal::{
             flow::{
@@ -22,13 +27,12 @@ use {
         errno::Errno,
         poll::{PollFd, PollFlags, PollTimeout, poll},
         pty::{OpenptyResult, openpty},
-        sys::signal::{Signal, killpg},
-        unistd::{Pid, Uid, User, dup2_stderr, dup2_stdin, dup2_stdout, getsid, setsid, tcgetpgrp},
+        unistd::{Pid, Uid, User, getsid, setsid, tcgetpgrp},
     },
     rustix::{process::ioctl_tiocsctty, termios::tcsetwinsize},
     serde::{Deserialize, Serialize},
     std::{
-        fs::{self, OpenOptions},
+        fs,
         io::{BufRead, BufReader, ErrorKind, Write},
         os::{
             fd::{AsFd, OwnedFd},
@@ -56,7 +60,6 @@ pub const DEFAULT_SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 /// startup readiness JSON line before cancelling and reclaiming the child process.
 pub const DEFAULT_HOLDER_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 
-const SIGTERM_ESCALATION_WAIT: Duration = Duration::from_millis(250);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EVENT_LOOP_POLL_TIMEOUT_MS: u16 = 50;
 
@@ -191,16 +194,6 @@ pub struct AsyncSpawnedPtyHolder {
     pub holder_pid: HolderPid,
     pub shell_pid: Option<u32>,
     pub child: TokioChild,
-}
-
-/// Failure returned by [`spawn_pty_holder_async`] preserving ownership of any still-live spawned
-/// [`tokio::process::Child`] and its PID so the caller can resume, terminate, and reap it safely
-/// across readiness timeouts or daemon shutdown.
-#[derive(Debug)]
-pub struct AsyncHolderSpawnError {
-    pub error: DaemonError,
-    pub spawned_pid: Option<HolderPid>,
-    pub child: Option<TokioChild>,
 }
 
 /// Spawns a detached `atcd pty-holder` subprocess asynchronously via `tokio::process::Command`
@@ -602,29 +595,7 @@ fn write_readiness_line(msg: &StartupReadinessLine) -> Result<(), DaemonError> {
 
 fn write_readiness_and_detach_stdio(msg: &StartupReadinessLine) -> Result<(), DaemonError> {
     write_readiness_line(msg)?;
-
-    let dev_null = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/null")
-        .map_err(|source| DaemonError::PathIo {
-            context: "opening /dev/null to detach pty-holder stdio",
-            path: PathBuf::from("/dev/null"),
-            source,
-        })?;
-    dup2_stdin(&dev_null).map_err(|source| DaemonError::Nix {
-        context: "redirecting pty-holder stdin to /dev/null",
-        source,
-    })?;
-    dup2_stdout(&dev_null).map_err(|source| DaemonError::Nix {
-        context: "redirecting pty-holder stdout to /dev/null",
-        source,
-    })?;
-    dup2_stderr(&dev_null).map_err(|source| DaemonError::Nix {
-        context: "redirecting pty-holder stderr to /dev/null",
-        source,
-    })?;
-    Ok(())
+    detach_stdio_to_dev_null()
 }
 
 /// Explicit lifecycle states of the controller PTY descriptor inside `pty-holder`.
@@ -1274,118 +1245,6 @@ impl InitializedHolder {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EscalationStage {
-    Sighup,
-    Sigterm,
-    Sigkill,
-}
-
-/// Terminates every process group belonging to POSIX session `session_id` (plus any pre-collected
-/// `initial_pgids`), escalating `SIGHUP` + `SIGCONT`, `SIGTERM` + `SIGCONT`, and `SIGKILL`.
-///
-/// Used both by `pty-holder`'s graceful shutdown handler and by `atcd serve` as a session-wide
-/// fallback over `shell_pid` when a `pty-holder` cannot complete its own `Shutdown` handler.
-///
-/// Non-positive `session_id` values are ignored safely so `killpg(0, ...)` or `killpg(-1, ...)`
-/// can never be issued.
-pub fn terminate_session_process_groups(
-    session_id: Pid,
-    initial_pgids: &[Pid],
-    grace_timeout: Duration,
-) {
-    if session_id.as_raw() <= 0 {
-        return;
-    }
-    let _ = escalate_session_process_groups(session_id, initial_pgids, grace_timeout, || true);
-}
-
-fn escalate_session_process_groups(
-    session_id: Pid,
-    initial_pgids: &[Pid],
-    grace_timeout: Duration,
-    mut is_direct_child_reaped: impl FnMut() -> bool,
-) -> EscalationStage {
-    let mut target_pgids = Vec::with_capacity(initial_pgids.len().max(4));
-    if session_id.as_raw() > 0 {
-        target_pgids.push(session_id);
-    }
-    for &pgid in initial_pgids {
-        if pgid.as_raw() > 0 && !target_pgids.contains(&pgid) {
-            target_pgids.push(pgid);
-        }
-    }
-
-    // Stage 1: SIGHUP + SIGCONT (one session scan at entry, plus one confirmation scan on exit).
-    collect_session_process_groups(session_id, &mut target_pgids);
-    signal_process_groups(&target_pgids, Signal::SIGHUP);
-    signal_process_groups(&target_pgids, Signal::SIGCONT);
-
-    let sighup_deadline = Instant::now() + grace_timeout;
-    loop {
-        if is_direct_child_reaped() && all_process_groups_exited(&target_pgids) {
-            let prev_len = target_pgids.len();
-            collect_session_process_groups(session_id, &mut target_pgids);
-            if target_pgids.len() == prev_len && all_process_groups_exited(&target_pgids) {
-                return EscalationStage::Sighup;
-            }
-            signal_process_groups(&target_pgids[prev_len..], Signal::SIGHUP);
-            signal_process_groups(&target_pgids[prev_len..], Signal::SIGCONT);
-        }
-        if Instant::now() >= sighup_deadline {
-            break;
-        }
-        std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
-    }
-
-    // Stage 2: SIGTERM + SIGCONT (one session scan at entry, plus one confirmation scan on exit).
-    collect_session_process_groups(session_id, &mut target_pgids);
-    signal_process_groups(&target_pgids, Signal::SIGTERM);
-    signal_process_groups(&target_pgids, Signal::SIGCONT);
-
-    let sigterm_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
-    while Instant::now() < sigterm_deadline {
-        if is_direct_child_reaped() && all_process_groups_exited(&target_pgids) {
-            let prev_len = target_pgids.len();
-            collect_session_process_groups(session_id, &mut target_pgids);
-            if target_pgids.len() == prev_len && all_process_groups_exited(&target_pgids) {
-                return EscalationStage::Sigterm;
-            }
-            signal_process_groups(&target_pgids[prev_len..], Signal::SIGTERM);
-            signal_process_groups(&target_pgids[prev_len..], Signal::SIGCONT);
-        }
-        std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
-    }
-
-    // Stage 3: SIGKILL (one session scan at entry, cheap `killpg(..., None)` polling inside the
-    // 10-millisecond loop, and one final confirmation scan for any straggler process group).
-    collect_session_process_groups(session_id, &mut target_pgids);
-    signal_process_groups(&target_pgids, Signal::SIGKILL);
-
-    let sigkill_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
-    while Instant::now() < sigkill_deadline {
-        if is_direct_child_reaped() && all_process_groups_exited(&target_pgids) {
-            break;
-        }
-        signal_process_groups(&target_pgids, Signal::SIGKILL);
-        std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
-    }
-
-    let prev_len = target_pgids.len();
-    collect_session_process_groups(session_id, &mut target_pgids);
-    if target_pgids.len() > prev_len {
-        let newly_found = &target_pgids[prev_len..];
-        signal_process_groups(newly_found, Signal::SIGKILL);
-        let straggler_deadline = Instant::now() + SIGTERM_ESCALATION_WAIT;
-        while Instant::now() < straggler_deadline && !all_process_groups_exited(newly_found) {
-            signal_process_groups(newly_found, Signal::SIGKILL);
-            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
-        }
-    }
-
-    EscalationStage::Sigkill
-}
-
 impl Drop for InitializedHolder {
     fn drop(&mut self) {
         cleanup_bound_socket_if_same_inode(
@@ -1415,87 +1274,6 @@ fn build_child_trampoline_command(self_exe: &Path, child_exec_json: &str) -> Com
     cmd
 }
 
-fn is_process_group_alive(pgid: Pid) -> bool {
-    match killpg(pgid, None) {
-        Ok(()) | Err(Errno::EPERM) => true,
-        Err(Errno::ESRCH) | Err(_) => false,
-    }
-}
-
-fn all_process_groups_exited(pgids: &[Pid]) -> bool {
-    pgids.iter().all(|&pgid| !is_process_group_alive(pgid))
-}
-
-fn signal_process_groups(pgids: &[Pid], signal: Signal) {
-    for &pgid in pgids {
-        if is_process_group_alive(pgid)
-            && let Err(err) = killpg(pgid, signal)
-        {
-            tracing::debug!(pgid = pgid.as_raw(), ?signal, %err, "killpg delivery failed");
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn collect_session_process_groups(session_id: Pid, out: &mut Vec<Pid>) {
-    let target_sid = session_id.as_raw();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let stat_path = entry.path().join("stat");
-        let Ok(stat_text) = fs::read_to_string(stat_path) else {
-            continue;
-        };
-        let Some(rparen) = stat_text.rfind(')') else {
-            continue;
-        };
-        let fields: Vec<&str> = stat_text[rparen + 1..].split_whitespace().collect();
-        if fields.len() >= 4
-            && let (Ok(pgrp), Ok(sid)) = (fields[2].parse::<i32>(), fields[3].parse::<i32>())
-            && sid == target_sid
-            && pgrp > 0
-        {
-            let pgid = Pid::from_raw(pgrp);
-            if !out.contains(&pgid) {
-                out.push(pgid);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-const MACOS_PID_MAX: i32 = 99_999;
-
-#[cfg(target_os = "macos")]
-fn collect_session_process_groups(session_id: Pid, out: &mut Vec<Pid>) {
-    // macOS XNU (`bsd/sys/proc_internal.h`) bounds user PIDs to `1..=PID_MAX` (`99_999`), while
-    // `/bin/ps` is a setuid-root executable blocked inside macOS Seatbelt sandboxes. Probing
-    // `getsid(2)` + `getpgid(2)` discovers all foreground and background job-control groups in
-    // `session_id` under `#![forbid(unsafe_code)]`.
-    for raw_pid in 1..=MACOS_PID_MAX {
-        let pid = Pid::from_raw(raw_pid);
-        if getsid(Some(pid)) == Ok(session_id)
-            && let Ok(pgid) = nix::unistd::getpgid(Some(pid))
-            && pgid.as_raw() > 0
-            && !out.contains(&pgid)
-            && getsid(Some(pid)) == Ok(session_id)
-        {
-            out.push(pgid);
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn collect_session_process_groups(_session_id: Pid, _out: &mut Vec<Pid>) {}
-
 fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         code
@@ -1503,15 +1281,6 @@ fn exit_status_to_code(status: std::process::ExitStatus) -> i32 {
         -sig
     } else {
         -1
-    }
-}
-
-fn cleanup_bound_socket_if_same_inode(socket_path: &Path, expected_dev_ino: (u64, u64)) {
-    if let Ok(meta) = fs::symlink_metadata(socket_path)
-        && (meta.dev(), meta.ino()) == expected_dev_ino
-        && let Err(err) = fs::remove_file(socket_path)
-    {
-        tracing::debug!(%err, path = %socket_path.display(), "failed to unlink pty-holder socket");
     }
 }
 
