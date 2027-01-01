@@ -52,8 +52,9 @@ use {
         },
         workspace_ops::{match_workspace_paths, resolve_or_create_workspace_dir},
         workspace_watch::{
-            WATCH_EVENT_CHANNEL_CAPACITY, WorkspaceWatchSignal, WorkspaceWatcherHandle,
-            compute_external_git_watch_specs, watch_targets_from_git_context,
+            ExternalWatchSyncOutcome, WATCH_EVENT_CHANNEL_CAPACITY, WorkspaceWatchSignal,
+            WorkspaceWatcherHandle, compute_external_git_watch_specs,
+            watch_targets_from_git_context,
         },
     },
     atc_protocol::{
@@ -192,7 +193,7 @@ struct ActiveWorkspaceWatch {
 
 struct WatchSyncCompleted {
     workspace_id: WorkspaceId,
-    restored_watches: bool,
+    outcome: ExternalWatchSyncOutcome,
 }
 
 struct WorkspaceWatchState {
@@ -289,10 +290,10 @@ impl WorkspaceWatchState {
         active.watch_sync_in_flight = true;
         active.watch_sync_dirty = false;
         self.sync_tasks.spawn_blocking(move || {
-            let restored_watches = handle.sync_external_git_watches(&targets);
+            let outcome = handle.sync_external_git_watches(&targets);
             WatchSyncCompleted {
                 workspace_id,
-                restored_watches,
+                outcome,
             }
         });
     }
@@ -2817,8 +2818,10 @@ impl DaemonServer {
         let workspace_id = completed.workspace_id;
         let should_resync = match watch_state.watchers.get_mut(&workspace_id) {
             Some(active) => {
-                active.has_external_watches =
-                    !compute_external_git_watch_specs(active.coalescer.targets()).is_empty();
+                // Record whether the completed sync actually left external OS watches installed
+                // rather than inspecting newer `coalescer.targets()` that may have cleared while
+                // this worker was in flight, ensuring queued cleanup syncs unwatch old OS paths.
+                active.has_external_watches = completed.outcome.has_active_external_watches;
                 active.watch_sync_in_flight = false;
                 let dirty = active.watch_sync_dirty;
                 active.watch_sync_dirty = false;
@@ -2833,7 +2836,7 @@ impl DaemonServer {
         // If any external watch (for example a restored `refs/` directory) was newly attached,
         // schedule a follow-up `git_summary` check so ref updates written during restoration are
         // never missed.
-        if completed.restored_watches {
+        if completed.outcome.restored_watches {
             self.schedule_git_summary_refresh(workspace_id, watch_state, git_refresh_tasks);
         }
     }
@@ -3699,6 +3702,138 @@ mod tests {
         assert_eq!(active_after.coalescer.targets().git_dir, None);
         assert_eq!(active_after.coalescer.targets().git_common_dir, None);
 
+        drop(server);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_external_watch_cleanup_runs_when_targets_clear_during_in_flight_sync()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "atc-watch-cleanup-race-{}-{}",
+            std::process::id(),
+            current_utc_timestamp()?.as_str().replace([':', '.'], "-")
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo_sub = home.join("mono/sub");
+        let ext_git = home.join("mono/.git");
+        fs::create_dir_all(&repo_sub)?;
+        fs::create_dir_all(ext_git.join("refs/heads"))?;
+        fs::create_dir_all(ext_git.join("info"))?;
+
+        let paths = AtcdPaths::from_roots(home, root.join("cfg"), root.join("state"));
+        let cfg = AtcdConfig {
+            machine_name: MachineName::try_new("watch-cleanup-race")?,
+            listen: ListenConfig {
+                unix_socket: true,
+                tcp: None,
+            },
+            harnesses: HarnessesConfig::default(),
+        };
+        let opts = ServeOptions {
+            boot_id_override: Some(BootId::try_new("boot-cleanup-race-1")?),
+            ..ServeOptions::default()
+        };
+        let mut server = DaemonServer::bind(paths, cfg, opts)?;
+
+        let ws_id = WorkspaceId::from_bytes([0x77; 16]);
+        let canon =
+            CanonicalWorkspacePath::try_new(fs::canonicalize(&repo_sub)?.to_str().ok_or("utf8")?)?;
+        let ext_git_canon = fs::canonicalize(&ext_git)?;
+        let _ = commit_create_workspace_with_id(
+            &mut server.store,
+            &mut server.sequenced_snapshot,
+            ws_id,
+            &HomeSubPath::try_new("mono/sub")?,
+            &canon,
+            None,
+        )
+        .map_err(|err| format!("commit workspace failed: {err:?}"))?;
+
+        let (tx, _rx) = mpsc::channel(32);
+        let initial_targets = WatchTargets::new(
+            canon.as_path().to_path_buf(),
+            Some(ext_git_canon.clone()),
+            Some(ext_git_canon),
+        );
+        let handle = WorkspaceWatcherHandle::start(ws_id, &initial_targets, tx.clone());
+        let mut watch_state = WorkspaceWatchState::new(tx);
+        watch_state.insert_prepared(
+            PreparedWorkspaceWatch {
+                workspace_id: ws_id,
+                canonical_path: canon,
+                targets: initial_targets,
+                watcher: Some(handle.clone()),
+                git_summary: None,
+            },
+            WatchCoalescerConfig::default(),
+            Vec::new(),
+            Instant::now(),
+        );
+
+        // Simulate an in-flight external watch sync that had external OS watches active.
+        watch_state.schedule_external_watch_sync(ws_id);
+        let first_completed = watch_state
+            .sync_tasks
+            .join_next()
+            .await
+            .ok_or("expected initial sync task")??;
+        assert!(first_completed.outcome.has_active_external_watches);
+
+        // Before `first_completed` is delivered to the coordinator, the workspace stops being a
+        // Git repo (`NotAGitRepo`), clearing `coalescer.targets()` and queuing a dirty resync.
+        let mut clients = HashMap::new();
+        let mut tabs = HashMap::new();
+        let mut git_refresh_tasks = JoinSet::new();
+        server.handle_git_refresh_completed(
+            GitRefreshCompleted {
+                workspace_id: ws_id,
+                outcome: GitSummaryProbeOutcome::NotAGitRepo,
+            },
+            &mut watch_state,
+            &mut clients,
+            &mut tabs,
+            &mut git_refresh_tasks,
+        );
+        assert!(
+            watch_state
+                .watchers
+                .get(&ws_id)
+                .is_some_and(|w| w.watch_sync_in_flight && w.watch_sync_dirty)
+        );
+
+        // Deliver the earlier worker completion; it MUST keep `has_external_watches = true` from
+        // the worker's outcome and launch the queued cleanup sync to unwatch the old OS paths.
+        server.handle_watch_sync_completed(
+            first_completed,
+            &mut watch_state,
+            &mut git_refresh_tasks,
+        );
+        let cleanup_completed = watch_state
+            .sync_tasks
+            .join_next()
+            .await
+            .ok_or("expected queued cleanup sync task to be scheduled")??;
+        assert!(!cleanup_completed.outcome.has_active_external_watches);
+        assert!(!cleanup_completed.outcome.restored_watches);
+
+        server.handle_watch_sync_completed(
+            cleanup_completed,
+            &mut watch_state,
+            &mut git_refresh_tasks,
+        );
+        let active = watch_state
+            .watchers
+            .get(&ws_id)
+            .ok_or("missing active watch")?;
+        assert!(!active.has_external_watches);
+        assert!(!active.watch_sync_in_flight);
+        assert!(!active.watch_sync_dirty);
+        assert!(watch_state.sync_tasks.is_empty());
+
+        handle.close();
         drop(server);
         fs::remove_dir_all(&root)?;
         Ok(())

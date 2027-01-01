@@ -46,6 +46,15 @@ pub fn watch_targets_from_git_context(
     )
 }
 
+/// Outcome of synchronizing targeted external Git directory watches for one workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExternalWatchSyncOutcome {
+    /// `true` if at least one external watch was newly added or re-registered.
+    pub restored_watches: bool,
+    /// `true` if at least one external OS watch remains installed after synchronization.
+    pub has_active_external_watches: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WatchedExternalEntry {
     path: PathBuf,
@@ -90,12 +99,11 @@ impl WorkspaceWatcherHandle {
     /// Synchronizes targeted external Git directory watches (including detecting newly created,
     /// restored, inode-replaced, or OS-dropped `refs` / `info` subdirectories).
     ///
-    /// Must be called inside `tokio::task::spawn_blocking`. Returns `true` if at least one
-    /// external watch was newly added or re-registered.
-    pub fn sync_external_git_watches(&self, targets: &WatchTargets) -> bool {
+    /// Must be called inside `tokio::task::spawn_blocking`.
+    pub fn sync_external_git_watches(&self, targets: &WatchTargets) -> ExternalWatchSyncOutcome {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(watcher) = guard.as_mut() else {
-            return false;
+            return ExternalWatchSyncOutcome::default();
         };
         watcher.sync_external_git_watches(targets)
     }
@@ -207,11 +215,12 @@ impl WorkspaceWatcher {
     /// - newly created external Git directories (`refs`, `info`) that were absent during startup,
     /// - directories deleted and recreated with a new `(dev, ino)` inode, and
     /// - watches dropped by the OS backend (verified via `Watcher::watched_paths()`).
-    ///
-    /// Returns `true` if at least one external watch was newly registered or re-registered.
-    pub fn sync_external_git_watches(&mut self, targets: &WatchTargets) -> bool {
+    pub fn sync_external_git_watches(
+        &mut self,
+        targets: &WatchTargets,
+    ) -> ExternalWatchSyncOutcome {
         let Some(watcher) = self.watcher.as_mut() else {
-            return false;
+            return ExternalWatchSyncOutcome::default();
         };
 
         let desired = compute_external_git_watch_specs(targets);
@@ -320,7 +329,10 @@ impl WorkspaceWatcher {
         }
 
         self.watched_external_paths = active;
-        added_or_restored
+        ExternalWatchSyncOutcome {
+            restored_watches: added_or_restored,
+            has_active_external_watches: !self.watched_external_paths.is_empty(),
+        }
     }
 }
 
@@ -584,18 +596,24 @@ mod tests {
         let ws_id = WorkspaceId::from_bytes([0x22; 16]);
 
         let handle = WorkspaceWatcherHandle::start(ws_id, &targets, tx);
-        // Second immediate sync with unchanged inodes is a no-op.
-        assert!(!handle.sync_external_git_watches(&targets));
+        // Second immediate sync with unchanged inodes is a no-op with active external watches.
+        let noop = handle.sync_external_git_watches(&targets);
+        assert!(!noop.restored_watches);
+        assert!(noop.has_active_external_watches);
 
         // 1. Create previously missing `info/` directory -> sync attaches watch.
         fs::create_dir_all(ext_git_canon.join("info"))?;
-        assert!(handle.sync_external_git_watches(&targets));
+        let restored_info = handle.sync_external_git_watches(&targets);
+        assert!(restored_info.restored_watches);
+        assert!(restored_info.has_active_external_watches);
 
         // 2. Replace `refs/` with a fresh directory (new inode) -> sync detects inode change and
         //    re-attaches recursive watch so writes inside `refs/heads/main` deliver events.
         fs::remove_dir_all(ext_git_canon.join("refs"))?;
         fs::create_dir_all(ext_git_canon.join("refs/heads"))?;
-        assert!(handle.sync_external_git_watches(&targets));
+        let restored_refs = handle.sync_external_git_watches(&targets);
+        assert!(restored_refs.restored_watches);
+        assert!(restored_refs.has_active_external_watches);
 
         // Drain any setup signals, then write to both restored directories and verify live delivery.
         tokio::time::sleep(Duration::from_millis(150)).await;
