@@ -18,7 +18,7 @@ tracing       = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 
-# TODO(PR 5.4, 5.6): Remove this allow once `clap`, `gpui_platform`, `tokio`,
-# and `tracing` are consumed by `cli`, `catalog`, and `bridge/worker`.
+# TODO(PR 5.5, Phase 6): Remove this allow once `clap`, `gpui_platform`, `tokio`,
+# and `tracing` are consumed by `main`, `cli`, and `bridge/worker`.
 [lints.cargo]
 unused_dependencies = "allow"

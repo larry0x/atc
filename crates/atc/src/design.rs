@@ -6,6 +6,7 @@
 //! `gpui::px`, `gpui::rgb`, `gpui::rgba`, and `gpui::hsla` globally, and every
 //! token type exported here is a closed enum or sealed value struct.
 
+pub mod components;
 pub mod icons;
 pub mod theme;
 pub mod tokens;
