@@ -1,23 +1,24 @@
 use {
     crate::{
+        acp::flow::AcpHolderHello,
         config::HarnessesConfig,
         error::DaemonError,
         store::{
-            CanonicalWorkspacePath, HolderPid, StateStore, current_utc_timestamp,
+            AgentTabUpdate, CanonicalWorkspacePath, HolderPid, StateStore, current_utc_timestamp,
             generate_workspace_id,
         },
         terminal::flow::TerminalWindowSize,
     },
     atc_protocol::{
-        DaemonEvent, DiffSection, HomeSubPath, RelFilePath, RequestOp, ResponseBody, RpcError,
-        RpcErrorCode, SeqNo, SequencedSnapshot, Sha256Digest, TabId, WorkspaceGitSummary,
-        WorkspaceId,
+        AgentTabMeta, AgentUpdate, DaemonEvent, DiffSection, HarnessKind, HomeSubPath, PromptBlock,
+        RelFilePath, RequestOp, ResponseBody, RpcError, RpcErrorCode, SeqNo, SequencedSnapshot,
+        Sha256Digest, TabDetails, TabId, TabRecord, UtcTimestamp, WorkspaceGitSummary, WorkspaceId,
     },
     std::io::ErrorKind,
 };
 
 /// Classification of an incoming [`RequestOp`] deciding whether the coordinator handles it
-/// synchronously, spawns an asynchronous worker, or returns a deterministic stub [`RpcError`].
+/// synchronously, spawns an asynchronous worker, or returns an immediate validation [`RpcError`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestDispatch {
     GetSnapshot,
@@ -46,6 +47,23 @@ pub enum RequestDispatch {
         size: TerminalWindowSize,
     },
     AsyncCloseTerminalTab {
+        tab_id: TabId,
+    },
+    AsyncCreateAgentTab {
+        workspace_id: WorkspaceId,
+        harness: HarnessKind,
+    },
+    GetAgentTabState {
+        tab_id: TabId,
+    },
+    SendAgentPrompt {
+        tab_id: TabId,
+        blocks: Vec<PromptBlock>,
+    },
+    CancelAgentTurn {
+        tab_id: TabId,
+    },
+    AsyncCloseAgentTab {
         tab_id: TabId,
     },
     AsyncReadWorkspaceTree {
@@ -119,6 +137,31 @@ pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDi
             },
         },
         RequestOp::CloseTerminalTab { tab_id } => RequestDispatch::AsyncCloseTerminalTab { tab_id },
+        RequestOp::CreateAgentTab {
+            workspace_id,
+            harness,
+        } => {
+            if harnesses.executable_for(harness).is_none() {
+                RequestDispatch::ImmediateError(RpcError::new(
+                    RpcErrorCode::HarnessNotConfigured,
+                    &format!(
+                        "harness '{}' is not configured under [harnesses] in atcd.toml",
+                        harness.display_name()
+                    ),
+                ))
+            } else {
+                RequestDispatch::AsyncCreateAgentTab {
+                    workspace_id,
+                    harness,
+                }
+            }
+        },
+        RequestOp::GetAgentTabState { tab_id } => RequestDispatch::GetAgentTabState { tab_id },
+        RequestOp::SendAgentPrompt { tab_id, blocks } => {
+            RequestDispatch::SendAgentPrompt { tab_id, blocks }
+        },
+        RequestOp::CancelAgentTurn { tab_id } => RequestDispatch::CancelAgentTurn { tab_id },
+        RequestOp::CloseAgentTab { tab_id } => RequestDispatch::AsyncCloseAgentTab { tab_id },
         RequestOp::ReadWorkspaceTree { workspace_id } => {
             RequestDispatch::AsyncReadWorkspaceTree { workspace_id }
         },
@@ -152,54 +195,6 @@ pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDi
             section,
             rel_path,
         },
-        other => RequestDispatch::ImmediateError(stub_rpc_error(&other, harnesses)),
-    }
-}
-
-/// Returns a deterministic [`RpcError`] for operations not yet wired in the current phase.
-pub fn stub_rpc_error(op: &RequestOp, harnesses: &HarnessesConfig) -> RpcError {
-    match op {
-        RequestOp::CreateAgentTab { harness, .. } => {
-            if harnesses.executable_for(*harness).is_none() {
-                RpcError::new(
-                    RpcErrorCode::HarnessNotConfigured,
-                    &format!(
-                        "harness '{}' is not configured under [harnesses] in atcd.toml",
-                        harness.display_name()
-                    ),
-                )
-            } else {
-                RpcError::new(
-                    RpcErrorCode::IoError,
-                    "CreateAgentTab is not yet implemented (planned for Phase 4)",
-                )
-            }
-        },
-        RequestOp::GetAgentTabState { .. }
-        | RequestOp::SendAgentPrompt { .. }
-        | RequestOp::CancelAgentTurn { .. }
-        | RequestOp::CloseAgentTab { .. } => RpcError::new(
-            RpcErrorCode::IoError,
-            "ACP agent tab RPCs are not yet implemented (planned for Phase 4)",
-        ),
-        RequestOp::GetSnapshot
-        | RequestOp::MatchWorkspacePaths { .. }
-        | RequestOp::CreateWorkspace { .. }
-        | RequestOp::CloseWorkspace { .. }
-        | RequestOp::ListHarnesses
-        | RequestOp::CreateTerminalTab { .. }
-        | RequestOp::AttachTerminalTab { .. }
-        | RequestOp::DetachTerminalTab { .. }
-        | RequestOp::ResizeTerminalTab { .. }
-        | RequestOp::CloseTerminalTab { .. }
-        | RequestOp::ReadWorkspaceTree { .. }
-        | RequestOp::ReadFile { .. }
-        | RequestOp::WriteFile { .. }
-        | RequestOp::ReadGitChanges { .. }
-        | RequestOp::ReadGitDiff { .. } => RpcError::new(
-            RpcErrorCode::IoError,
-            "operation should be handled directly rather than stubbed",
-        ),
     }
 }
 
@@ -395,6 +390,287 @@ pub fn commit_remove_terminal_tab(
     sequenced: &mut SequencedSnapshot,
     tab_id: TabId,
 ) -> Result<(WorkspaceId, (SeqNo, DaemonEvent)), RpcError> {
+    commit_remove_tab(store, sequenced, tab_id)
+}
+
+/// Persists a newly spawned Agent tab (`title = "New agent"`, `ActivityStatus::Idle`,
+/// `prompt_count = 0`) and its event sequence in one atomic SQLite transaction, advances
+/// `sequenced` by `1`, and returns both [`ResponseBody::Tab`] and `(SeqNo, DaemonEvent)`.
+pub fn commit_create_agent_tab(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+    workspace_id: WorkspaceId,
+    harness: HarnessKind,
+    acp_session_id: Option<&str>,
+    holder_pid: Option<HolderPid>,
+) -> Result<(ResponseBody, (SeqNo, DaemonEvent)), RpcError> {
+    let next_seq = sequenced.seq().next().ok_or_else(|| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            "daemon event sequence counter overflowed",
+        )
+    })?;
+    let now = current_utc_timestamp().map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let persisted = store
+        .insert_agent_tab(
+            tab_id,
+            workspace_id,
+            harness,
+            acp_session_id,
+            holder_pid,
+            next_seq,
+            &now,
+        )
+        .map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let event = DaemonEvent::TabUpserted {
+        tab: persisted.record.clone(),
+    };
+    sequenced.apply(next_seq, &event).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("snapshot reducer error: {err}"),
+        )
+    })?;
+    Ok((ResponseBody::Tab(persisted.record), (next_seq, event)))
+}
+
+/// Applies a streamed [`AgentUpdate`] at the next monotonic sequence number and returns
+/// `(SeqNo, DaemonEvent::AgentUpdated)` for client broadcast.
+///
+/// Persists to SQLite via [`StateStore::update_agent_tab`] strictly on lifecycle and header
+/// transitions (`TurnStarted`, `TurnFinished`, `TitleChanged`, `StatusChanged`) to avoid SQLite
+/// write amplification on high-frequency streaming deltas (`ThoughtDelta`, `AssistantDelta`,
+/// `ToolCallUpserted`). If SQLite persistence fails, `sequenced` is left untouched.
+pub fn commit_agent_update(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+    updated_at_utc: UtcTimestamp,
+    update: AgentUpdate,
+) -> Result<(SeqNo, DaemonEvent), RpcError> {
+    let next_seq = sequenced.seq().next().ok_or_else(|| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            "daemon event sequence counter overflowed",
+        )
+    })?;
+    let should_persist = matches!(
+        update,
+        AgentUpdate::TurnStarted { .. }
+            | AgentUpdate::TurnFinished
+            | AgentUpdate::TitleChanged { .. }
+            | AgentUpdate::StatusChanged { .. }
+    );
+    let event = DaemonEvent::AgentUpdated {
+        tab_id,
+        updated_at_utc,
+        update,
+    };
+
+    if !should_persist {
+        sequenced.apply(next_seq, &event).map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::IoError,
+                &format!("snapshot reducer error: {err}"),
+            )
+        })?;
+        return Ok((next_seq, event));
+    }
+
+    let mut next_sequenced = sequenced.clone();
+    next_sequenced.apply(next_seq, &event).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("snapshot reducer error: {err}"),
+        )
+    })?;
+    let updated_tab = next_sequenced
+        .snapshot()
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .ok_or_else(|| {
+            RpcError::new(
+                RpcErrorCode::NotFound,
+                &format!("agent tab '{tab_id}' not found after reducer update"),
+            )
+        })?;
+    let TabDetails::Agent(meta) = &updated_tab.details else {
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("tab '{tab_id}' is not an Agent tab"),
+        ));
+    };
+
+    store
+        .update_agent_tab(tab_id, &AgentTabUpdate {
+            title: &updated_tab.title,
+            acp_session_id: meta.acp_session_id.as_deref(),
+            status: meta.status,
+            prompt_count: meta.prompt_count,
+            status_updated_seq: meta.status_updated_seq,
+            status_updated_at_utc: &meta.status_updated_at_utc,
+            updated_at_utc: &updated_tab.updated_at_utc,
+        })
+        .map_err(|err| map_daemon_error_to_rpc(&err))?;
+
+    *sequenced = next_sequenced;
+    Ok((next_seq, event))
+}
+
+/// Reconciles a persisted Agent tab's `holder_pid`, `acp_session_id`, `title`, `status`, and
+/// `prompt_count` against a reattached [`AcpHolderHello`].
+///
+/// Refreshes `holder_pid` in SQLite when changed. Whenever any of `title`, `status`,
+/// `prompt_count`, or `acp_session_id` changed, persists via [`StateStore::update_agent_tab`],
+/// advances `sequenced` via `DaemonEvent::TabUpserted`, and returns `Ok(Some((SeqNo, event)))`;
+/// returns `Ok(None)` when the wire header is unchanged.
+pub fn commit_reconcile_agent_tab(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+    hello: &AcpHolderHello,
+) -> Result<Option<(SeqNo, DaemonEvent)>, RpcError> {
+    let old_tab = sequenced
+        .snapshot()
+        .tabs
+        .iter()
+        .find(|tab| tab.tab_id == tab_id)
+        .ok_or_else(|| RpcError::new(RpcErrorCode::NotFound, &format!("tab '{tab_id}' not found")))?
+        .clone();
+    let TabDetails::Agent(old_meta) = &old_tab.details else {
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("tab '{tab_id}' is not an Agent tab"),
+        ));
+    };
+
+    if hello.snapshot.prompt_count < old_meta.prompt_count {
+        return Err(RpcError::new(
+            RpcErrorCode::IoError,
+            &format!(
+                "reconnected AcpHolderHello for tab '{tab_id}' regressed prompt_count from {} to {}",
+                old_meta.prompt_count, hello.snapshot.prompt_count
+            ),
+        ));
+    }
+
+    let next_acp_session_id = (!hello.acp_session_id.is_empty())
+        .then_some(hello.acp_session_id.as_str())
+        .or(old_meta.acp_session_id.as_deref());
+
+    let title_changed = old_tab.title != hello.snapshot.title;
+    let status_changed = old_meta.status != hello.snapshot.status;
+    let prompt_count_changed = old_meta.prompt_count != hello.snapshot.prompt_count;
+    let session_id_changed = old_meta.acp_session_id.as_deref() != next_acp_session_id;
+
+    let now = current_utc_timestamp().map_err(|err| map_daemon_error_to_rpc(&err))?;
+    let desired_holder_pid = HolderPid::try_new(hello.holder_pid).ok();
+
+    if !title_changed && !status_changed && !prompt_count_changed && !session_id_changed {
+        if let Some(new_pid) = desired_holder_pid
+            && let Ok(Some(persisted)) = store.get_tab(tab_id)
+            && persisted.holder_pid != Some(new_pid)
+            && let Err(err) = store.update_tab_holder_pid(tab_id, Some(new_pid), &now)
+        {
+            tracing::debug!(%tab_id, %err, "failed to refresh reattached agent holder_pid");
+        }
+        return Ok(None);
+    }
+
+    let next_seq = sequenced.seq().next().ok_or_else(|| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            "daemon event sequence counter overflowed",
+        )
+    })?;
+    let status_updated_seq = if status_changed {
+        next_seq
+    } else {
+        old_meta.status_updated_seq
+    };
+    let status_updated_at_utc = if status_changed {
+        old_meta.status_updated_at_utc.clone().max(now.clone())
+    } else {
+        old_meta.status_updated_at_utc.clone()
+    };
+    let updated_at_utc = old_tab.updated_at_utc.clone().max(now.clone());
+
+    let candidate_tab = TabRecord {
+        tab_id,
+        workspace_id: old_tab.workspace_id,
+        title: hello.snapshot.title.clone(),
+        details: TabDetails::Agent(AgentTabMeta {
+            harness: old_meta.harness,
+            acp_session_id: next_acp_session_id.map(str::to_owned),
+            status: hello.snapshot.status,
+            prompt_count: hello.snapshot.prompt_count,
+            status_updated_seq,
+            status_updated_at_utc: status_updated_at_utc.clone(),
+        }),
+        created_at_utc: old_tab.created_at_utc,
+        updated_at_utc: updated_at_utc.clone(),
+    };
+
+    // Verify all protocol reducer invariants before touching SQLite.
+    let mut probe_sequenced = sequenced.clone();
+    probe_sequenced
+        .apply(next_seq, &DaemonEvent::TabUpserted { tab: candidate_tab })
+        .map_err(|err| {
+            RpcError::new(
+                RpcErrorCode::IoError,
+                &format!("snapshot reducer error: {err}"),
+            )
+        })?;
+
+    let persisted = store
+        .update_agent_tab(tab_id, &AgentTabUpdate {
+            title: &hello.snapshot.title,
+            acp_session_id: next_acp_session_id,
+            status: hello.snapshot.status,
+            prompt_count: hello.snapshot.prompt_count,
+            status_updated_seq,
+            status_updated_at_utc: &status_updated_at_utc,
+            updated_at_utc: &updated_at_utc,
+        })
+        .map_err(|err| map_daemon_error_to_rpc(&err))?;
+
+    if let Some(new_pid) = desired_holder_pid
+        && persisted.holder_pid != Some(new_pid)
+        && let Err(err) =
+            store.update_tab_holder_pid(tab_id, Some(new_pid), &persisted.record.updated_at_utc)
+    {
+        tracing::debug!(%tab_id, %err, "failed to refresh reattached agent holder_pid");
+    }
+
+    let event = DaemonEvent::TabUpserted {
+        tab: persisted.record,
+    };
+    sequenced.apply(next_seq, &event).map_err(|err| {
+        RpcError::new(
+            RpcErrorCode::IoError,
+            &format!("snapshot reducer error: {err}"),
+        )
+    })?;
+    Ok(Some((next_seq, event)))
+}
+
+/// Deletes an Agent tab row and advances `meta.last_event_seq` in one atomic SQLite transaction,
+/// advances `sequenced` by `1`, and returns `(workspace_id, (SeqNo, DaemonEvent::TabRemoved))`.
+pub fn commit_remove_agent_tab(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+) -> Result<(WorkspaceId, (SeqNo, DaemonEvent)), RpcError> {
+    commit_remove_tab(store, sequenced, tab_id)
+}
+
+fn commit_remove_tab(
+    store: &mut StateStore,
+    sequenced: &mut SequencedSnapshot,
+    tab_id: TabId,
+) -> Result<(WorkspaceId, (SeqNo, DaemonEvent)), RpcError> {
     let workspace_id = sequenced
         .snapshot()
         .tabs
@@ -426,10 +702,13 @@ pub fn commit_remove_terminal_tab(
 
 #[cfg(test)]
 mod tests {
-    use {super::*, atc_protocol::HarnessKind};
+    use {
+        super::*,
+        atc_protocol::{ActivityStatus, AgentTabSnapshot, NEW_AGENT_TAB_TITLE, ToolCallStatus},
+    };
 
     #[test]
-    fn classify_request_routes_phase_2_7_ops_and_deterministic_stubs() {
+    fn classify_request_routes_all_twenty_rpc_ops_and_rejects_unconfigured_harness() {
         let cfg = HarnessesConfig {
             agy: Some("agy".to_owned()),
             opencode: None,
@@ -569,8 +848,8 @@ mod tests {
             })
         ));
 
-        // Configured harness returns deterministic Phase 4 stub `IoError`.
-        assert!(matches!(
+        // Configured harness dispatches asynchronously.
+        assert_eq!(
             classify_request(
                 RequestOp::CreateAgentTab {
                     workspace_id: ws_id,
@@ -578,11 +857,40 @@ mod tests {
                 },
                 &cfg,
             ),
-            RequestDispatch::ImmediateError(RpcError {
-                code: RpcErrorCode::IoError,
-                ..
-            })
-        ));
+            RequestDispatch::AsyncCreateAgentTab {
+                workspace_id: ws_id,
+                harness: HarnessKind::Agy,
+            }
+        );
+
+        assert_eq!(
+            classify_request(RequestOp::GetAgentTabState { tab_id }, &cfg),
+            RequestDispatch::GetAgentTabState { tab_id }
+        );
+        let prompt_blocks = vec![PromptBlock::Text {
+            text: "Inspect diff".to_owned(),
+        }];
+        assert_eq!(
+            classify_request(
+                RequestOp::SendAgentPrompt {
+                    tab_id,
+                    blocks: prompt_blocks.clone(),
+                },
+                &cfg,
+            ),
+            RequestDispatch::SendAgentPrompt {
+                tab_id,
+                blocks: prompt_blocks,
+            }
+        );
+        assert_eq!(
+            classify_request(RequestOp::CancelAgentTurn { tab_id }, &cfg),
+            RequestDispatch::CancelAgentTurn { tab_id }
+        );
+        assert_eq!(
+            classify_request(RequestOp::CloseAgentTab { tab_id }, &cfg),
+            RequestDispatch::AsyncCloseAgentTab { tab_id }
+        );
 
         assert_eq!(
             classify_request(
@@ -621,14 +929,215 @@ mod tests {
                 rel_path: RelFilePath::try_new("src/lib.rs").expect("valid rel_path"),
             }
         );
-        // Unimplemented Phase 4 ops return deterministic `IoError`.
+    }
+
+    #[test]
+    fn commit_agent_tab_lifecycle_avoids_sqlite_writes_on_streaming_deltas_and_reconciles()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let mut store = StateStore::open_in_memory()?;
+        let mut sequenced = store.load_sequenced_snapshot(&[HarnessKind::Agy])?;
+
+        let sub = HomeSubPath::try_new("workspace/acp-test")?;
+        let canon = CanonicalWorkspacePath::try_new("/home/alice/workspace/acp-test")?;
+        let (ws_body, _) = commit_create_workspace(&mut store, &mut sequenced, &sub, &canon, None)
+            .map_err(|err| format!("create ws failed: {err:?}"))?;
+        let ws_id = match ws_body {
+            ResponseBody::Workspace(ws) => ws.workspace_id,
+            other => panic!("expected Workspace response, got {other:?}"),
+        };
+
+        let tab_id = TabId::from_bytes([0x55; 16]);
+        let holder_pid = HolderPid::try_new(42_000)?;
+        let (tab_body, (seq2, evt2)) = commit_create_agent_tab(
+            &mut store,
+            &mut sequenced,
+            tab_id,
+            ws_id,
+            HarnessKind::Agy,
+            Some("sess-1"),
+            Some(holder_pid),
+        )
+        .map_err(|err| format!("create agent tab failed: {err:?}"))?;
+        assert_eq!(seq2, SeqNo::new(2));
+        let created_tab = match tab_body {
+            ResponseBody::Tab(tab) => tab,
+            other => panic!("expected Tab response, got {other:?}"),
+        };
+        assert_eq!(created_tab.title, NEW_AGENT_TAB_TITLE);
+        assert_eq!(evt2, DaemonEvent::TabUpserted { tab: created_tab });
+
+        // 1. TurnStarted persists to SQLite (`Working`, `prompt_count = 1`, fallback title).
+        let t1 = UtcTimestamp::from_unix_millis(1_800_000_000_100)?;
+        let (seq3, _) = commit_agent_update(
+            &mut store,
+            &mut sequenced,
+            tab_id,
+            t1.clone(),
+            AgentUpdate::TurnStarted {
+                entry_id: "e1".to_owned(),
+                blocks: vec![PromptBlock::Text {
+                    text: "Fix bug".to_owned(),
+                }],
+                submitted_at_utc: t1.clone(),
+            },
+        )
+        .map_err(|err| format!("TurnStarted failed: {err:?}"))?;
+        assert_eq!(seq3, SeqNo::new(3));
+        let db_after_start = store.get_tab(tab_id)?.expect("persisted tab");
+        assert_eq!(db_after_start.record.title, "Fix bug");
+        assert_eq!(db_after_start.record.updated_at_utc, t1);
         assert!(matches!(
-            classify_request(RequestOp::GetAgentTabState { tab_id }, &cfg),
-            RequestDispatch::ImmediateError(RpcError {
-                code: RpcErrorCode::IoError,
-                ..
-            })
+            db_after_start.record.details,
+            TabDetails::Agent(ref meta)
+                if meta.status == ActivityStatus::Working
+                    && meta.prompt_count == 1
+                    && meta.status_updated_seq == SeqNo::new(3)
         ));
+
+        // 2. Streaming deltas (`ThoughtDelta`, `ToolCallUpserted`, `AssistantDelta`) advance
+        //    in-memory `sequenced` without touching SQLite (`updated_at_utc` in SQLite stays `t1`).
+        let t_delta = UtcTimestamp::from_unix_millis(1_800_000_000_900)?;
+        let (seq4, _) = commit_agent_update(
+            &mut store,
+            &mut sequenced,
+            tab_id,
+            t_delta.clone(),
+            AgentUpdate::ThoughtDelta {
+                entry_id: "e2".to_owned(),
+                text_delta: "Thinking...".to_owned(),
+                is_complete: false,
+            },
+        )
+        .map_err(|err| format!("ThoughtDelta failed: {err:?}"))?;
+        let (seq5, _) = commit_agent_update(
+            &mut store,
+            &mut sequenced,
+            tab_id,
+            t_delta.clone(),
+            AgentUpdate::ToolCallUpserted {
+                tool_call_id: "tc-1".to_owned(),
+                title: "Read".to_owned(),
+                detail: None,
+                status: ToolCallStatus::InProgress,
+            },
+        )
+        .map_err(|err| format!("ToolCallUpserted failed: {err:?}"))?;
+        let (seq6, _) = commit_agent_update(
+            &mut store,
+            &mut sequenced,
+            tab_id,
+            t_delta.clone(),
+            AgentUpdate::AssistantDelta {
+                entry_id: "e3".to_owned(),
+                markdown_delta: "Done.".to_owned(),
+            },
+        )
+        .map_err(|err| format!("AssistantDelta failed: {err:?}"))?;
+        assert_eq!(
+            (seq4, seq5, seq6),
+            (SeqNo::new(4), SeqNo::new(5), SeqNo::new(6))
+        );
+        assert_eq!(sequenced.seq(), SeqNo::new(6));
+        let db_after_deltas = store.get_tab(tab_id)?.expect("persisted tab");
+        assert_eq!(
+            db_after_deltas.record.updated_at_utc, t1,
+            "streaming token deltas must not trigger SQLite writes"
+        );
+        assert_eq!(store.stored_event_seq()?, SeqNo::new(3));
+
+        // 3. TitleChanged persists title while preserving `status_updated_seq`.
+        let t_title = UtcTimestamp::from_unix_millis(1_800_000_001_000)?;
+        let (seq7, _) = commit_agent_update(
+            &mut store,
+            &mut sequenced,
+            tab_id,
+            t_title.clone(),
+            AgentUpdate::TitleChanged {
+                title: "Renamed Agent".to_owned(),
+            },
+        )
+        .map_err(|err| format!("TitleChanged failed: {err:?}"))?;
+        assert_eq!(seq7, SeqNo::new(7));
+        let db_after_title = store.get_tab(tab_id)?.expect("persisted tab");
+        assert_eq!(db_after_title.record.title, "Renamed Agent");
+        assert_eq!(db_after_title.record.updated_at_utc, t_title);
+
+        // 4. TurnFinished persists `Done` and advances `status_updated_seq` + `meta.last_event_seq`.
+        let t_done = UtcTimestamp::from_unix_millis(1_800_000_002_000)?;
+        let (seq8, _) = commit_agent_update(
+            &mut store,
+            &mut sequenced,
+            tab_id,
+            t_done,
+            AgentUpdate::TurnFinished,
+        )
+        .map_err(|err| format!("TurnFinished failed: {err:?}"))?;
+        assert_eq!(seq8, SeqNo::new(8));
+        assert_eq!(store.stored_event_seq()?, SeqNo::new(8));
+
+        // 5. Reconciling identical hello is a no-op (`Ok(None)`), while changed header emits `TabUpserted`.
+        let unchanged_hello = AcpHolderHello {
+            tab_id,
+            harness: HarnessKind::Agy,
+            holder_pid: 42_001,
+            harness_pid: 42_002,
+            acp_session_id: "sess-1".to_owned(),
+            snapshot: AgentTabSnapshot {
+                tab_id,
+                title: "Renamed Agent".to_owned(),
+                status: ActivityStatus::Done,
+                prompt_count: 1,
+                entries: Vec::new(),
+            },
+            harness_exited: false,
+        };
+        assert_eq!(
+            commit_reconcile_agent_tab(&mut store, &mut sequenced, tab_id, &unchanged_hello)
+                .map_err(|err| format!("reconcile unchanged failed: {err:?}"))?,
+            None
+        );
+        assert_eq!(
+            store.get_tab(tab_id)?.expect("tab").holder_pid,
+            Some(HolderPid::try_new(42_001)?)
+        );
+
+        let updated_hello = AcpHolderHello {
+            snapshot: AgentTabSnapshot {
+                tab_id,
+                title: "Reconciled Offline Title".to_owned(),
+                status: ActivityStatus::Working,
+                prompt_count: 2,
+                entries: Vec::new(),
+            },
+            ..unchanged_hello
+        };
+        let reconciled =
+            commit_reconcile_agent_tab(&mut store, &mut sequenced, tab_id, &updated_hello)
+                .map_err(|err| format!("reconcile changed failed: {err:?}"))?;
+        let (seq9, evt9) = reconciled.expect("expected TabUpserted on header change");
+        assert_eq!(seq9, SeqNo::new(9));
+        assert!(matches!(
+            evt9,
+            DaemonEvent::TabUpserted { ref tab }
+                if tab.title == "Reconciled Offline Title"
+                    && matches!(
+                        tab.details,
+                        TabDetails::Agent(ref meta)
+                            if meta.status == ActivityStatus::Working
+                                && meta.prompt_count == 2
+                                && meta.status_updated_seq == SeqNo::new(9)
+                    )
+        ));
+
+        // 6. Remove agent tab cleanly.
+        let (removed_ws, (seq10, evt10)) =
+            commit_remove_agent_tab(&mut store, &mut sequenced, tab_id)
+                .map_err(|err| format!("remove agent tab failed: {err:?}"))?;
+        assert_eq!(removed_ws, ws_id);
+        assert_eq!(seq10, SeqNo::new(10));
+        assert_eq!(evt10, DaemonEvent::TabRemoved { tab_id });
+        assert!(store.get_tab(tab_id)?.is_none());
+        Ok(())
     }
 
     #[test]

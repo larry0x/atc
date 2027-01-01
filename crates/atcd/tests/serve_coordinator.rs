@@ -489,7 +489,7 @@ async fn multi_client_unix_and_tcp_broadcast_workspace_lifecycle_and_reject_syml
         }) if id == RequestId::new(2) && err.code == RpcErrorCode::WorkspaceAlreadyOpen
     ));
 
-    // 4. Deterministic Phase 3/4 stubs: unconfigured harness -> `HarnessNotConfigured`, Phase 3 -> `IoError`.
+    // 4. Unconfigured harness returns `HarnessNotConfigured`; unknown Agent tab returns `NotFound`.
     tcp_client
         .send_control(&ClientControl::Request {
             id: RequestId::new(3),
@@ -520,7 +520,7 @@ async fn multi_client_unix_and_tcp_broadcast_workspace_lifecycle_and_reject_syml
         Some(ServerControl::Response {
             id,
             result: Err(ref err),
-        }) if id == RequestId::new(4) && err.code == RpcErrorCode::IoError
+        }) if id == RequestId::new(4) && err.code == RpcErrorCode::NotFound
     ));
 
     // 5. TCP client closes workspace -> both clients receive consecutive `seq = 2` WorkspaceRemoved.

@@ -5,6 +5,7 @@ use {
         watch::prepare_workspace_watch,
     },
     crate::{
+        acp::AgentTabPhase,
         client_conn::{ClientId, wait_until_aborted},
         git::ops::{read_git_changes, read_git_diff_cancellable},
         harnesses::{list_harnesses, list_harnesses_with_env},
@@ -90,7 +91,7 @@ impl DaemonServer {
         workspace_id: WorkspaceId,
         rt: &mut CoordinatorRuntime,
     ) {
-        let creating_tabs = rt
+        let creating_terminal_tabs = rt
             .tabs
             .values()
             .filter(|phase| {
@@ -101,6 +102,18 @@ impl DaemonServer {
                 )
             })
             .count();
+        let creating_agent_tabs = rt
+            .agent_tabs
+            .values()
+            .filter(|phase| {
+                matches!(
+                    phase,
+                    AgentTabPhase::Creating(creating)
+                        if creating.workspace_id == workspace_id
+                )
+            })
+            .count();
+        let creating_tabs = creating_terminal_tabs.saturating_add(creating_agent_tabs);
         if creating_tabs > 0 {
             let persisted_tabs = self.store.count_workspace_tabs(workspace_id).unwrap_or(0);
             let total_open = persisted_tabs.saturating_add(creating_tabs);

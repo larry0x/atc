@@ -1,5 +1,9 @@
 use {
     crate::{
+        acp::{
+            AcpHolderClient, AcpHolderHello, AcpSupervisorEvent, AgentTabPhase,
+            AsyncSpawnedAcpHolder,
+        },
         client_conn::{ClientChannel, ClientId},
         error::DaemonError,
         git::ops::GitSummaryProbeOutcome,
@@ -287,24 +291,35 @@ pub(super) struct CreateTabSpawnResult {
     pub(super) outcome: Result<(AsyncSpawnedPtyHolder, HolderClient, HolderHello), RpcError>,
 }
 
+pub(super) struct CreateAgentTabSpawnResult {
+    pub(super) tab_id: TabId,
+    pub(super) holder_socket_path: PathBuf,
+    pub(super) outcome: Result<(AsyncSpawnedAcpHolder, AcpHolderClient, AcpHolderHello), RpcError>,
+}
+
 /// Runtime collections and background task sets owned by the `DaemonServer::run_until` actor loop.
 pub(super) struct CoordinatorRuntime {
     pub(super) clients: HashMap<ClientId, ClientEntry>,
     pub(super) tabs: HashMap<TabId, TerminalTabPhase>,
+    pub(super) agent_tabs: HashMap<TabId, AgentTabPhase>,
     pub(super) watch_state: WorkspaceWatchState,
     pub(super) next_client_id: u64,
     pub(super) coord_tx: mpsc::Sender<CoordinatorEvent>,
     pub(super) client_evt_tx: mpsc::Sender<crate::client_conn::ClientConnEvent>,
     pub(super) tab_evt_tx: mpsc::Sender<HolderSupervisorEvent>,
+    pub(super) agent_evt_tx: mpsc::Sender<AcpSupervisorEvent>,
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) rpc_permits: Arc<Semaphore>,
     pub(super) listener_tasks: JoinSet<()>,
     pub(super) client_tasks: JoinSet<()>,
     pub(super) rpc_tasks: JoinSet<()>,
     pub(super) tab_supervisor_tasks: JoinSet<()>,
+    pub(super) agent_supervisor_tasks: JoinSet<()>,
     pub(super) ring_refill_tasks: JoinSet<()>,
     pub(super) create_tab_tasks: JoinSet<CreateTabSpawnResult>,
     pub(super) close_tab_tasks: JoinSet<TabId>,
+    pub(super) create_agent_tab_tasks: JoinSet<CreateAgentTabSpawnResult>,
+    pub(super) close_agent_tab_tasks: JoinSet<TabId>,
     pub(super) git_refresh_tasks: JoinSet<GitRefreshCompleted>,
 }
 
@@ -313,26 +328,32 @@ impl CoordinatorRuntime {
         coord_tx: mpsc::Sender<CoordinatorEvent>,
         client_evt_tx: mpsc::Sender<crate::client_conn::ClientConnEvent>,
         tab_evt_tx: mpsc::Sender<HolderSupervisorEvent>,
+        agent_evt_tx: mpsc::Sender<AcpSupervisorEvent>,
         watch_tx: mpsc::Sender<WorkspaceWatchSignal>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
         Self {
             clients: HashMap::new(),
             tabs: HashMap::new(),
+            agent_tabs: HashMap::new(),
             watch_state: WorkspaceWatchState::new(watch_tx),
             next_client_id: 1,
             coord_tx,
             client_evt_tx,
             tab_evt_tx,
+            agent_evt_tx,
             shutdown_rx,
             rpc_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ASYNC_RPCS)),
             listener_tasks: JoinSet::new(),
             client_tasks: JoinSet::new(),
             rpc_tasks: JoinSet::new(),
             tab_supervisor_tasks: JoinSet::new(),
+            agent_supervisor_tasks: JoinSet::new(),
             ring_refill_tasks: JoinSet::new(),
             create_tab_tasks: JoinSet::new(),
             close_tab_tasks: JoinSet::new(),
+            create_agent_tab_tasks: JoinSet::new(),
+            close_agent_tab_tasks: JoinSet::new(),
             git_refresh_tasks: JoinSet::new(),
         }
     }
