@@ -144,6 +144,12 @@ pub enum MachinePhase {
 }
 
 /// Per-tab `0x02`/`0x04` binary terminal stream flow-control accounting.
+///
+/// `ring_offset` records the raw `RingLog` watermark returned by
+/// `ResponseBody::TerminalAttached`, while the per-attachment `0x02`/`0x04` wire
+/// coordinate space (`received_end_offset`, `consumed_offset`, and
+/// `last_acked_offset`) always starts at `0` (matching `atcd`'s
+/// `TerminalSubscription`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalFlowState {
     pub ring_offset: u64,
@@ -153,13 +159,13 @@ pub struct TerminalFlowState {
 }
 
 impl TerminalFlowState {
-    /// Initializes flow tracking anchored at `ring_offset`.
+    /// Initializes flow tracking recording `ring_offset` metadata with zero-based wire offsets.
     pub const fn new(ring_offset: u64) -> Self {
         Self {
             ring_offset,
-            received_end_offset: ring_offset,
-            consumed_offset: ring_offset,
-            last_acked_offset: ring_offset,
+            received_end_offset: 0,
+            consumed_offset: 0,
+            last_acked_offset: 0,
         }
     }
 }
@@ -544,7 +550,8 @@ impl MachineConnection {
             });
         };
 
-        flow.consumed_offset = flow.consumed_offset.max(consumed_offset);
+        let clamped = consumed_offset.min(flow.received_end_offset);
+        flow.consumed_offset = flow.consumed_offset.max(clamped);
         let unacked = flow.consumed_offset.saturating_sub(flow.last_acked_offset);
         if force_ack || unacked >= TERMINAL_ACK_THRESHOLD_BYTES {
             flow.last_acked_offset = flow.consumed_offset;
@@ -961,44 +968,23 @@ impl MachineConnection {
         stream_offset: u64,
         data: Vec<u8>,
     ) -> MachineTransition {
-        let end_offset = stream_offset.saturating_add(data.len() as u64);
-
-        if let Some(flow) = self.terminal_flows.get_mut(&tab_id) {
-            let gap_detected = stream_offset > flow.received_end_offset;
-            flow.received_end_offset = flow.received_end_offset.max(end_offset);
-            return MachineTransition {
-                actions: Vec::new(),
-                events: vec![MachineEvent::TerminalOutput {
-                    tab_id,
-                    stream_offset,
-                    data,
-                    gap_detected,
-                }],
-            };
-        }
-
-        let is_known_terminal_tab = self.sequenced_snapshot().is_some_and(|sequenced| {
-            sequenced
-                .snapshot()
-                .tabs
-                .iter()
-                .any(|tab| tab.tab_id == tab_id && matches!(tab.details, TabDetails::Terminal))
-        });
-        if !is_known_terminal_tab {
-            // Ignore stale trailing `0x02` frames for already closed or unknown tabs.
+        let Some(flow) = self.terminal_flows.get_mut(&tab_id) else {
+            // `atcd` strictly orders `0x01` `Response(Tab)` / `Response(TerminalAttached)`
+            // ahead of `0x02` output frames, so any `0x02` frame absent from `terminal_flows`
+            // is an unattached or stale post-detach/post-close frame and must not re-attach.
             return MachineTransition::default();
-        }
+        };
 
-        let mut flow = TerminalFlowState::new(stream_offset);
-        flow.received_end_offset = end_offset;
-        self.terminal_flows.insert(tab_id, flow);
+        let end_offset = stream_offset.saturating_add(data.len() as u64);
+        let gap_detected = stream_offset > flow.received_end_offset;
+        flow.received_end_offset = flow.received_end_offset.max(end_offset);
         MachineTransition {
             actions: Vec::new(),
             events: vec![MachineEvent::TerminalOutput {
                 tab_id,
                 stream_offset,
                 data,
-                gap_detected: false,
+                gap_detected,
             }],
         }
     }
@@ -1668,48 +1654,119 @@ mod tests {
             t1,
         )?;
 
-        // Attach registers flow state at ring_offset = 1_000.
+        // Reattach registers `ring_offset = 1_000_000` metadata while wire offsets start at `0`.
         let (attach_req, _) = conn.send_request(RequestOp::AttachTerminalTab {
             tab_id: term_tab.tab_id,
         })?;
         let _ = conn.on_server_frame(
             ServerFrame::Control(ServerControl::Response {
                 id: attach_req,
-                result: Ok(ResponseBody::TerminalAttached { ring_offset: 1_000 }),
+                result: Ok(ResponseBody::TerminalAttached {
+                    ring_offset: 1_000_000,
+                }),
             }),
             t1,
         );
         assert_eq!(
             conn.terminal_flow(term_tab.tab_id),
-            Some(&TerminalFlowState::new(1_000))
+            Some(&TerminalFlowState {
+                ring_offset: 1_000_000,
+                received_end_offset: 0,
+                consumed_offset: 0,
+                last_acked_offset: 0,
+            })
         );
 
-        // Contiguous `0x02` frame -> gap_detected == false.
+        // First `0x02` frame starts at wire `stream_offset = 0` -> `gap_detected == false`.
         let out1 = conn.on_server_frame(
             ServerFrame::TerminalOutput {
                 tab_id: term_tab.tab_id,
-                stream_offset: 1_000,
+                stream_offset: 0,
                 data: b"hello".to_vec(),
             },
             t1,
         );
         assert_eq!(out1.events, vec![MachineEvent::TerminalOutput {
             tab_id: term_tab.tab_id,
-            stream_offset: 1_000,
+            stream_offset: 0,
             data: b"hello".to_vec(),
             gap_detected: false,
         }]);
         assert_eq!(
             conn.terminal_flow(term_tab.tab_id)
                 .map(|f| f.received_end_offset),
-            Some(1_005)
+            Some(5)
         );
 
-        // Skipped offset -> gap_detected == true.
+        // `consumed_offset > received_end_offset` clamps strictly to `received_end_offset`.
+        assert_eq!(
+            conn.record_terminal_consumed(term_tab.tab_id, u64::MAX, false)?,
+            None
+        );
+        assert_eq!(
+            conn.terminal_flow(term_tab.tab_id)
+                .map(|f| f.consumed_offset),
+            Some(5)
+        );
+
+        // Deliver contiguous bytes bringing `received_end_offset` to `64 KiB` (`65_536`).
+        let fill_len = (TERMINAL_ACK_THRESHOLD_BYTES - 5) as usize;
+        let out_fill = conn.on_server_frame(
+            ServerFrame::TerminalOutput {
+                tab_id: term_tab.tab_id,
+                stream_offset: 5,
+                data: vec![b'x'; fill_len],
+            },
+            t1,
+        );
+        assert!(matches!(out_fill.events.as_slice(), [
+            MachineEvent::TerminalOutput {
+                gap_detected: false,
+                ..
+            }
+        ]));
+        assert_eq!(
+            conn.terminal_flow(term_tab.tab_id)
+                .map(|f| f.received_end_offset),
+            Some(TERMINAL_ACK_THRESHOLD_BYTES)
+        );
+
+        // Ack threshold is strictly `64 KiB` (`65_536` bytes) in zero-based wire coordinates.
+        assert_eq!(
+            conn.record_terminal_consumed(
+                term_tab.tab_id,
+                TERMINAL_ACK_THRESHOLD_BYTES - 1,
+                false,
+            )?,
+            None
+        );
+        // Regressing `consumed_offset` is clamped monotonically and must NOT move backward.
+        assert_eq!(
+            conn.record_terminal_consumed(term_tab.tab_id, 100, false)?,
+            None
+        );
+        assert_eq!(
+            conn.terminal_flow(term_tab.tab_id)
+                .map(|f| f.consumed_offset),
+            Some(TERMINAL_ACK_THRESHOLD_BYTES - 1)
+        );
+
+        // Reaching exact `64 KiB` threshold emits `0x04` `TerminalAck { consumed_offset: 65_536 }`.
+        let ack =
+            conn.record_terminal_consumed(term_tab.tab_id, TERMINAL_ACK_THRESHOLD_BYTES, false)?;
+        assert_eq!(
+            ack,
+            Some(MachineAction::SendFrame(ClientFrame::TerminalAck {
+                tab_id: term_tab.tab_id,
+                consumed_offset: TERMINAL_ACK_THRESHOLD_BYTES,
+            }))
+        );
+
+        // Skipped offset -> `gap_detected == true`, advancing `received_end_offset` to `70_005`.
         let out2 = conn.on_server_frame(
             ServerFrame::TerminalOutput {
                 tab_id: term_tab.tab_id,
-                stream_offset: 2_000,
+                stream_offset: 70_000,
                 data: b"world".to_vec(),
             },
             t1,
@@ -1721,51 +1778,13 @@ mod tests {
             }
         ]));
 
-        // Ack threshold is strictly 64 KiB (`65_536` bytes) above `last_acked_offset` (`1_000`).
-        assert_eq!(
-            conn.record_terminal_consumed(
-                term_tab.tab_id,
-                1_000 + TERMINAL_ACK_THRESHOLD_BYTES - 1,
-                false,
-            )?,
-            None
-        );
-        // Regressing consumed_offset is clamped monotonically and must NOT move backward.
-        assert_eq!(
-            conn.record_terminal_consumed(term_tab.tab_id, 500, false)?,
-            None
-        );
-        assert_eq!(
-            conn.terminal_flow(term_tab.tab_id)
-                .map(|f| f.consumed_offset),
-            Some(1_000 + TERMINAL_ACK_THRESHOLD_BYTES - 1)
-        );
-
-        // Reaching exact threshold emits `0x04` TerminalAck.
-        let ack = conn.record_terminal_consumed(
-            term_tab.tab_id,
-            1_000 + TERMINAL_ACK_THRESHOLD_BYTES,
-            false,
-        )?;
-        assert_eq!(
-            ack,
-            Some(MachineAction::SendFrame(ClientFrame::TerminalAck {
-                tab_id: term_tab.tab_id,
-                consumed_offset: 1_000 + TERMINAL_ACK_THRESHOLD_BYTES,
-            }))
-        );
-
-        // Force ack below threshold emits `0x04` immediately with monotonic offset.
-        let forced = conn.record_terminal_consumed(
-            term_tab.tab_id,
-            1_000 + TERMINAL_ACK_THRESHOLD_BYTES + 12,
-            true,
-        )?;
+        // Force ack with `consumed_offset > received_end_offset` clamps strictly to `70_005`.
+        let forced = conn.record_terminal_consumed(term_tab.tab_id, u64::MAX, true)?;
         assert_eq!(
             forced,
             Some(MachineAction::SendFrame(ClientFrame::TerminalAck {
                 tab_id: term_tab.tab_id,
-                consumed_offset: 1_000 + TERMINAL_ACK_THRESHOLD_BYTES + 12,
+                consumed_offset: 70_005,
             }))
         );
 
@@ -1888,6 +1907,19 @@ mod tests {
         );
         assert!(conn.terminal_flow(t1.tab_id).is_none());
         assert!(conn.terminal_flow(t2.tab_id).is_some());
+
+        // A trailing `0x02` frame arriving after `DetachTerminalTab` `Ack` while `t1` remains
+        // open in the snapshot must be dropped cleanly without ghost re-attaching `t1`.
+        let trailing = conn.on_server_frame(
+            ServerFrame::TerminalOutput {
+                tab_id: t1.tab_id,
+                stream_offset: 0,
+                data: b"trailing bytes after detach".to_vec(),
+            },
+            now,
+        );
+        assert_eq!(trailing, MachineTransition::default());
+        assert!(conn.terminal_flow(t1.tab_id).is_none());
 
         let (close_req, _) =
             conn.send_request(RequestOp::CloseTerminalTab { tab_id: t2.tab_id })?;
@@ -2133,8 +2165,8 @@ mod tests {
 
         #[test]
         fn terminal_consumed_offset_is_strictly_monotonic_and_ack_threshold_holds(
-            ring_offset in 0_u64..1_000_000,
-            updates in prop::collection::vec((any::<u64>(), any::<bool>()), 1..40),
+            ring_offset in 0_u64..10_000_000,
+            steps in prop::collection::vec((0_u64..128_000, any::<u64>(), any::<bool>()), 1..40),
         ) {
             let config = MachineConfig {
                 name: MachineName::try_new("prop-host")
@@ -2175,13 +2207,37 @@ mod tests {
                 now,
             );
 
-            let mut expected_consumed = ring_offset;
-            let mut expected_acked = ring_offset;
-            for (candidate, force_ack) in updates {
+            let mut expected_received: u64 = 0;
+            let mut expected_consumed: u64 = 0;
+            let mut expected_acked: u64 = 0;
+            for (advance_bytes, raw_candidate, force_ack) in steps {
+                if advance_bytes > 0 {
+                    // Advance wire received offset via zero-based `0x02` frame (sending empty
+                    // payload at shifted offset simulates arbitrary received watermarks cheaply).
+                    let next_end = expected_received.saturating_add(advance_bytes);
+                    let _ = conn.on_server_frame(
+                        ServerFrame::TerminalOutput {
+                            tab_id,
+                            stream_offset: next_end,
+                            data: Vec::new(),
+                        },
+                        now,
+                    );
+                    expected_received = next_end;
+                }
+
+                // Mix candidates both inside `0..=expected_received` and exceeding `expected_received`.
+                let candidate = if raw_candidate & 1 == 0 && expected_received > 0 {
+                    raw_candidate % (expected_received + 1)
+                } else {
+                    raw_candidate
+                };
+
                 let maybe_ack = conn
                     .record_terminal_consumed(tab_id, candidate, force_ack)
                     .map_err(|e| TestCaseError::fail(e.to_string()))?;
-                expected_consumed = expected_consumed.max(candidate);
+                let clamped = candidate.min(expected_received);
+                expected_consumed = expected_consumed.max(clamped);
                 let unacked = expected_consumed.saturating_sub(expected_acked);
                 if force_ack || unacked >= TERMINAL_ACK_THRESHOLD_BYTES {
                     expected_acked = expected_consumed;
@@ -2199,9 +2255,12 @@ mod tests {
                 let flow = conn
                     .terminal_flow(tab_id)
                     .ok_or_else(|| TestCaseError::fail("missing terminal flow state"))?;
+                prop_assert_eq!(flow.ring_offset, ring_offset);
+                prop_assert_eq!(flow.received_end_offset, expected_received);
                 prop_assert_eq!(flow.consumed_offset, expected_consumed);
                 prop_assert_eq!(flow.last_acked_offset, expected_acked);
                 prop_assert!(flow.last_acked_offset <= flow.consumed_offset);
+                prop_assert!(flow.consumed_offset <= flow.received_end_offset);
             }
         }
     }
