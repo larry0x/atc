@@ -3,7 +3,7 @@ use {
         ClickHandler, active_theme, apply_text_style,
         icons::IconName,
         render_icon,
-        theme::ColorToken,
+        theme::{ColorToken, Theme},
         tokens::{Elevation, LayoutMetric, Radius, Space, Stroke},
         typography::{FontRole, TypeScale, TypeWeight},
     },
@@ -106,6 +106,20 @@ impl RenderOnce for DropdownMenu {
     }
 }
 
+/// Renders a right-hand trailing label inside a dropdown or menu row using the
+/// configured [`FontRole`].
+fn render_trailing_label(
+    theme: &Theme,
+    text: impl Into<SharedString>,
+    color: ColorToken,
+    font: FontRole,
+) -> gpui::Div {
+    apply_text_style(div(), theme, font, TypeScale::Sm, TypeWeight::Regular)
+        .flex_shrink_0()
+        .text_color(theme.color(color))
+        .child(text.into())
+}
+
 /// Visual state for [`HostOptionRow`] matching `UI/HostOptionRow` in `design/atc.fig`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HostOptionState {
@@ -122,6 +136,7 @@ pub struct HostOptionStyle {
     pub hover_bg: Option<ColorToken>,
     pub name_color: ColorToken,
     pub name_weight: TypeWeight,
+    pub trailing_font: FontRole,
     pub show_check: bool,
     pub opacity: f32,
     pub selectable: bool,
@@ -135,6 +150,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             hover_bg: Some(ColorToken::Hover),
             name_color: ColorToken::Ink,
             name_weight: TypeWeight::Regular,
+            trailing_font: FontRole::Mono,
             show_check: false,
             opacity: 1.0,
             selectable: true,
@@ -144,6 +160,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             hover_bg: None,
             name_color: ColorToken::Ink,
             name_weight: TypeWeight::Medium,
+            trailing_font: FontRole::Mono,
             show_check: true,
             opacity: 1.0,
             selectable: true,
@@ -153,6 +170,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             hover_bg: None,
             name_color: ColorToken::InkSubtle,
             name_weight: TypeWeight::Regular,
+            trailing_font: FontRole::Ui,
             show_check: false,
             opacity: 0.55,
             selectable: false,
@@ -167,6 +185,7 @@ pub struct HostOptionRow {
     machine_name: SharedString,
     endpoint: SharedString,
     state: HostOptionState,
+    trailing_font: Option<FontRole>,
     on_select: Option<ClickHandler>,
 }
 
@@ -182,6 +201,7 @@ impl HostOptionRow {
             machine_name: machine_name.into(),
             endpoint: endpoint.into(),
             state: HostOptionState::Default,
+            trailing_font: None,
             on_select: None,
         }
     }
@@ -190,6 +210,23 @@ impl HostOptionRow {
     pub const fn state(mut self, state: HostOptionState) -> Self {
         self.state = state;
         self
+    }
+
+    /// Overrides the [`FontRole`] used for the right-hand trailing text.
+    ///
+    /// When unset, defaults to [`FontRole::Mono`] for endpoints and
+    /// [`FontRole::Ui`] for `"(offline)"`.
+    pub const fn trailing_font(mut self, font: FontRole) -> Self {
+        self.trailing_font = Some(font);
+        self
+    }
+
+    /// Returns the effective [`FontRole`] used for the right-hand trailing text.
+    pub const fn effective_trailing_font(&self) -> FontRole {
+        match self.trailing_font {
+            Some(font) => font,
+            None => resolve_host_option_style(self.state).trailing_font,
+        }
     }
 
     /// Registers a click handler invoked when the host is online and clicked.
@@ -206,6 +243,7 @@ impl RenderOnce for HostOptionRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = active_theme(cx);
         let style = resolve_host_option_style(self.state);
+        let trailing_font = self.effective_trailing_font();
 
         let left = div()
             .flex()
@@ -258,18 +296,12 @@ impl RenderOnce for HostOptionRow {
             } else {
                 self.endpoint
             };
-            root = root.child(
-                apply_text_style(
-                    div(),
-                    &theme,
-                    FontRole::Mono,
-                    TypeScale::Sm,
-                    TypeWeight::Regular,
-                )
-                .flex_shrink_0()
-                .text_color(theme.color(ColorToken::InkSubtle))
-                .child(trailing),
-            );
+            root = root.child(render_trailing_label(
+                &theme,
+                trailing,
+                ColorToken::InkSubtle,
+                trailing_font,
+            ));
         }
 
         if style.selectable {
@@ -306,6 +338,7 @@ pub struct PathSuggestionStyle {
     pub hover_bg: Option<ColorToken>,
     pub path_color: ColorToken,
     pub suffix_label: Option<(&'static str, ColorToken)>,
+    pub trailing_font: FontRole,
     pub opacity: f32,
     pub selectable: bool,
 }
@@ -329,6 +362,7 @@ pub const fn resolve_path_suggestion_style(
             },
             path_color: ColorToken::Ink,
             suffix_label: None,
+            trailing_font: FontRole::Ui,
             opacity: 1.0,
             selectable: true,
         },
@@ -345,6 +379,7 @@ pub const fn resolve_path_suggestion_style(
             },
             path_color: ColorToken::Ink,
             suffix_label: Some(("(new folder)", ColorToken::Accent)),
+            trailing_font: FontRole::Ui,
             opacity: 1.0,
             selectable: true,
         },
@@ -353,6 +388,7 @@ pub const fn resolve_path_suggestion_style(
             hover_bg: None,
             path_color: ColorToken::InkSubtle,
             suffix_label: Some(("(already opened)", ColorToken::InkSubtle)),
+            trailing_font: FontRole::Ui,
             opacity: 0.65,
             selectable: false,
         },
@@ -366,6 +402,7 @@ pub struct PathSuggestionRow {
     path_display: SharedString,
     kind: PathSuggestionKind,
     highlighted: bool,
+    trailing_font: Option<FontRole>,
     on_select: Option<ClickHandler>,
 }
 
@@ -377,6 +414,7 @@ impl PathSuggestionRow {
             path_display: path_display.into(),
             kind: PathSuggestionKind::Normal,
             highlighted: false,
+            trailing_font: None,
             on_select: None,
         }
     }
@@ -393,6 +431,21 @@ impl PathSuggestionRow {
         self
     }
 
+    /// Overrides the [`FontRole`] used for the right-hand suffix label
+    /// (defaults to [`FontRole::Ui`] for `"(new folder)"` and `"(already opened)"`).
+    pub const fn trailing_font(mut self, font: FontRole) -> Self {
+        self.trailing_font = Some(font);
+        self
+    }
+
+    /// Returns the effective [`FontRole`] used for the right-hand suffix label.
+    pub const fn effective_trailing_font(&self) -> FontRole {
+        match self.trailing_font {
+            Some(font) => font,
+            None => resolve_path_suggestion_style(self.kind, self.highlighted).trailing_font,
+        }
+    }
+
     /// Registers a click handler invoked when selectable and clicked.
     pub fn on_select(
         mut self,
@@ -407,6 +460,7 @@ impl RenderOnce for PathSuggestionRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = active_theme(cx);
         let style = resolve_path_suggestion_style(self.kind, self.highlighted);
+        let trailing_font = self.effective_trailing_font();
 
         let left = div()
             .flex_1()
@@ -450,18 +504,12 @@ impl RenderOnce for PathSuggestionRow {
         }
 
         if let Some((suffix, suffix_token)) = style.suffix_label {
-            root = root.child(
-                apply_text_style(
-                    div(),
-                    &theme,
-                    FontRole::Mono,
-                    TypeScale::Sm,
-                    TypeWeight::Regular,
-                )
-                .flex_shrink_0()
-                .text_color(theme.color(suffix_token))
-                .child(suffix),
-            );
+            root = root.child(render_trailing_label(
+                &theme,
+                suffix,
+                suffix_token,
+                trailing_font,
+            ));
         }
 
         if style.selectable {
@@ -489,6 +537,7 @@ pub struct MenuActionItem {
     icon: IconName,
     label: SharedString,
     hint: Option<SharedString>,
+    trailing_font: FontRole,
     danger: bool,
     disabled: bool,
     on_click: Option<ClickHandler>,
@@ -502,6 +551,7 @@ impl MenuActionItem {
             icon,
             label: label.into(),
             hint: None,
+            trailing_font: FontRole::Ui,
             danger: false,
             disabled: false,
             on_click: None,
@@ -512,6 +562,17 @@ impl MenuActionItem {
     pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
         self.hint = Some(hint.into());
         self
+    }
+
+    /// Configures the [`FontRole`] used for the right-hand trailing hint (defaults to [`FontRole::Ui`]).
+    pub const fn trailing_font(mut self, font: FontRole) -> Self {
+        self.trailing_font = font;
+        self
+    }
+
+    /// Returns the effective [`FontRole`] used for the right-hand trailing hint.
+    pub const fn effective_trailing_font(&self) -> FontRole {
+        self.trailing_font
     }
 
     /// Styles the action as destructive (`Danger` ink, `DangerSoft` hover).
@@ -584,18 +645,12 @@ impl RenderOnce for MenuActionItem {
             .child(left_cluster);
 
         if let Some(hint) = self.hint {
-            root = root.child(
-                apply_text_style(
-                    div(),
-                    &theme,
-                    FontRole::Ui,
-                    TypeScale::Sm,
-                    TypeWeight::Regular,
-                )
-                .flex_shrink_0()
-                .text_color(theme.color(ColorToken::InkSubtle))
-                .child(hint),
-            );
+            root = root.child(render_trailing_label(
+                &theme,
+                hint,
+                ColorToken::InkSubtle,
+                self.trailing_font,
+            ));
         }
 
         if self.disabled {
@@ -722,21 +777,25 @@ mod tests {
         assert!(online.selectable);
         assert!(!online.show_check);
         assert_eq!(online.hover_bg, Some(ColorToken::Hover));
+        assert_eq!(online.trailing_font, FontRole::Mono);
 
         let selected = resolve_host_option_style(HostOptionState::Selected);
         assert!(selected.selectable);
         assert!(selected.show_check);
         assert_eq!(selected.bg, Some(ColorToken::Selection));
         assert_eq!(selected.name_weight, TypeWeight::Medium);
+        assert_eq!(selected.trailing_font, FontRole::Mono);
 
         let offline = resolve_host_option_style(HostOptionState::Offline);
         assert!(!offline.selectable);
         assert_eq!(offline.opacity, 0.55);
         assert_eq!(offline.name_color, ColorToken::InkSubtle);
+        assert_eq!(offline.trailing_font, FontRole::Ui);
 
         let normal = resolve_path_suggestion_style(PathSuggestionKind::Normal, false);
         assert!(normal.selectable);
         assert_eq!(normal.suffix_label, None);
+        assert_eq!(normal.trailing_font, FontRole::Ui);
 
         let new_folder = resolve_path_suggestion_style(PathSuggestionKind::NewFolder, true);
         assert!(new_folder.selectable);
@@ -745,6 +804,7 @@ mod tests {
             new_folder.suffix_label,
             Some(("(new folder)", ColorToken::Accent))
         );
+        assert_eq!(new_folder.trailing_font, FontRole::Ui);
 
         let opened = resolve_path_suggestion_style(PathSuggestionKind::AlreadyOpened, true);
         assert!(!opened.selectable);
@@ -753,6 +813,53 @@ mod tests {
         assert_eq!(
             opened.suffix_label,
             Some(("(already opened)", ColorToken::InkSubtle))
+        );
+        assert_eq!(opened.trailing_font, FontRole::Ui);
+    }
+
+    #[test]
+    fn dropdown_row_trailing_font_supports_per_state_defaults_and_explicit_overrides() {
+        let online_host = HostOptionRow::new("host-1", "host-alpha", "tcp://100.64.0.12:7640");
+        assert_eq!(online_host.effective_trailing_font(), FontRole::Mono);
+        assert_eq!(
+            online_host
+                .trailing_font(FontRole::Ui)
+                .effective_trailing_font(),
+            FontRole::Ui
+        );
+
+        let offline_host = HostOptionRow::new("host-2", "host-beta", "tcp://host-beta:7640")
+            .state(HostOptionState::Offline);
+        assert_eq!(offline_host.effective_trailing_font(), FontRole::Ui);
+        assert_eq!(
+            offline_host
+                .trailing_font(FontRole::Mono)
+                .effective_trailing_font(),
+            FontRole::Mono
+        );
+
+        let new_folder = PathSuggestionRow::new("path-new", "~/workspace/local/atc-next")
+            .kind(PathSuggestionKind::NewFolder);
+        assert_eq!(new_folder.effective_trailing_font(), FontRole::Ui);
+        assert_eq!(
+            new_folder
+                .trailing_font(FontRole::Mono)
+                .effective_trailing_font(),
+            FontRole::Mono
+        );
+
+        let opened = PathSuggestionRow::new("path-opened", "~/workspace/local/atc")
+            .kind(PathSuggestionKind::AlreadyOpened);
+        assert_eq!(opened.effective_trailing_font(), FontRole::Ui);
+
+        let action = MenuActionItem::new("act-1", IconName::Close, "Close")
+            .hint("Close all open tabs first");
+        assert_eq!(action.effective_trailing_font(), FontRole::Ui);
+        assert_eq!(
+            action
+                .trailing_font(FontRole::Mono)
+                .effective_trailing_font(),
+            FontRole::Mono
         );
     }
 
