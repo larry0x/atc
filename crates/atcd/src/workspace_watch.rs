@@ -224,6 +224,21 @@ impl WorkspaceWatcher {
         };
 
         let desired = compute_external_git_watch_specs(targets);
+        // On Linux `inotify`, `Watcher::watched_paths()` reads the backend's watch table without
+        // draining pending kernel `IN_IGNORED` / `IN_DELETE_SELF` events first. When we already
+        // track external watches, submit an empty `update_paths` barrier to flush queued kernel
+        // removals so `watched_paths()` reflects dropped watches even when the filesystem (such as
+        // `ext4`) immediately reuses a deleted directory's `(dev, ino)` inode. On macOS FSEvents an
+        // empty `update_paths` is a no-op.
+        if !self.watched_external_paths.is_empty()
+            && let Err(err) = watcher.update_paths(Vec::new())
+        {
+            tracing::debug!(
+                workspace_id = %self.workspace_id,
+                %err,
+                "failed to flush watcher events before inspecting external Git watches"
+            );
+        }
         let live_watched: Option<Vec<WatchedPath>> = watcher.watched_paths().ok();
 
         // Unwatch obsolete external paths no longer in `desired`.
@@ -607,13 +622,22 @@ mod tests {
         assert!(restored_info.restored_watches);
         assert!(restored_info.has_active_external_watches);
 
-        // 2. Replace `refs/` with a fresh directory (new inode) -> sync detects inode change and
-        //    re-attaches recursive watch so writes inside `refs/heads/main` deliver events.
+        // 2. Delete and recreate `refs/` -> sync flushes queued OS removals and detects either the
+        //    dropped watch (even if `ext4` reuses the inode) or the new inode, re-attaching the
+        //    recursive watch so writes inside `refs/heads/main` deliver events.
         fs::remove_dir_all(ext_git_canon.join("refs"))?;
         fs::create_dir_all(ext_git_canon.join("refs/heads"))?;
         let restored_refs = handle.sync_external_git_watches(&targets);
         assert!(restored_refs.restored_watches);
         assert!(restored_refs.has_active_external_watches);
+
+        // 3. Swap `refs/` via rename (guaranteed distinct inode while `refs_old` still exists) ->
+        //    sync detects the inode change and re-attaches the recursive watch.
+        fs::rename(ext_git_canon.join("refs"), ext_git_canon.join("refs_old"))?;
+        fs::create_dir_all(ext_git_canon.join("refs/heads"))?;
+        let swapped_refs = handle.sync_external_git_watches(&targets);
+        assert!(swapped_refs.restored_watches);
+        assert!(swapped_refs.has_active_external_watches);
 
         // Drain any setup signals, then write to both restored directories and verify live delivery.
         tokio::time::sleep(Duration::from_millis(150)).await;
