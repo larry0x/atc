@@ -119,7 +119,7 @@ Workspace folder completion, workspace-contained file reading and atomic optimis
 
 Headless ACP (Agent Client Protocol) harness supervision in `crates/atcd` using `agent-client-protocol-schema` (`default-features = false`), detached `tokio`-based `atcd acp-holder` processes with POSIX session isolation, verbatim `session/prompt` forwarding, automatic `session/request_permission` approval, and deterministic same-boot reattachment.
 
-- [ ] **PR 4.1 — `agent-client-protocol-schema` dependency, pure ACP JSON-RPC (JavaScript Object Notation Remote Procedure Call) `2.0` codec, and `session/update` translator**:
+- [x] **PR 4.1 — `agent-client-protocol-schema` dependency, pure ACP JSON-RPC (JavaScript Object Notation Remote Procedure Call) `2.0` codec, and `session/update` translator**:
   - Add minimal-feature `agent-client-protocol-schema` (`default-features = false`, omitting `schemars`) to workspace `Cargo.toml` and `crates/atcd/Cargo.toml`, isolating `Cargo.lock` additions to this PR.
   - Implement pure, sans-I/O `crates/atcd/src/acp.rs` and `crates/atcd/src/acp/codec.rs`:
     - Bounded newline-delimited JSON-RPC `2.0` encoder and incremental streaming decoder dispatching `initialize` (`clientCapabilities: {}`), `session/new` (`mcpServers: []`), verbatim `session/prompt`, `session/cancel`, `session/update`, and `session/request_permission` via explicit method-based schema constructors.

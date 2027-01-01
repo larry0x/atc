@@ -8,21 +8,22 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-atc-protocol  = { path = "crates/protocol" }
-clap          = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
-data-encoding = { version = "2.12", default-features = false, features = ["alloc"] }
-imara-diff    = { version = "0.2", default-features = false }
-nix           = { version = "0.32", default-features = false, features = ["dir", "fs", "hostname", "net", "poll", "process", "signal", "socket", "term", "user"] }
-notify        = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
-proptest      = { version = "1.12", default-features = false, features = ["std"] }
-rusqlite      = { version = "0.44", default-features = false, features = ["bundled"] }
-rustix        = { version = "1.1", default-features = false, features = ["process", "std", "termios"] }
-serde         = { version = "1.0", default-features = false, features = ["derive", "std"] }
-serde_json    = { version = "1.0", default-features = false, features = ["std"] }
-sha2          = { version = "0.11", default-features = false }
-thiserror     = { version = "2.0", default-features = false }
-tokio         = { version = "1.55", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-toml          = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
-tracing       = { version = "0.1", default-features = false, features = ["std"] }
-uuid          = { version = "1.30", default-features = false, features = ["serde"] }
-vte           = { version = "0.15", default-features = false }
+agent-client-protocol-schema = { version = "1.26", default-features = false }
+atc-protocol                 = { path = "crates/protocol" }
+clap                         = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+data-encoding                = { version = "2.12", default-features = false, features = ["alloc"] }
+imara-diff                   = { version = "0.2", default-features = false }
+nix                          = { version = "0.32", default-features = false, features = ["dir", "fs", "hostname", "net", "poll", "process", "signal", "socket", "term", "user"] }
+notify                       = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
+proptest                     = { version = "1.12", default-features = false, features = ["std"] }
+rusqlite                     = { version = "0.44", default-features = false, features = ["bundled"] }
+rustix                       = { version = "1.1", default-features = false, features = ["process", "std", "termios"] }
+serde                        = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json                   = { version = "1.0", default-features = false, features = ["std"] }
+sha2                         = { version = "0.11", default-features = false }
+thiserror                    = { version = "2.0", default-features = false }
+tokio                        = { version = "1.55", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+toml                         = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+tracing                      = { version = "0.1", default-features = false, features = ["std"] }
+uuid                         = { version = "1.30", default-features = false, features = ["serde"] }
+vte                          = { version = "0.15", default-features = false }

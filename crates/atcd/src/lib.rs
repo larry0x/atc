@@ -10,6 +10,7 @@
 
 //! Headless session daemon (`atcd`) library exports for `main.rs` and integration tests.
 
+pub mod acp;
 pub mod boot_id;
 pub mod cli;
 pub mod client_conn;
