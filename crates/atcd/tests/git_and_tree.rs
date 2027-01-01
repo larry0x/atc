@@ -114,6 +114,7 @@ fn isolated_git_env(root: &Path) -> Result<GitEnv, Box<dyn core::error::Error>> 
         xdg_config_home: Some(cfg_dir.clone()),
         home: Some(cfg_dir),
         disable_system_config: true,
+        ..GitEnv::default()
     })
 }
 
