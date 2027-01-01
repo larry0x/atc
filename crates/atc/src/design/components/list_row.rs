@@ -261,7 +261,7 @@ impl RenderOnce for WorkspaceRow {
 
         let mut root = div()
             .id(self.id)
-            .h(style.height.px())
+            .min_h(style.height.px())
             .p(Space::Space2.px())
             .gap(Space::Space2.px())
             .rounded(Radius::Default.px())
@@ -420,7 +420,7 @@ impl RenderOnce for AgentRow {
 
         let mut root = div()
             .id(self.id)
-            .h(LayoutMetric::SidebarRowH.px())
+            .min_h(LayoutMetric::SidebarRowH.px())
             .p(Space::Space2.px())
             .gap(Space::Space2.px())
             .rounded(Radius::Default.px())

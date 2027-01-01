@@ -29,9 +29,9 @@ use {
     },
     atc_protocol::{ActivityStatus, HarnessKind},
     gpui::{
-        App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render,
-        SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
-        WindowOptions, div, size,
+        App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
+        KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+        TitlebarOptions, Window, WindowBounds, WindowOptions, div, size,
     },
     std::time::Instant,
 };
@@ -61,6 +61,7 @@ const SAMPLE_HOSTS: [(&str, &str, bool); 3] = [
 ];
 
 struct DesignSystemGallery {
+    focus_handle: FocusHandle,
     theme_name: ThemeName,
     directory_mode: DirectoryMode,
     split_mode: SplitStripMode,
@@ -79,8 +80,9 @@ struct DesignSystemGallery {
 }
 
 impl DesignSystemGallery {
-    fn new() -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            focus_handle: cx.focus_handle(),
             theme_name: ThemeName::Light,
             directory_mode: DirectoryMode::Code,
             split_mode: SplitStripMode::Split,
@@ -96,6 +98,22 @@ impl DesignSystemGallery {
             banner_slot: BannerSlot::new(),
             modal_open: false,
             last_action: SharedString::new_static("Ready — click any control to test interaction"),
+        }
+    }
+
+    fn dismiss_topmost_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.modal_open {
+            self.modal_open = false;
+            self.last_action = SharedString::new_static("Dismissed confirmation modal via Escape");
+            cx.notify();
+            true
+        } else if self.host_dropdown_open {
+            self.host_dropdown_open = false;
+            self.last_action = SharedString::new_static("Dismissed host dropdown via Escape");
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -1054,6 +1072,12 @@ impl Render for DesignSystemGallery {
         let mut root = div()
             .relative()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if event.keystroke.key == "escape" && this.dismiss_topmost_overlay(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .bg(theme.color(ColorToken::Canvas))
             .text_color(theme.color(ColorToken::Ink))
             .flex()
@@ -1130,8 +1154,11 @@ fn main() {
             };
 
             cx.activate(true);
-            let open_task = cx.open_window(options, |_window, cx| {
-                cx.new(|_cx| DesignSystemGallery::new())
+            let open_task = cx.open_window(options, |window, cx| {
+                let entity = cx.new(DesignSystemGallery::new);
+                let focus_handle = entity.read(cx).focus_handle.clone();
+                window.focus(&focus_handle, cx);
+                entity
             });
             cx.spawn(async move |cx| {
                 if open_task.await.is_err() {
