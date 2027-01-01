@@ -1,14 +1,18 @@
 use {
     crate::{
         fd_util::ProcessGroupChild,
-        file_ops::{read_workspace_file_diff_blob, verify_workspace_path_no_escaping_symlink},
-        git_diff::{DiffBlob, build_file_diff, diff_labels},
-        git_parse::{
-            FALLBACK_BASE_REFS, GitParseError, LocalBaseRefCandidates,
-            parse_rev_list_left_right_count, parse_staged_raw_diff_z, parse_status_porcelain_v2_z,
-            select_default_base_ref,
+        git::{
+            diff::{DiffBlob, build_file_diff, diff_labels},
+            parse::{
+                FALLBACK_BASE_REFS, GitParseError, LocalBaseRefCandidates,
+                parse_rev_list_left_right_count, parse_staged_raw_diff_z,
+                parse_status_porcelain_v2_z, select_default_base_ref,
+            },
         },
         store::CanonicalWorkspacePath,
+        workspace::files::{
+            read_workspace_file_diff_blob, verify_workspace_path_no_escaping_symlink,
+        },
     },
     atc_protocol::{
         DiffSection, FileDiff, GitChanges, MAX_EDITABLE_FILE_LEN, MAX_FRAME_PAYLOAD_LEN,

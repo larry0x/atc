@@ -1,8 +1,8 @@
 use {
     crate::{
-        git_ops::WorkspaceGitContext,
+        git::ops::WorkspaceGitContext,
         store::CanonicalWorkspacePath,
-        watch_coalescer::{RawWatchEvent, RawWatchEventKind, WatchTargets},
+        workspace::coalescer::{RawWatchEvent, RawWatchEventKind, WatchTargets},
     },
     atc_protocol::WorkspaceId,
     nix::errno::Errno,

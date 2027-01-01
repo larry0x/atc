@@ -1,5 +1,5 @@
 use {
-    crate::terminal_stream::{EXITED_REPLAY_RESET_SUFFIX, ReplaySanitizer},
+    crate::terminal::stream::{EXITED_REPLAY_RESET_SUFFIX, ReplaySanitizer},
     core::time::Duration,
     std::{collections::VecDeque, time::Instant},
 };
@@ -532,7 +532,7 @@ impl TerminalSubscription {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, crate::terminal_stream::sanitize_replay_bytes, proptest::prelude::*};
+    use {super::*, crate::terminal::stream::sanitize_replay_bytes, proptest::prelude::*};
 
     #[test]
     fn default_256kib_flow_window_pauses_emission_clamps_acks_and_resumes() {
@@ -978,7 +978,7 @@ mod tests {
                             prop_assert!(
                                 sub.queued_len()
                                     <= queue_cap
-                                        + crate::terminal_stream::MAX_REPLAY_SANITIZER_BURST_BYTES
+                                        + crate::terminal::stream::MAX_REPLAY_SANITIZER_BURST_BYTES
                             );
                         }
                     }

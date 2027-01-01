@@ -1,8 +1,8 @@
 use {
     crate::{
-        git_diff::DiffBlob,
+        git::diff::DiffBlob,
         store::CanonicalWorkspacePath,
-        workspace_ops::{DIR_NOFOLLOW_FLAGS, DIR_OPEN_FLAGS},
+        workspace::ops::{DIR_NOFOLLOW_FLAGS, DIR_OPEN_FLAGS},
     },
     atc_protocol::{
         FileReadResult, MAX_EDITABLE_FILE_LEN, NonEditableReason, RelFilePath, RpcError,

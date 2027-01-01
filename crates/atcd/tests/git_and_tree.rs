@@ -8,14 +8,14 @@ use {
     },
     atcd::{
         config::{AtcdConfig, HarnessesConfig, ListenConfig},
-        git_ops::{
+        git::ops::{
             GitEnv, compute_workspace_git_summary, probe_git_context, read_git_changes,
             read_git_diff,
         },
         paths::AtcdPaths,
         serve::{DaemonServer, ServeOptions},
         store::CanonicalWorkspacePath,
-        tree_ops::read_workspace_tree,
+        workspace::tree::read_workspace_tree,
     },
     core::time::Duration,
     std::{

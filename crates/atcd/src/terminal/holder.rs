@@ -4,14 +4,16 @@ use {
         error::DaemonError,
         fd_util::{set_fd_cloexec, set_fd_nonblocking},
         holder_ipc::NonblockingFramedConn,
-        pty_flow::{
-            HolderCommand, HolderEvent, HolderHello, HolderInputFlow,
-            MAX_HOLDER_OUTBOUND_EVENT_BYTES, MAX_PTY_INPUT_QUEUE_BYTES, TerminalWindowSize,
-            decode_holder_command, encode_holder_event_parts,
-        },
-        ring_log::{MAX_SEGMENT_PAYLOAD_LEN, RingLog},
         store::HolderPid,
-        terminal_stream::{DEFAULT_TERMINAL_TAB_TITLE, OscTitleScanner},
+        terminal::{
+            flow::{
+                HolderCommand, HolderEvent, HolderHello, HolderInputFlow,
+                MAX_HOLDER_OUTBOUND_EVENT_BYTES, MAX_PTY_INPUT_QUEUE_BYTES, TerminalWindowSize,
+                decode_holder_command, encode_holder_event_parts,
+            },
+            ring_log::{MAX_SEGMENT_PAYLOAD_LEN, RingLog},
+            stream::{DEFAULT_TERMINAL_TAB_TITLE, OscTitleScanner},
+        },
         transport::{accept_verified_unix_peer, bind_private_unix_listener},
     },
     atc_protocol::TabId,

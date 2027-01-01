@@ -167,7 +167,7 @@ impl ClientChannel {
     }
 
     /// Non-blockingly reserves one slot on the `0x02` terminal output channel so callers pop from
-    /// [`crate::terminal_attach::TerminalSubscription`] solely when capacity is guaranteed.
+    /// [`crate::terminal::attach::TerminalSubscription`] solely when capacity is guaranteed.
     pub fn try_reserve_terminal(&self) -> Result<TerminalOutputPermit<'_>, TerminalReserveError> {
         match self.terminal_tx.try_reserve() {
             Ok(permit) => Ok(TerminalOutputPermit { permit }),

@@ -49,10 +49,10 @@ pub struct SpecJsonArgs {
 pub fn run_cli_command(command: AtcdCommand) -> Result<(), DaemonError> {
     match command {
         AtcdCommand::PtyChildExec(args) => {
-            crate::pty_holder::run_pty_child_exec_from_json(&args.spec_json)
+            crate::terminal::holder::run_pty_child_exec_from_json(&args.spec_json)
         },
         AtcdCommand::PtyHolder(args) => {
-            crate::pty_holder::run_pty_holder_from_spec_json(&args.spec_json)
+            crate::terminal::holder::run_pty_holder_from_spec_json(&args.spec_json)
         },
         AtcdCommand::Serve => crate::serve::run_serve_cli(),
     }
