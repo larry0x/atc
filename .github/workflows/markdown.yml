@@ -20,6 +20,7 @@ on:
       - ".github/workflows/markdown.yml"
       - "flake.nix"
       - "flake.lock"
+      - "base.just"
       - "justfile"
       - ".gitignore"
   pull_request:
@@ -31,6 +32,7 @@ on:
       - ".github/workflows/markdown.yml"
       - "flake.nix"
       - "flake.lock"
+      - "base.just"
       - "justfile"
       - ".gitignore"
 

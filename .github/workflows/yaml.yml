@@ -19,6 +19,7 @@ on:
       - "**.yml"
       - "flake.nix"
       - "flake.lock"
+      - "base.just"
       - "justfile"
       - ".gitignore"
   pull_request:
@@ -29,6 +30,7 @@ on:
       - "**.yml"
       - "flake.nix"
       - "flake.lock"
+      - "base.just"
       - "justfile"
       - ".gitignore"
 
