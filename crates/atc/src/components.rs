@@ -66,8 +66,8 @@ pub use {
     icons::{AtcAssetSource, IconName},
     input::{
         InputField, InputFieldState, InputFieldStyle, RadioCard, RadioCardStyle, SelectTrigger,
-        SelectTriggerState, SelectTriggerStyle, resolve_input_field_style,
-        resolve_radio_card_style, resolve_select_trigger_style,
+        SelectTriggerState, SelectTriggerStyle, TextInputState, clamp_cursor_to_char_boundary,
+        resolve_input_field_style, resolve_radio_card_style, resolve_select_trigger_style,
     },
     list_row::{
         AgentRow, ListRowStyle, Tab, TabCloseButton, TabCloseState, TabCloseVisual, TabKind,

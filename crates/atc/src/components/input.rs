@@ -8,8 +8,9 @@ use {
         typography::{FontRole, TypeScale, TypeWeight},
     },
     gpui::{
-        App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-        SharedString, StatefulInteractiveElement, Styled, Window, div,
+        AnyElement, App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement,
+        KeyDownEvent, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+        Window, div,
     },
 };
 
@@ -62,6 +63,162 @@ pub const fn resolve_input_field_style(state: InputFieldState) -> InputFieldStyl
     }
 }
 
+/// Boxed key-down event handler attached to an interactive [`InputField`].
+type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
+
+/// Clamps `byte_index` to the nearest valid UTF-8 character boundary at or before `byte_index`.
+pub fn clamp_cursor_to_char_boundary(text: &str, byte_index: usize) -> usize {
+    let mut index = byte_index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Pure single-line UTF-8 text editing state with character-boundary-safe cursor operations.
+///
+/// Strips `\r` and `\n` on insertion/paste so single-line inputs (such as the `~/`
+/// workspace path input) can never accumulate embedded line breaks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextInputState {
+    text: String,
+    cursor_byte: usize,
+}
+
+impl TextInputState {
+    /// Creates a new [`TextInputState`] initialized with `initial` and the cursor at the end.
+    pub fn new(initial: impl Into<String>) -> Self {
+        let mut state = Self::default();
+        state.insert_str(&initial.into());
+        state
+    }
+
+    /// Returns the full current single-line text.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns the current cursor position as a valid UTF-8 byte offset within [`Self::text`].
+    pub const fn cursor_byte(&self) -> usize {
+        self.cursor_byte
+    }
+
+    /// Returns the slice of text strictly before the cursor.
+    pub fn text_before_cursor(&self) -> &str {
+        self.text.get(..self.cursor_byte).unwrap_or("")
+    }
+
+    /// Returns the slice of text strictly after the cursor.
+    pub fn text_after_cursor(&self) -> &str {
+        self.text.get(self.cursor_byte..).unwrap_or("")
+    }
+
+    /// Inserts `s` at the cursor after stripping `\r` and `\n`, advancing the cursor.
+    pub fn insert_str(&mut self, s: &str) {
+        let sanitized: String = s.chars().filter(|&ch| ch != '\r' && ch != '\n').collect();
+        if sanitized.is_empty() {
+            return;
+        }
+        self.text.insert_str(self.cursor_byte, &sanitized);
+        self.cursor_byte += sanitized.len();
+    }
+
+    /// Deletes the Unicode scalar value immediately preceding the cursor.
+    pub fn backspace(&mut self) -> bool {
+        let Some((prev_byte, _)) = self.text_before_cursor().char_indices().next_back() else {
+            return false;
+        };
+        self.text.drain(prev_byte..self.cursor_byte);
+        self.cursor_byte = prev_byte;
+        true
+    }
+
+    /// Deletes the Unicode scalar value immediately following the cursor.
+    pub fn delete(&mut self) -> bool {
+        let Some(next_char) = self.text_after_cursor().chars().next() else {
+            return false;
+        };
+        let end_byte = self.cursor_byte + next_char.len_utf8();
+        self.text.drain(self.cursor_byte..end_byte);
+        true
+    }
+
+    /// Moves the cursor one Unicode scalar value to the left.
+    pub fn move_left(&mut self) -> bool {
+        let Some((prev_byte, _)) = self.text_before_cursor().char_indices().next_back() else {
+            return false;
+        };
+        self.cursor_byte = prev_byte;
+        true
+    }
+
+    /// Moves the cursor one Unicode scalar value to the right.
+    pub fn move_right(&mut self) -> bool {
+        let Some(next_char) = self.text_after_cursor().chars().next() else {
+            return false;
+        };
+        self.cursor_byte += next_char.len_utf8();
+        true
+    }
+
+    /// Moves the cursor to the start of the line (`byte 0`).
+    pub fn move_home(&mut self) -> bool {
+        if self.cursor_byte == 0 {
+            return false;
+        }
+        self.cursor_byte = 0;
+        true
+    }
+
+    /// Moves the cursor to the end of the line.
+    pub fn move_end(&mut self) -> bool {
+        if self.cursor_byte == self.text.len() {
+            return false;
+        }
+        self.cursor_byte = self.text.len();
+        true
+    }
+
+    /// Clears all text and resets the cursor to `0`.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor_byte = 0;
+    }
+
+    /// Applies one GPUI keystroke (`key`, optional `key_char`, and whether platform/control
+    /// modifiers are held). Returns `true` if the buffer or cursor changed.
+    pub fn apply_keystroke(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        has_platform_or_ctrl: bool,
+    ) -> bool {
+        if has_platform_or_ctrl {
+            return false;
+        }
+        match key {
+            "backspace" => self.backspace(),
+            "delete" => self.delete(),
+            "left" => self.move_left(),
+            "right" => self.move_right(),
+            "home" => self.move_home(),
+            "end" => self.move_end(),
+            "enter" | "escape" | "tab" | "up" | "down" => false,
+            _ => {
+                let Some(text) = key_char else {
+                    return false;
+                };
+                let printable: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                if printable.is_empty() {
+                    return false;
+                }
+                self.insert_str(&printable);
+                true
+            },
+        }
+    }
+}
+
 /// Single-line input container implementing `UI/InputField` (`32px` height, optional non-deletable `~/` prefix).
 #[derive(IntoElement)]
 pub struct InputField {
@@ -70,10 +227,14 @@ pub struct InputField {
     icon: Option<IconName>,
     prefix: Option<SharedString>,
     value: SharedString,
+    cursor_byte: Option<usize>,
+    content: Option<AnyElement>,
     placeholder: Option<SharedString>,
     font_role: FontRole,
     full_width: bool,
+    focus_handle: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
+    on_key_down: Option<KeyDownHandler>,
 }
 
 impl InputField {
@@ -85,10 +246,14 @@ impl InputField {
             icon: None,
             prefix: None,
             value: value.into(),
+            cursor_byte: None,
+            content: None,
             placeholder: None,
             font_role: FontRole::Mono,
             full_width: false,
+            focus_handle: None,
             on_click: None,
+            on_key_down: None,
         }
     }
 
@@ -110,6 +275,21 @@ impl InputField {
         self
     }
 
+    /// Sets the UTF-8 byte offset where the focused caret renders inside `value`.
+    ///
+    /// When omitted, the caret renders at the end of `value`.
+    pub const fn cursor_byte(mut self, byte_index: usize) -> Self {
+        self.cursor_byte = Some(byte_index);
+        self
+    }
+
+    /// Embeds a custom editable element (for example a GPUI `EntityInputHandler` view)
+    /// inside `InputField`'s styled frame after any leading icon and non-deletable prefix.
+    pub fn content(mut self, element: impl IntoElement) -> Self {
+        self.content = Some(element.into_any_element());
+        self
+    }
+
     /// Sets placeholder text rendered when `value` is empty.
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = Some(placeholder.into());
@@ -128,12 +308,27 @@ impl InputField {
         self
     }
 
+    /// Attaches a GPUI [`FocusHandle`] so this input receives keyboard focus and key events.
+    pub fn focus_handle(mut self, handle: &FocusHandle) -> Self {
+        self.focus_handle = Some(handle.clone());
+        self
+    }
+
     /// Registers a click handler invoked when the field is clicked.
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    /// Registers a key-down handler invoked while this input holds keyboard focus.
+    pub fn on_key_down(
+        mut self,
+        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_key_down = Some(Box::new(handler));
         self
     }
 }
@@ -193,13 +388,57 @@ impl RenderOnce for InputField {
             );
         }
 
-        if self.value.is_empty() {
+        if let Some(custom_content) = self.content {
+            text_row = text_row.child(custom_content);
+        } else if self.value.is_empty() {
+            if style.show_caret {
+                text_row = text_row.child(
+                    div()
+                        .w(LayoutMetric::CaretW.px())
+                        .h(LayoutMetric::CaretH.px())
+                        .flex_shrink_0()
+                        .bg(theme.color(ColorToken::Accent)),
+                );
+            }
             if let Some(placeholder) = self.placeholder {
                 text_row = text_row.child(
                     div()
                         .text_color(theme.color(ColorToken::InkSubtle))
                         .truncate()
                         .child(placeholder),
+                );
+            }
+        } else if style.show_caret {
+            let value_str = self.value.as_ref();
+            let split = clamp_cursor_to_char_boundary(
+                value_str,
+                self.cursor_byte.unwrap_or(value_str.len()),
+            );
+            let before = value_str.get(..split).unwrap_or("").to_owned();
+            let after = value_str.get(split..).unwrap_or("").to_owned();
+
+            if !before.is_empty() {
+                text_row = text_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(theme.color(ColorToken::Ink))
+                        .whitespace_nowrap()
+                        .child(before),
+                );
+            }
+            text_row = text_row.child(
+                div()
+                    .w(LayoutMetric::CaretW.px())
+                    .h(LayoutMetric::CaretH.px())
+                    .flex_shrink_0()
+                    .bg(theme.color(ColorToken::Accent)),
+            );
+            if !after.is_empty() {
+                text_row = text_row.child(
+                    div()
+                        .text_color(theme.color(ColorToken::Ink))
+                        .truncate()
+                        .child(after),
                 );
             }
         } else {
@@ -211,20 +450,18 @@ impl RenderOnce for InputField {
             );
         }
 
-        if style.show_caret {
-            text_row = text_row.child(
-                div()
-                    .w(LayoutMetric::CaretW.px())
-                    .h(LayoutMetric::CaretH.px())
-                    .flex_shrink_0()
-                    .bg(theme.color(ColorToken::Accent)),
-            );
-        }
-
         root = root.child(text_row);
 
+        if let Some(focus_handle) = self.focus_handle {
+            root = root.track_focus(&focus_handle).cursor_text();
+        }
         if let Some(handler) = self.on_click {
-            root = root.cursor_pointer().on_click(move |event, window, cx| {
+            root = root.cursor_text().on_click(move |event, window, cx| {
+                handler(event, window, cx);
+            });
+        }
+        if let Some(handler) = self.on_key_down {
+            root = root.on_key_down(move |event, window, cx| {
                 handler(event, window, cx);
             });
         }
@@ -675,5 +912,121 @@ mod tests {
         assert_eq!(radio_disabled.opacity, 0.55);
         assert!(!radio_disabled.show_dot);
         assert!(!radio_disabled.clickable);
+    }
+
+    #[test]
+    fn text_input_state_edits_ascii_moves_cursor_and_clamps_boundaries() {
+        let mut state = TextInputState::new("atc");
+        assert_eq!(state.text(), "atc");
+        assert_eq!(state.cursor_byte(), 3);
+        assert_eq!(state.text_before_cursor(), "atc");
+        assert_eq!(state.text_after_cursor(), "");
+
+        // Moving right or deleting at the end is a no-op.
+        assert!(!state.move_right());
+        assert!(!state.delete());
+        assert!(!state.move_end());
+
+        // Move left twice -> between 'a' and 't', then insert "bc".
+        assert!(state.move_left());
+        assert!(state.move_left());
+        assert_eq!(state.text_before_cursor(), "a");
+        assert_eq!(state.text_after_cursor(), "tc");
+        state.insert_str("bc");
+        assert_eq!(state.text(), "abctc");
+        assert_eq!(state.text_before_cursor(), "abc");
+        assert_eq!(state.text_after_cursor(), "tc");
+
+        // Backspace deletes 'c'; delete removes 't'.
+        assert!(state.backspace());
+        assert_eq!(state.text(), "abtc");
+        assert!(state.delete());
+        assert_eq!(state.text(), "abc");
+
+        // Home moves to 0; left/backspace at 0 are no-ops.
+        assert!(state.move_home());
+        assert_eq!(state.cursor_byte(), 0);
+        assert!(!state.move_home());
+        assert!(!state.move_left());
+        assert!(!state.backspace());
+
+        // End moves back to len; clear resets both text and cursor.
+        assert!(state.move_end());
+        assert_eq!(state.cursor_byte(), 3);
+        state.clear();
+        assert_eq!(state.text(), "");
+        assert_eq!(state.cursor_byte(), 0);
+    }
+
+    #[test]
+    fn text_input_state_handles_multibyte_utf8_emoji_and_newline_stripping() {
+        // Initial construction strips CR/LF and places cursor at end.
+        let mut state = TextInputState::new("café\r\n🚀");
+        assert_eq!(state.text(), "café🚀");
+        assert_eq!(state.cursor_byte(), "café🚀".len());
+
+        // Clamping mid-codepoint offsets snaps to a valid UTF-8 boundary.
+        let rocket_start = "café".len();
+        assert_eq!(
+            clamp_cursor_to_char_boundary(state.text(), rocket_start + 2),
+            rocket_start
+        );
+        assert_eq!(
+            clamp_cursor_to_char_boundary(state.text(), 999),
+            state.text().len()
+        );
+
+        // Move left across 4-byte emoji and 2-byte 'é'.
+        assert!(state.move_left());
+        assert_eq!(state.text_before_cursor(), "café");
+        assert_eq!(state.text_after_cursor(), "🚀");
+
+        assert!(state.move_left());
+        assert_eq!(state.text_before_cursor(), "caf");
+        assert_eq!(state.text_after_cursor(), "é🚀");
+
+        // Paste multiline UTF-8 text in the middle; newlines must be stripped.
+        state.insert_str("日本語\nline2\r\n");
+        assert_eq!(state.text(), "caf日本語line2é🚀");
+        assert_eq!(state.text_before_cursor(), "caf日本語line2");
+        assert_eq!(state.text_after_cursor(), "é🚀");
+
+        // Delete removes 'é' cleanly without splitting bytes; backspace removes '2'.
+        assert!(state.delete());
+        assert_eq!(state.text(), "caf日本語line2🚀");
+        assert!(state.backspace());
+        assert_eq!(state.text(), "caf日本語line🚀");
+    }
+
+    #[test]
+    fn text_input_state_apply_keystroke_filters_modifiers_and_control_keys() {
+        let mut state = TextInputState::new("ab");
+
+        // Shortcut chords (Cmd/Ctrl) must be ignored so callers handle clipboard/commands.
+        assert!(!state.apply_keystroke("v", Some("v"), true));
+        assert!(!state.apply_keystroke("backspace", None, true));
+        assert_eq!(state.text(), "ab");
+
+        // Printable input inserts at cursor.
+        assert!(state.apply_keystroke("c", Some("c"), false));
+        assert_eq!(state.text(), "abc");
+
+        // Non-editable keys and control characters return false without mutating buffer.
+        assert!(!state.apply_keystroke("enter", Some("\n"), false));
+        assert!(!state.apply_keystroke("escape", None, false));
+        assert!(!state.apply_keystroke("tab", Some("\t"), false));
+        assert!(!state.apply_keystroke("x", Some("\u{0007}"), false));
+        assert_eq!(state.text(), "abc");
+
+        // Navigation and deletion keys mutate cursor/text and return true.
+        assert!(state.apply_keystroke("home", None, false));
+        assert_eq!(state.cursor_byte(), 0);
+        assert!(state.apply_keystroke("right", None, false));
+        assert_eq!(state.cursor_byte(), 1);
+        assert!(state.apply_keystroke("delete", None, false));
+        assert_eq!(state.text(), "ac");
+        assert!(state.apply_keystroke("end", None, false));
+        assert!(state.apply_keystroke("backspace", None, false));
+        assert_eq!(state.text(), "a");
     }
 }

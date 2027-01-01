@@ -572,13 +572,30 @@ impl RenderOnce for TabCloseButton {
                 );
             },
             TabCloseVisual::DirtyDot { color } => {
-                let hover_bg = theme.color(ColorToken::DangerSoft);
-                root = root.hover(move |s| s.bg(hover_bg)).child(
-                    div()
-                        .size(LayoutMetric::DirtyDotSize.px())
-                        .rounded(Radius::Full.px())
-                        .bg(theme.color(color)),
-                );
+                let dot_layer = div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(1.0)
+                    .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                    .child(
+                        div()
+                            .size(LayoutMetric::DirtyDotSize.px())
+                            .rounded(Radius::Full.px())
+                            .bg(theme.color(color)),
+                    );
+                let close_layer = div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(0.0)
+                    .group_hover(group_name, |s| s.opacity(1.0))
+                    .child(render_icon(IconName::Close, danger));
+                root = root.relative().child(dot_layer).child(close_layer);
             },
         }
 

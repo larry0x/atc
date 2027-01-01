@@ -18,9 +18,9 @@ use {
             DropdownMenu, FontRole, HostOptionRow, HostOptionState, IconButton, IconName,
             InputField, InputFieldState, LayoutMetric, ModalTone, ModeToggler, PathSuggestionKind,
             PathSuggestionRow, Pill, RadioCard, Radius, SelectTrigger, SelectTriggerState,
-            SortButton, Space, SplitMode, SplitToggle, Stroke, Tab, TabKind, Theme, TypeScale,
-            TypeWeight, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
-            WorkspaceSortOrder, render_icon,
+            SortButton, Space, SplitMode, SplitToggle, Stroke, Tab, TabKind, TextInputState, Theme,
+            TypeScale, TypeWeight, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow,
+            WorkspaceRowState, WorkspaceSortOrder, render_icon,
         },
         config::ThemeName,
     },
@@ -32,20 +32,6 @@ use {
     },
     std::time::Instant,
 };
-
-const SWATCH_TOKENS: [ColorToken; 11] = [
-    ColorToken::Canvas,
-    ColorToken::Chrome,
-    ColorToken::Surface,
-    ColorToken::SurfaceRaised,
-    ColorToken::Selection,
-    ColorToken::Border,
-    ColorToken::Ink,
-    ColorToken::Accent,
-    ColorToken::Success,
-    ColorToken::Warning,
-    ColorToken::Danger,
-];
 
 const SAMPLE_HOSTS: [(&str, &str, bool); 3] = [
     (
@@ -59,6 +45,8 @@ const SAMPLE_HOSTS: [(&str, &str, bool); 3] = [
 
 struct DesignSystemGallery {
     focus_handle: FocusHandle,
+    path_input_focus: FocusHandle,
+    path_input: TextInputState,
     theme_name: ThemeName,
     directory_mode: DirectoryMode,
     split_mode: SplitMode,
@@ -80,6 +68,8 @@ impl DesignSystemGallery {
     fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            path_input_focus: cx.focus_handle(),
+            path_input: TextInputState::new("workspace/local/atc"),
             theme_name: ThemeName::Light,
             directory_mode: DirectoryMode::Code,
             split_mode: SplitMode::Split,
@@ -254,7 +244,7 @@ impl DesignSystemGallery {
 
     fn render_tokens_and_icons(&self, theme: &Theme) -> impl IntoElement {
         let mut swatches = div().flex().flex_row().flex_wrap().gap(Space::Space2.px());
-        for token in SWATCH_TOKENS {
+        for token in ColorToken::ALL {
             let rgba = theme.color_rgba(token);
             swatches = swatches.child(
                 div()
@@ -363,7 +353,7 @@ impl DesignSystemGallery {
         Self::section_card(
             theme,
             "1. Tokens & Icons",
-            "Semantic UI color tokens, 3-size typography scale, and all 23 embedded monochrome SVG icons",
+            "All 33 semantic UI color tokens, 3-size typography scale, and all 23 embedded monochrome SVG icons",
         )
         .child(swatches)
         .child(typography_scale)
@@ -780,11 +770,75 @@ impl DesignSystemGallery {
         )
     }
 
-    fn render_inputs_and_menus(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_inputs_and_menus(
+        &self,
+        window: &Window,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let input_focused = self.path_input_focus.is_focused(window);
         let inputs_col = div()
             .flex()
             .flex_col()
             .gap(Space::Space2.px())
+            .child(
+                InputField::new("input-interactive", self.path_input.text().to_owned())
+                    .icon(IconName::Folder)
+                    .prefix("~/")
+                    .placeholder("type workspace subpath…")
+                    .state(if input_focused {
+                        InputFieldState::Focused
+                    } else {
+                        InputFieldState::Default
+                    })
+                    .cursor_byte(self.path_input.cursor_byte())
+                    .focus_handle(&self.path_input_focus)
+                    .on_click(cx.listener(|this, _e, window, cx| {
+                        window.focus(&this.path_input_focus, cx);
+                        this.last_action = SharedString::new_static(
+                            "Focused interactive ~/ input — type, paste, or press Escape",
+                        );
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            window.focus(&this.focus_handle, cx);
+                            this.last_action =
+                                SharedString::new_static("Blurred interactive ~/ input via Escape");
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        let has_platform_or_ctrl =
+                            event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+                        if has_platform_or_ctrl && event.keystroke.key.eq_ignore_ascii_case("v") {
+                            if let Some(pasted) =
+                                cx.read_from_clipboard().and_then(|item| item.text())
+                            {
+                                this.path_input.insert_str(&pasted);
+                                this.last_action = SharedString::from(format!(
+                                    "Input value: ~/{}",
+                                    this.path_input.text()
+                                ));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        if this.path_input.apply_keystroke(
+                            &event.keystroke.key,
+                            event.keystroke.key_char.as_deref(),
+                            has_platform_or_ctrl,
+                        ) {
+                            this.last_action = SharedString::from(format!(
+                                "Input value: ~/{}",
+                                this.path_input.text()
+                            ));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    })),
+            )
             .child(
                 InputField::new("input-default", "workspace/local/atc")
                     .icon(IconName::Folder)
@@ -1038,7 +1092,7 @@ impl DesignSystemGallery {
 }
 
 impl Render for DesignSystemGallery {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<Theme>().cloned().unwrap_or_default();
 
         let body = div()
@@ -1062,7 +1116,7 @@ impl Render for DesignSystemGallery {
                     .child(self.render_badges_and_status(&theme))
                     .child(self.render_tabs(&theme, cx))
                     .child(self.render_sidebar_rows(&theme, cx))
-                    .child(self.render_inputs_and_menus(&theme, cx))
+                    .child(self.render_inputs_and_menus(window, &theme, cx))
                     .child(self.render_banners_and_modal(&theme, cx)),
             );
 
