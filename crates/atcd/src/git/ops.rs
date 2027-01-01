@@ -59,9 +59,11 @@ const STRIPPED_GIT_ENV_VARS: [&str; 7] = [
 ];
 
 /// Optional environment overrides for `git` CLI invocations (used in tests to isolate global
-/// gitignore and configuration without mutating process-global environment variables).
+/// gitignore, configuration, and executable path without mutating process-global environment
+/// variables).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitEnv {
+    pub git_executable: Option<PathBuf>,
     pub git_config_global: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
     pub home: Option<PathBuf>,
@@ -127,7 +129,11 @@ pub async fn run_git_command(
     timeout: Duration,
     max_stdout_bytes: usize,
 ) -> Result<GitCommandOutput, GitExecError> {
-    let mut cmd = Command::new("git");
+    let program = git_env
+        .git_executable
+        .as_deref()
+        .unwrap_or_else(|| Path::new("git"));
+    let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
         .args(args)
         .stdin(if stdin_bytes.is_some() {
@@ -1198,7 +1204,37 @@ fn ensure_file_diff_fits_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        std::{os::unix::fs::PermissionsExt, time::Instant},
+        uuid::Uuid,
+    };
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn create(prefix: &str) -> io::Result<Self> {
+            let path = PathBuf::from(format!(
+                "/tmp/{prefix}-{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn join_repo_path_and_null_oid_helpers_handle_root_subdir_and_sha_lengths()
@@ -1226,27 +1262,74 @@ mod tests {
     #[tokio::test]
     async fn compute_workspace_git_summary_and_context_distinguishes_timeout_from_non_git()
     -> Result<(), Box<dyn core::error::Error>> {
-        let dir = PathBuf::from(format!("/tmp/atc-git-timeout-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        let canon =
-            CanonicalWorkspacePath::try_new(fs::canonicalize(&dir)?.to_str().ok_or("utf8")?)?;
-        let env = GitEnv {
+        let temp = TempDirGuard::create("atc-git-timeout")?;
+        let workspace_dir = temp.path().join("workspace");
+        fs::create_dir_all(&workspace_dir)?;
+        let canon = CanonicalWorkspacePath::try_new(
+            fs::canonicalize(&workspace_dir)?.to_str().ok_or("utf8")?,
+        )?;
+
+        let mock_git = temp.path().join("mock-git.sh");
+        fs::write(&mock_git, "#!/bin/sh\nexec sleep 30\n")?;
+        fs::set_permissions(&mock_git, fs::Permissions::from_mode(0o755))?;
+
+        // Deterministic sleeping mock `git` guarantees the subprocess outlives the short timeout,
+        // triggering `ProbeFailed` (not `NotAGitRepo`) and terminating the process group promptly.
+        let timeout_env = GitEnv {
+            git_executable: Some(mock_git),
             disable_system_config: true,
             ..GitEnv::default()
         };
-
-        // Zero-duration timeout triggers `ProbeFailed` (not `NotAGitRepo`).
-        let timed_out =
-            compute_workspace_git_summary_and_context(&canon, &env, Duration::ZERO).await;
+        let started = Instant::now();
+        let timed_out = compute_workspace_git_summary_and_context(
+            &canon,
+            &timeout_env,
+            Duration::from_millis(100),
+        )
+        .await;
         assert_eq!(timed_out, GitSummaryProbeOutcome::ProbeFailed);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timed-out git probe must terminate the sleeping process group promptly"
+        );
 
-        // Normal timeout on a plain directory confirms `NotAGitRepo`.
+        // Normal timeout with real `git` on a plain directory confirms `NotAGitRepo`.
+        let real_env = GitEnv {
+            disable_system_config: true,
+            ..GitEnv::default()
+        };
         let confirmed =
-            compute_workspace_git_summary_and_context(&canon, &env, Duration::from_secs(5)).await;
+            compute_workspace_git_summary_and_context(&canon, &real_env, Duration::from_secs(5))
+                .await;
         assert_eq!(confirmed, GitSummaryProbeOutcome::NotAGitRepo);
 
-        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_git_command_maps_missing_git_executable_override_to_git_not_found()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let temp = TempDirGuard::create("atc-git-not-found")?;
+        let missing_git = temp.path().join("nonexistent-git");
+        let env = GitEnv {
+            git_executable: Some(missing_git),
+            disable_system_config: true,
+            ..GitEnv::default()
+        };
+        let err = run_git_command(
+            temp.path(),
+            &["--version"],
+            None,
+            &env,
+            Duration::from_secs(5),
+            DEFAULT_GIT_META_STDOUT_LIMIT,
+        )
+        .await
+        .expect_err("missing git executable override must fail");
+        assert!(
+            matches!(err, GitExecError::GitNotFound),
+            "expected GitExecError::GitNotFound, got {err:?}"
+        );
         Ok(())
     }
 }
