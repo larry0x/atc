@@ -1,8 +1,11 @@
+pub mod client;
 pub mod codec;
 pub mod flow;
 pub mod holder;
+pub mod tab;
 
 pub use crate::acp::{
+    client::{AcpHolderClient, AcpHolderReader, AcpHolderWriter},
     codec::{
         ACP_CLIENT_NAME, ACP_CLIENT_VERSION, AcpCodecError, AcpJsonRpcDecoder, IncomingAcpMessage,
         IncomingAcpResponse, MAX_ACP_LINE_BYTES, build_auto_permission_response,
@@ -25,6 +28,15 @@ pub use crate::acp::{
         DEFAULT_ACP_HANDSHAKE_TIMEOUT, DEFAULT_ACP_HOLDER_READINESS_TIMEOUT,
         DEFAULT_ACP_SHUTDOWN_GRACE_TIMEOUT, MAX_STDERR_RING_BYTES, run_acp_child_exec_from_json,
         run_acp_holder_from_spec_json, run_acp_holder_process, spawn_acp_holder_async,
+    },
+    tab::{
+        ACP_HOLDER_RECONNECT_INITIAL_BACKOFF, ACP_HOLDER_RECONNECT_MAX_BACKOFF, AcpCloseHandoff,
+        AcpHelloEffects, AcpSupervisorCmd, AcpSupervisorEvent, ActiveAgentTab,
+        AgentStartupReattachOutcome, AgentTabPhase, CloseAcpHolderPlan, ClosingAgentTab,
+        CreatingAgentTab, MAX_PENDING_AGENT_PROMPT_BYTES, MAX_PENDING_AGENT_REQUESTS,
+        PendingAgentRequest, STARTUP_REATTACH_DEADLINE, cleanup_agent_tab_artifacts,
+        reattach_persisted_agent_tabs_in_parallel, spawn_acp_holder_supervisor,
+        terminate_acp_holder_and_cleanup,
     },
 };
 use {
