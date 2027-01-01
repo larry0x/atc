@@ -183,14 +183,14 @@ fn validate_unix_socket_path(value: &str) -> Result<(), EndpointError> {
     if value.is_empty() {
         return Err(EndpointError::EmptyUnixPath);
     }
-    if value.trim() != value {
-        return Err(EndpointError::SurroundingWhitespace);
-    }
     if value.chars().any(char::is_control) {
         return Err(EndpointError::InvalidUnixPathControlCharacter);
     }
     if !value.starts_with('/') {
         return Err(EndpointError::RelativeUnixPath);
+    }
+    if value.trim() != value {
+        return Err(EndpointError::SurroundingWhitespace);
     }
     if value.ends_with('/')
         || value.ends_with("/.")
@@ -1053,6 +1053,7 @@ endpoint = "tcp://100.64.0.12:7640"
             ("unix://", EndpointError::EmptyUnixPath),
             ("unix://relative.sock", EndpointError::RelativeUnixPath),
             ("unix://./atcd.sock", EndpointError::RelativeUnixPath),
+            ("unix:// /tmp/a.sock", EndpointError::RelativeUnixPath),
             ("unix:///", EndpointError::InvalidUnixPathDirectory),
             ("unix:///tmp/dir/", EndpointError::InvalidUnixPathDirectory),
             ("unix:///tmp/.", EndpointError::InvalidUnixPathDirectory),
@@ -1129,6 +1130,16 @@ endpoint = "tcp://100.64.0.12:7640"
             );
         }
 
+        // Direct `UnixSocketPath` diagnostic ordering: control characters before whitespace.
+        assert_eq!(
+            UnixSocketPath::try_new("/tmp/a.sock\n"),
+            Err(EndpointError::InvalidUnixPathControlCharacter)
+        );
+        assert_eq!(
+            UnixSocketPath::try_new("/tmp/a.sock "),
+            Err(EndpointError::SurroundingWhitespace)
+        );
+
         // `Hostname` is strictly disjoint from IPv4 literals.
         assert_eq!(
             Hostname::try_new("127.0.0.1"),
@@ -1170,6 +1181,16 @@ endpoint = "tcp://100.64.0.12:7640"
     }
 
     #[derive(Debug, Deserialize)]
+    struct UnixSocketPathTomlWrapper {
+        path: UnixSocketPath,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct HostnameTomlWrapper {
+        host: Hostname,
+    }
+
+    #[derive(Debug, Deserialize)]
     struct EndpointTomlWrapper {
         endpoint: MachineEndpoint,
     }
@@ -1184,6 +1205,30 @@ endpoint = "tcp://100.64.0.12:7640"
             proptest::prop_assert_eq!(direct.is_ok(), via_de.is_ok());
             if let (Ok(a), Ok(b)) = (direct, via_de) {
                 proptest::prop_assert_eq!(a, b.font);
+            }
+        }
+
+        #[test]
+        fn unix_socket_path_try_new_matches_toml_deserialization(raw in ".*") {
+            let encoded_doc = format!("path = {}\n", encode_toml_basic_string(&raw));
+            let direct = UnixSocketPath::try_new(&raw);
+            let via_de: Result<UnixSocketPathTomlWrapper, _> = toml::from_str(&encoded_doc);
+
+            proptest::prop_assert_eq!(direct.is_ok(), via_de.is_ok());
+            if let (Ok(a), Ok(b)) = (direct, via_de) {
+                proptest::prop_assert_eq!(a, b.path);
+            }
+        }
+
+        #[test]
+        fn hostname_try_new_matches_toml_deserialization(raw in ".*") {
+            let encoded_doc = format!("host = {}\n", encode_toml_basic_string(&raw));
+            let direct = Hostname::try_new(&raw);
+            let via_de: Result<HostnameTomlWrapper, _> = toml::from_str(&encoded_doc);
+
+            proptest::prop_assert_eq!(direct.is_ok(), via_de.is_ok());
+            if let (Ok(a), Ok(b)) = (direct, via_de) {
+                proptest::prop_assert_eq!(a, b.host);
             }
         }
 
