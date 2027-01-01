@@ -11,7 +11,7 @@ use {
     atc_protocol::{ActivityStatus, HarnessKind},
     gpui::{
         App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-        SharedString, StatefulInteractiveElement, Styled, Window, div,
+        SharedString, StatefulInteractiveElement, Styled, Window, div, transparent_black,
     },
 };
 
@@ -614,10 +614,16 @@ impl RenderOnce for TabCloseButton {
 pub struct TabStyle {
     pub bg: Option<ColorToken>,
     pub hover_bg: Option<ColorToken>,
+    /// Border thickness reserved in both selected and unselected states so switching
+    /// selection never shifts neighboring tabs horizontally.
+    pub border_stroke: Stroke,
     pub border: Option<ColorToken>,
     pub text: ColorToken,
     pub hover_text: ColorToken,
     pub weight: TypeWeight,
+    /// Font weight reserved for title layout width in both states so switching
+    /// between `Regular` and `Medium` never changes the width of a tab.
+    pub layout_weight: TypeWeight,
 }
 
 /// Resolves semantic tokens for `UI/Tab` matching `design/atc.fig`.
@@ -626,19 +632,23 @@ pub const fn resolve_tab_style(selected: bool) -> TabStyle {
         TabStyle {
             bg: Some(ColorToken::SurfaceRaised),
             hover_bg: None,
+            border_stroke: Stroke::Thin,
             border: Some(ColorToken::Border),
             text: ColorToken::Ink,
             hover_text: ColorToken::Ink,
             weight: TypeWeight::Medium,
+            layout_weight: TypeWeight::Medium,
         }
     } else {
         TabStyle {
             bg: None,
             hover_bg: Some(ColorToken::Hover),
+            border_stroke: Stroke::Thin,
             border: None,
             text: ColorToken::InkMuted,
             hover_text: ColorToken::Ink,
             weight: TypeWeight::Regular,
+            layout_weight: TypeWeight::Medium,
         }
     }
 }
@@ -742,6 +752,26 @@ impl RenderOnce for Tab {
                 kind_icon.group_hover(tab_group.clone(), move |s| s.text_color(hover_text_color));
         }
 
+        let mut title_slot = div().relative().flex_1().min_w(Space::Zero.px());
+        if style.weight == style.layout_weight {
+            title_slot = title_slot.child(
+                div()
+                    .font_weight(style.layout_weight.font_weight())
+                    .truncate()
+                    .child(self.title),
+            );
+        } else {
+            title_slot = title_slot
+                .child(
+                    div()
+                        .font_weight(style.layout_weight.font_weight())
+                        .truncate()
+                        .invisible()
+                        .child(self.title.clone()),
+                )
+                .child(div().absolute().inset_0().truncate().child(self.title));
+        }
+
         let mut root = apply_text_style(
             div().id(tab_id).group(tab_group),
             &theme,
@@ -756,28 +786,23 @@ impl RenderOnce for Tab {
         .pr(Space::Space1.px())
         .gap(Space::Space2.px())
         .rounded(Radius::Default.px())
+        .border(style.border_stroke.px())
+        .border_color(
+            style
+                .border
+                .map_or_else(transparent_black, |token| theme.color(token)),
+        )
         .flex()
         .flex_row()
         .items_center()
         .text_color(theme.color(style.text))
         .cursor_pointer()
         .child(kind_icon)
-        .child(
-            div()
-                .flex_1()
-                .min_w(Space::Zero.px())
-                .truncate()
-                .child(self.title),
-        )
+        .child(title_slot)
         .child(close_btn);
 
         if let Some(bg) = style.bg {
             root = root.bg(theme.color(bg));
-        }
-        if let Some(border) = style.border {
-            root = root
-                .border(Stroke::Thin.px())
-                .border_color(theme.color(border));
         }
         if let Some(hover_bg) = style.hover_bg {
             let hover_bg_color = theme.color(hover_bg);
@@ -837,15 +862,24 @@ mod tests {
 
         let unselected = resolve_tab_style(false);
         assert_eq!(unselected.bg, None);
+        assert_eq!(unselected.border_stroke, Stroke::Thin);
         assert_eq!(unselected.border, None);
         assert_eq!(unselected.text, ColorToken::InkMuted);
         assert_eq!(unselected.weight, TypeWeight::Regular);
+        assert_eq!(unselected.layout_weight, TypeWeight::Medium);
 
         let selected = resolve_tab_style(true);
         assert_eq!(selected.bg, Some(ColorToken::SurfaceRaised));
+        assert_eq!(selected.border_stroke, Stroke::Thin);
         assert_eq!(selected.border, Some(ColorToken::Border));
         assert_eq!(selected.text, ColorToken::Ink);
         assert_eq!(selected.weight, TypeWeight::Medium);
+        assert_eq!(selected.layout_weight, TypeWeight::Medium);
+
+        // Selected and unselected tabs must reserve identical horizontal border and
+        // title-weight geometry so switching tabs never shifts the tab bar.
+        assert_eq!(selected.border_stroke, unselected.border_stroke);
+        assert_eq!(selected.layout_weight, unselected.layout_weight);
 
         assert_eq!(
             resolve_tab_close_visual(false, false),
