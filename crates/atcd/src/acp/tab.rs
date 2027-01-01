@@ -200,6 +200,7 @@ pub struct ActiveAgentTab {
     next_request_id: AcpHolderRequestId,
     pending_requests: HashMap<AcpHolderRequestId, (PendingAgentRequest, usize)>,
     pending_prompt_bytes: usize,
+    db_sync_dirty: bool,
 }
 
 impl ActiveAgentTab {
@@ -231,6 +232,7 @@ impl ActiveAgentTab {
             next_request_id: AcpHolderRequestId::new(1),
             pending_requests: HashMap::new(),
             pending_prompt_bytes: 0,
+            db_sync_dirty: false,
         }
     }
 
@@ -260,6 +262,7 @@ impl ActiveAgentTab {
             next_request_id: AcpHolderRequestId::new(1),
             pending_requests: HashMap::new(),
             pending_prompt_bytes: 0,
+            db_sync_dirty: false,
         }
     }
 
@@ -285,6 +288,14 @@ impl ActiveAgentTab {
 
     pub const fn harness_pid(&self) -> Option<u32> {
         self.harness_pid
+    }
+
+    pub const fn is_db_sync_dirty(&self) -> bool {
+        self.db_sync_dirty
+    }
+
+    pub const fn set_db_sync_dirty(&mut self, dirty: bool) {
+        self.db_sync_dirty = dirty;
     }
 
     pub fn acp_session_id(&self) -> Option<&str> {

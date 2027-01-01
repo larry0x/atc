@@ -15,7 +15,7 @@ use {
         harnesses::resolve_executable_in_path,
         rpc_dispatch::{
             commit_agent_update, commit_create_agent_tab, commit_reconcile_agent_tab,
-            commit_remove_agent_tab, map_daemon_error_to_rpc,
+            commit_remove_agent_tab, flush_agent_tab_header_to_store, map_daemon_error_to_rpc,
         },
         store::{HolderPid, current_utc_timestamp, generate_tab_id},
     },
@@ -41,25 +41,33 @@ impl DaemonServer {
             match outcome {
                 AgentStartupReattachOutcome::ConfirmedDead { tab } => {
                     let tab_id = tab.record.tab_id;
+                    let workspace_id = tab.record.workspace_id;
+                    cleanup_agent_tab_artifacts(&self.paths, tab_id);
                     if let Err(err) = commit_remove_agent_tab(
                         &mut self.store,
                         &mut self.sequenced_snapshot,
                         tab_id,
                     ) {
                         tracing::warn!(%tab_id, ?err, "failed to prune confirmed-dead agent tab at startup");
+                        rt.agent_tabs
+                            .insert(tab_id, AgentTabPhase::AwaitingDbDelete { workspace_id });
                     }
-                    cleanup_agent_tab_artifacts(&self.paths, tab_id);
                 },
                 AgentStartupReattachOutcome::Connected { tab, client, hello } => {
                     let tab_id = tab.record.tab_id;
-                    if let Err(err) = commit_reconcile_agent_tab(
+                    let db_sync_dirty = match commit_reconcile_agent_tab(
                         &mut self.store,
                         &mut self.sequenced_snapshot,
                         tab_id,
                         &hello,
+                        false,
                     ) {
-                        tracing::debug!(%tab_id, ?err, "failed to reconcile reattached agent tab at startup");
-                    }
+                        Ok(commit) => commit.db_sync_dirty,
+                        Err(err) => {
+                            tracing::debug!(%tab_id, ?err, "failed to reconcile reattached agent tab at startup");
+                            true
+                        },
+                    };
 
                     let sock_path = self.paths.holder_socket_path(tab_id);
                     let holder_pid = HolderPid::try_new(hello.holder_pid).ok().or(tab.holder_pid);
@@ -71,7 +79,7 @@ impl DaemonServer {
                         rt.agent_evt_tx.clone(),
                         &mut rt.agent_supervisor_tasks,
                     );
-                    let active = ActiveAgentTab::new_from_hello(
+                    let mut active = ActiveAgentTab::new_from_hello(
                         tab_id,
                         tab.record.workspace_id,
                         sock_path,
@@ -79,6 +87,7 @@ impl DaemonServer {
                         None,
                         sup_tx,
                     );
+                    active.set_db_sync_dirty(db_sync_dirty);
                     rt.agent_tabs
                         .insert(tab_id, AgentTabPhase::Active(Box::new(active)));
                 },
@@ -774,16 +783,20 @@ impl DaemonServer {
                     return;
                 };
                 let _effects = active.ingest_reconnected_hello(&hello);
+                let retry_dirty = active.is_db_sync_dirty();
                 match commit_reconcile_agent_tab(
                     &mut self.store,
                     &mut self.sequenced_snapshot,
                     tab_id,
                     &hello,
+                    retry_dirty,
                 ) {
-                    Ok(Some((seq, event))) => {
-                        self.broadcast_event(rt, seq, event);
+                    Ok(commit) => {
+                        active.set_db_sync_dirty(commit.db_sync_dirty);
+                        if let Some((seq, event)) = commit.broadcast {
+                            self.broadcast_event(rt, seq, event);
+                        }
                     },
-                    Ok(None) => {},
                     Err(err) => {
                         tracing::warn!(%tab_id, ?err, "failed to reconcile reconnected Agent tab");
                     },
@@ -798,15 +811,18 @@ impl DaemonServer {
                         updated_at_utc,
                         update,
                     } => {
+                        let retry_dirty = active.is_db_sync_dirty();
                         match commit_agent_update(
                             &mut self.store,
                             &mut self.sequenced_snapshot,
                             tab_id,
                             updated_at_utc,
                             update,
+                            retry_dirty,
                         ) {
-                            Ok((seq, daemon_event)) => {
-                                self.broadcast_event(rt, seq, daemon_event);
+                            Ok(commit) => {
+                                active.set_db_sync_dirty(commit.db_sync_dirty);
+                                self.broadcast_event(rt, commit.seq, commit.event);
                             },
                             Err(err) => {
                                 tracing::warn!(%tab_id, ?err, "failed to commit streamed AgentUpdated event");
@@ -814,6 +830,15 @@ impl DaemonServer {
                         }
                     },
                     AcpHolderEvent::CommandResult { request_id, result } => {
+                        if active.is_db_sync_dirty()
+                            && flush_agent_tab_header_to_store(
+                                &mut self.store,
+                                &self.sequenced_snapshot,
+                                tab_id,
+                            )
+                        {
+                            active.set_db_sync_dirty(false);
+                        }
                         if let Some(pending) = active.take_pending_request(request_id) {
                             let client_id = pending.client_id();
                             let client_request_id = pending.request_id();
@@ -833,6 +858,15 @@ impl DaemonServer {
                         request_id,
                         snapshot,
                     } => {
+                        if active.is_db_sync_dirty()
+                            && flush_agent_tab_header_to_store(
+                                &mut self.store,
+                                &self.sequenced_snapshot,
+                                tab_id,
+                            )
+                        {
+                            active.set_db_sync_dirty(false);
+                        }
                         if let Some(pending) = active.take_pending_request(request_id) {
                             let client_id = pending.client_id();
                             let client_request_id = pending.request_id();
@@ -859,16 +893,20 @@ impl DaemonServer {
                     },
                     AcpHolderEvent::Hello(hello) => {
                         let _effects = active.ingest_reconnected_hello(&hello);
+                        let retry_dirty = active.is_db_sync_dirty();
                         match commit_reconcile_agent_tab(
                             &mut self.store,
                             &mut self.sequenced_snapshot,
                             tab_id,
                             &hello,
+                            retry_dirty,
                         ) {
-                            Ok(Some((seq, event))) => {
-                                self.broadcast_event(rt, seq, event);
+                            Ok(commit) => {
+                                active.set_db_sync_dirty(commit.db_sync_dirty);
+                                if let Some((seq, event)) = commit.broadcast {
+                                    self.broadcast_event(rt, seq, event);
+                                }
                             },
-                            Ok(None) => {},
                             Err(err) => {
                                 tracing::warn!(%tab_id, ?err, "failed to reconcile Agent tab hello");
                             },
@@ -930,6 +968,22 @@ impl DaemonServer {
     }
 
     pub(super) async fn drain_agent_tabs_on_shutdown(&mut self, rt: &mut CoordinatorRuntime) {
+        let dirty_tabs: Vec<TabId> = rt
+            .agent_tabs
+            .iter()
+            .filter_map(|(&tab_id, phase)| match phase {
+                AgentTabPhase::Active(active) if active.is_db_sync_dirty() => Some(tab_id),
+                _ => None,
+            })
+            .collect();
+        for tab_id in dirty_tabs {
+            if flush_agent_tab_header_to_store(&mut self.store, &self.sequenced_snapshot, tab_id)
+                && let Some(AgentTabPhase::Active(active)) = rt.agent_tabs.get_mut(&tab_id)
+            {
+                active.set_db_sync_dirty(false);
+            }
+        }
+
         let create_drain_grace = self.options.acp_shutdown_grace;
         let mut unpersisted_cleanup_tasks = JoinSet::new();
         while let Some(res) = rt.create_agent_tab_tasks.join_next().await {

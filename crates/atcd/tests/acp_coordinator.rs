@@ -1985,3 +1985,244 @@ IFS= read -r _never < '{fifo}' || true
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn transient_sqlite_faults_recover_streamed_updates_and_startup_dead_tab_close()
+-> Result<(), Box<dyn core::error::Error>> {
+    let mut sandbox = TestSandbox::new("sqlfault")?;
+    let script = r#"#!/bin/sh
+set -eu
+extract_id() {
+    rest=${1#*\"id\":}
+    id=${rest%%,*}
+    id=${id%%\}*}
+    printf '%s' "$id"
+}
+turn=0
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(extract_id "$line")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            id=$(extract_id "$line")
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-sqlfault-1"}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            turn=$((turn + 1))
+            id=$(extract_id "$line")
+            printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-sqlfault-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reply %s"}}}}\n' "$turn"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+            ;;
+    esac
+done
+"#;
+    sandbox.write_bin_script("agy", script)?;
+
+    let cfg = AtcdConfig {
+        machine_name: MachineName::try_new("acp-sqlfault")?,
+        listen: ListenConfig {
+            unix_socket: true,
+            tcp: None,
+        },
+        harnesses: HarnessesConfig {
+            agy: Some("agy".to_owned()),
+            opencode: None,
+        },
+    };
+    let server1 = RunningServer::spawn(
+        sandbox.paths.clone(),
+        cfg.clone(),
+        sandbox.base_options("boot-sqlfault-1")?,
+    )?;
+
+    let mut c1 = connect_unix(&server1.unix_socket).await?;
+    let mut r1 = c1.handshake_and_snapshot(RequestId::new(1)).await?;
+    let ws_id = match c1
+        .rpc_ok(
+            &mut r1,
+            RequestId::new(2),
+            RequestOp::CreateWorkspace {
+                sub_path: HomeSubPath::try_new("ws-sqlfault")?,
+            },
+            Duration::from_secs(5),
+        )
+        .await?
+    {
+        ResponseBody::Workspace(ws) => ws.workspace_id,
+        other => panic!("expected Workspace, got {other:?}"),
+    };
+    let tab_id = match c1
+        .rpc_ok(
+            &mut r1,
+            RequestId::new(3),
+            RequestOp::CreateAgentTab {
+                workspace_id: ws_id,
+                harness: HarnessKind::Agy,
+            },
+            Duration::from_secs(10),
+        )
+        .await?
+    {
+        ResponseBody::Tab(tab) => tab.tab_id,
+        other => panic!("expected Tab, got {other:?}"),
+    };
+    let holder_pid = read_persisted_holder_pid(&sandbox.paths, tab_id)?;
+    sandbox.track_pid(holder_pid);
+
+    // 1. Inject a transient SQLite failure on `UPDATE tabs` across turn 1 and turn 2:
+    //    `TurnFinished` and the next `TurnStarted` MUST NOT diverge or trigger `TurnAlreadyActive`!
+    let fault_conn = rusqlite::Connection::open(&sandbox.paths.state_db_path)?;
+    fault_conn.execute_batch(
+        "CREATE TRIGGER fail_tabs_update BEFORE UPDATE ON tabs \
+         BEGIN SELECT RAISE(ABORT, 'simulated transient update failure'); END;",
+    )?;
+
+    assert_eq!(
+        c1.rpc_ok(
+            &mut r1,
+            RequestId::new(4),
+            RequestOp::SendAgentPrompt {
+                tab_id,
+                blocks: vec![PromptBlock::Text {
+                    text: "Prompt under SQLite fault".to_owned(),
+                }],
+            },
+            Duration::from_secs(5),
+        )
+        .await?,
+        ResponseBody::Ack
+    );
+    while r1.snapshot().workspace_activity_status(ws_id) != ActivityStatus::Done {
+        match c1.next_control(Duration::from_secs(5)).await? {
+            Some(ServerControl::Event { seq, event }) => r1.apply(seq, &event)?,
+            other => panic!("unexpected frame during turn 1 under SQLite fault: {other:?}"),
+        }
+    }
+
+    // Clear the SQLite fault and submit prompt 2: coordinator MUST transition cleanly to `prompt_count = 2`
+    // and synchronize SQLite!
+    fault_conn.execute_batch("DROP TRIGGER fail_tabs_update;")?;
+
+    assert_eq!(
+        c1.rpc_ok(
+            &mut r1,
+            RequestId::new(5),
+            RequestOp::SendAgentPrompt {
+                tab_id,
+                blocks: vec![PromptBlock::Text {
+                    text: "Second prompt after recovery".to_owned(),
+                }],
+            },
+            Duration::from_secs(5),
+        )
+        .await?,
+        ResponseBody::Ack
+    );
+    loop {
+        let prompt_count = r1
+            .snapshot()
+            .tabs
+            .iter()
+            .find(|t| t.tab_id == tab_id)
+            .and_then(|t| match &t.details {
+                TabDetails::Agent(meta) => Some((meta.prompt_count, meta.status)),
+                TabDetails::Terminal => None,
+            });
+        if prompt_count == Some((2, ActivityStatus::Done)) {
+            break;
+        }
+        match c1.next_control(Duration::from_secs(5)).await? {
+            Some(ServerControl::Event { seq, event }) => r1.apply(seq, &event)?,
+            other => panic!("unexpected frame during turn 2: {other:?}"),
+        }
+    }
+    let persisted_after_recovery = StateStore::open(&sandbox.paths.state_db_path)?
+        .get_tab(tab_id)?
+        .ok_or("expected persisted tab after recovery")?;
+    assert!(matches!(
+        persisted_after_recovery.record.details,
+        TabDetails::Agent(ref meta)
+            if meta.prompt_count == 2 && meta.status == ActivityStatus::Done
+    ));
+
+    // 2. Shut down server 1, `SIGKILL` the holder, and inject a transient SQLite failure on
+    //    `DELETE FROM tabs` during same-boot startup pruning: the dead tab MUST remain tracked in
+    //    `AgentTabPhase::AwaitingDbDelete` so `CloseAgentTab` succeeds once SQLite recovers!
+    drop(c1);
+    server1.shutdown().await?;
+
+    kill(holder_pid, Signal::SIGKILL)?;
+    wait_for_pid_esrch(holder_pid, Duration::from_secs(5)).await?;
+
+    fault_conn.execute_batch(
+        "CREATE TRIGGER fail_tabs_delete BEFORE DELETE ON tabs \
+         BEGIN SELECT RAISE(ABORT, 'simulated transient delete failure'); END;",
+    )?;
+
+    let server2 = RunningServer::spawn(
+        sandbox.paths.clone(),
+        cfg,
+        sandbox.base_options("boot-sqlfault-1")?,
+    )?;
+    let mut c2 = connect_unix(&server2.unix_socket).await?;
+    let mut r2 = c2.handshake_and_snapshot(RequestId::new(1)).await?;
+
+    // Row survived failed startup delete; while trigger is active `CloseAgentTab` returns `IoError`
+    // (NOT `NotFound`!) and `CloseWorkspace` remains blocked.
+    assert!(r2.snapshot().tabs.iter().any(|t| t.tab_id == tab_id));
+    let failed_close = c2
+        .rpc_and_apply(
+            &mut r2,
+            RequestId::new(2),
+            RequestOp::CloseAgentTab { tab_id },
+            Duration::from_secs(5),
+        )
+        .await?
+        .expect_err("CloseAgentTab must fail while DELETE trigger is active");
+    assert_eq!(failed_close.code, RpcErrorCode::IoError);
+
+    let blocked_ws = c2
+        .rpc_and_apply(
+            &mut r2,
+            RequestId::new(3),
+            RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+            Duration::from_secs(5),
+        )
+        .await?
+        .expect_err("CloseWorkspace must stay blocked while AwaitingDbDelete row exists");
+    assert_eq!(blocked_ws.code, RpcErrorCode::WorkspaceHasOpenTabs);
+
+    // Clear the transient DELETE failure -> retrying `CloseAgentTab` succeeds and unblocks `CloseWorkspace`!
+    fault_conn.execute_batch("DROP TRIGGER fail_tabs_delete;")?;
+    drop(fault_conn);
+
+    assert_eq!(
+        c2.rpc_ok(
+            &mut r2,
+            RequestId::new(4),
+            RequestOp::CloseAgentTab { tab_id },
+            Duration::from_secs(5),
+        )
+        .await?,
+        ResponseBody::Ack
+    );
+    assert_eq!(
+        c2.rpc_ok(
+            &mut r2,
+            RequestId::new(5),
+            RequestOp::CloseWorkspace {
+                workspace_id: ws_id,
+            },
+            Duration::from_secs(5),
+        )
+        .await?,
+        ResponseBody::Ack
+    );
+
+    server2.shutdown().await?;
+    Ok(())
+}
