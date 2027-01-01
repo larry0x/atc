@@ -87,10 +87,28 @@ pub enum TerminalReserveError {
     Closed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TerminalTabGen {
-    active: bool,
-    generation: u64,
+#[derive(Debug)]
+struct TerminalGenerationTable {
+    next_generation: u64,
+    active: HashMap<TabId, u64>,
+}
+
+impl TerminalGenerationTable {
+    fn new() -> Self {
+        Self {
+            next_generation: 1,
+            active: HashMap::new(),
+        }
+    }
+
+    fn allocate_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        generation
+    }
 }
 
 #[derive(Debug)]
@@ -100,42 +118,27 @@ struct QueuedTerminalFrame {
     bytes: Vec<u8>,
 }
 
-const fn next_non_zero_gen(current: u64) -> u64 {
-    let next = current.wrapping_add(1);
-    if next == 0 {
-        1
-    } else {
-        next
-    }
-}
-
-fn current_terminal_gen(
-    generations: &Mutex<HashMap<TabId, TerminalTabGen>>,
+fn current_active_generation(
+    generations: &Mutex<TerminalGenerationTable>,
     tab_id: TabId,
-) -> TerminalTabGen {
+) -> Option<u64> {
     let guard = generations.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.get(&tab_id).copied().unwrap_or(TerminalTabGen {
-        active: true,
-        generation: 0,
-    })
+    guard.active.get(&tab_id).copied()
 }
 
 fn is_frame_generation_current(
-    generations: &Mutex<HashMap<TabId, TerminalTabGen>>,
+    generations: &Mutex<TerminalGenerationTable>,
     tab_id: TabId,
     frame_generation: u64,
 ) -> bool {
     let guard = generations.lock().unwrap_or_else(PoisonError::into_inner);
-    match guard.get(&tab_id) {
-        Some(state) => state.active && state.generation == frame_generation,
-        None => frame_generation == 0,
-    }
+    guard.active.get(&tab_id) == Some(&frame_generation)
 }
 
 /// Reserved slot on a client's bounded `0x02` terminal output channel.
 pub struct TerminalOutputPermit<'a> {
     permit: mpsc::Permit<'a, QueuedTerminalFrame>,
-    terminal_generations: &'a Mutex<HashMap<TabId, TerminalTabGen>>,
+    terminal_generations: &'a Mutex<TerminalGenerationTable>,
 }
 
 impl TerminalOutputPermit<'_> {
@@ -143,10 +146,9 @@ impl TerminalOutputPermit<'_> {
     /// stamping it with the tab's current attachment generation (or dropping it cleanly if the
     /// tab is no longer attached).
     pub fn send(self, tab_id: TabId, stream_offset: u64, data: &[u8]) -> bool {
-        let state = current_terminal_gen(self.terminal_generations, tab_id);
-        if !state.active {
+        let Some(generation) = current_active_generation(self.terminal_generations, tab_id) else {
             return true;
-        }
+        };
         let mut encoded = Vec::new();
         if let Err(err) = encode_terminal_output(tab_id, stream_offset, data, &mut encoded) {
             tracing::warn!(%err, "failed to encode 0x02 terminal output frame");
@@ -154,7 +156,7 @@ impl TerminalOutputPermit<'_> {
         }
         self.permit.send(QueuedTerminalFrame {
             tab_id,
-            generation: state.generation,
+            generation,
             bytes: encoded,
         });
         true
@@ -174,7 +176,7 @@ pub enum ControlSendError {
 pub struct ClientChannel {
     control_tx: mpsc::Sender<Vec<u8>>,
     terminal_tx: mpsc::Sender<QueuedTerminalFrame>,
-    terminal_generations: Arc<Mutex<HashMap<TabId, TerminalTabGen>>>,
+    terminal_generations: Arc<Mutex<TerminalGenerationTable>>,
     terminal_writable_notify: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
 }
@@ -184,32 +186,32 @@ impl ClientChannel {
     /// any stale queued `0x02` frames for `tab_id` still waiting in `terminal_rx` (including any
     /// queued `stream_offset == 0` frame from a prior attachment).
     pub fn begin_terminal_attachment(&self, tab_id: TabId) -> u64 {
-        let mut guard = self
+        let mut table = self
             .terminal_generations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let entry = guard.entry(tab_id).or_insert(TerminalTabGen {
-            active: false,
-            generation: 0,
-        });
-        entry.generation = next_non_zero_gen(entry.generation);
-        entry.active = true;
-        entry.generation
+        let generation = table.allocate_generation();
+        table.active.insert(tab_id, generation);
+        generation
     }
 
-    /// Ends the active terminal attachment generation for `tab_id`, immediately invalidating any
-    /// queued `0x02` frames for `tab_id` still waiting in `terminal_rx`.
+    /// Ends the active terminal attachment for `tab_id`, removing its entry so closed/detached
+    /// tabs retain zero memory while immediately invalidating any queued `0x02` frames.
     pub fn end_terminal_attachment(&self, tab_id: TabId) {
-        let mut guard = self
+        let mut table = self
             .terminal_generations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let entry = guard.entry(tab_id).or_insert(TerminalTabGen {
-            active: false,
-            generation: 0,
-        });
-        entry.generation = next_non_zero_gen(entry.generation);
-        entry.active = false;
+        table.active.remove(&tab_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_terminal_attachment_count(&self) -> usize {
+        self.terminal_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .len()
     }
 
     /// Non-blockingly queues a `0x01` JSON [`ServerControl`] frame for high-priority transmission,
@@ -246,10 +248,9 @@ impl ClientChannel {
         stream_offset: u64,
         data: &[u8],
     ) -> TerminalSendStatus {
-        let state = current_terminal_gen(&self.terminal_generations, tab_id);
-        if !state.active {
+        let Some(generation) = current_active_generation(&self.terminal_generations, tab_id) else {
             return TerminalSendStatus::Queued;
-        }
+        };
         let mut encoded = Vec::new();
         if let Err(err) = encode_terminal_output(tab_id, stream_offset, data, &mut encoded) {
             tracing::warn!(%err, "failed to encode 0x02 terminal output frame");
@@ -257,7 +258,7 @@ impl ClientChannel {
         }
         match self.terminal_tx.try_send(QueuedTerminalFrame {
             tab_id,
-            generation: state.generation,
+            generation,
             bytes: encoded,
         }) {
             Ok(()) => TerminalSendStatus::Queued,
@@ -354,7 +355,7 @@ where
     let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAPACITY);
     let (terminal_tx, terminal_rx) =
         mpsc::channel::<QueuedTerminalFrame>(TERMINAL_CHANNEL_CAPACITY);
-    let terminal_generations = Arc::new(Mutex::new(HashMap::new()));
+    let terminal_generations = Arc::new(Mutex::new(TerminalGenerationTable::new()));
     let terminal_writable_notify = Arc::new(AtomicBool::new(false));
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -575,7 +576,7 @@ async fn run_client_writer<W>(
     mut writer: W,
     mut control_rx: mpsc::Receiver<Vec<u8>>,
     mut terminal_rx: mpsc::Receiver<QueuedTerminalFrame>,
-    terminal_generations: Arc<Mutex<HashMap<TabId, TerminalTabGen>>>,
+    terminal_generations: Arc<Mutex<TerminalGenerationTable>>,
     terminal_writable_notify: Arc<AtomicBool>,
     event_tx: mpsc::Sender<ClientConnEvent>,
     mut abort_rx: watch::Receiver<bool>,
@@ -727,6 +728,7 @@ mod tests {
         let channel =
             spawn_client_io_tasks(ClientId::new(1), server_r, server_w, event_tx, &mut tasks);
         let tab_id = TabId::from_bytes([0x33; 16]);
+        let _ = channel.begin_terminal_attachment(tab_id);
         assert_eq!(
             channel.try_send_terminal_output(tab_id, 0, b"term-1"),
             TerminalSendStatus::Queued
@@ -825,6 +827,7 @@ mod tests {
         let channel =
             spawn_client_io_tasks(ClientId::new(3), server_r, server_w, event_tx, &mut tasks);
         let tab_id = TabId::from_bytes([0x44; 16]);
+        let _ = channel.begin_terminal_attachment(tab_id);
         assert_eq!(
             channel.try_send_terminal_output(tab_id, 0, &[b'Z'; 4_096]),
             TerminalSendStatus::Queued
@@ -1170,6 +1173,99 @@ mod tests {
         }
 
         assert_eq!(frames, vec![ServerFrame::Control(detach_ack)]);
+
+        while let Some(res) = tasks.join_next().await {
+            res?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ended_attachments_reclaim_entries_and_detach_reattach_drops_stale_frames()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1_024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+
+        let channel =
+            spawn_client_io_tasks(ClientId::new(9), server_r, server_w, event_tx, &mut tasks);
+
+        // Opening and closing many distinct tabs must leave zero retained entries in the table.
+        for idx in 1_u8..=32 {
+            let tab_id = TabId::from_bytes([idx; 16]);
+            let _ = channel.begin_terminal_attachment(tab_id);
+            assert_eq!(channel.active_terminal_attachment_count(), 1);
+            channel.end_terminal_attachment(tab_id);
+            assert_eq!(channel.active_terminal_attachment_count(), 0);
+        }
+
+        // Detaching (removing the entry) and immediately re-attaching the SAME `tab_id` must
+        // allocate a strictly newer generation so queued pre-detach frames are still dropped.
+        let tab_id = TabId::from_bytes([0xab; 16]);
+        let gen1 = channel.begin_terminal_attachment(tab_id);
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"PRE_DETACH_0"),
+            TerminalSendStatus::Queued
+        );
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 12, b"PRE_DETACH_12"),
+            TerminalSendStatus::Queued
+        );
+
+        channel.end_terminal_attachment(tab_id);
+        assert_eq!(channel.active_terminal_attachment_count(), 0);
+
+        let gen2 = channel.begin_terminal_attachment(tab_id);
+        assert!(gen2 > gen1);
+        assert_eq!(channel.active_terminal_attachment_count(), 1);
+
+        let attached_resp = ServerControl::Response {
+            id: RequestId::new(100),
+            result: Ok(ResponseBody::TerminalAttached { ring_offset: 25 }),
+        };
+        assert!(channel.try_send_control(&attached_resp));
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"POST_REATTACH_0"),
+            TerminalSendStatus::Queued
+        );
+
+        let mut dec = FrameDecoder::new();
+        let mut buf = vec![0_u8; 4_096];
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let n =
+                tokio::time::timeout(Duration::from_secs(1), client_io.read(&mut buf)).await??;
+            assert!(n > 0);
+            dec.extend_from_slice(&buf[..n]);
+            while let Some(frame) = dec.decode_server_frame()? {
+                frames.push(frame);
+            }
+        }
+
+        let sentinel = ServerControl::Response {
+            id: RequestId::new(101),
+            result: Ok(ResponseBody::Ack),
+        };
+        assert!(channel.try_send_control(&sentinel));
+        drop(channel);
+
+        let mut tail = Vec::new();
+        client_io.read_to_end(&mut tail).await?;
+        dec.extend_from_slice(&tail);
+        while let Some(frame) = dec.decode_server_frame()? {
+            frames.push(frame);
+        }
+
+        assert_eq!(frames, vec![
+            ServerFrame::Control(attached_resp),
+            ServerFrame::TerminalOutput {
+                tab_id,
+                stream_offset: 0,
+                data: b"POST_REATTACH_0".to_vec(),
+            },
+            ServerFrame::Control(sentinel),
+        ]);
 
         while let Some(res) = tasks.join_next().await {
             res?;
