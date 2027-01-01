@@ -2,7 +2,8 @@
 
 use {
     super::{
-        BridgeCallError, BridgeUpdate, BridgeViewSnapshot, BridgeWorkerConfig, TerminalOutputChunk,
+        BridgeCallError, BridgeUpdate, BridgeViewSnapshot, BridgeWorkerConfig, TerminalAttachment,
+        TerminalAttachmentGeneration, TerminalOutputChunk,
         transport::{
             ActiveTransport, ConnectedStream, TransportEvent, run_dial_task, run_transport_reader,
             run_transport_writer, sleep_until_optional_instant, wait_cancelled,
@@ -15,7 +16,10 @@ use {
         },
         config::MachineEndpoint,
     },
-    atc_protocol::{ClientFrame, MachineName, RequestId, RequestOp, ResponseBody, TabId},
+    atc_protocol::{
+        ClientFrame, DaemonEvent, MachineName, RequestId, RequestOp, ResponseBody, TabDetails,
+        TabId,
+    },
     core::time::Duration,
     std::{
         collections::{BTreeMap, VecDeque},
@@ -46,9 +50,15 @@ pub(super) enum WorkerCommand {
         data: Vec<u8>,
         reply: oneshot::Sender<Result<(), BridgeCallError>>,
     },
+    AttachTerminalTab {
+        machine: MachineName,
+        tab_id: TabId,
+        reply: oneshot::Sender<Result<TerminalAttachment, BridgeCallError>>,
+    },
     RecordTerminalConsumed {
         machine: MachineName,
         tab_id: TabId,
+        attachment_generation: TerminalAttachmentGeneration,
         consumed_offset: u64,
         force_ack: bool,
         reply: oneshot::Sender<Result<bool, BridgeCallError>>,
@@ -69,6 +79,50 @@ enum SendFrameError {
     Disconnect(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingCallKind {
+    Generic,
+    CreateTerminalTab,
+    AttachTerminalTab { tab_id: TabId },
+    DetachTerminalTab { tab_id: TabId },
+    CloseTerminalTab { tab_id: TabId },
+}
+
+enum PendingCallReply {
+    Generic(oneshot::Sender<Result<ResponseBody, BridgeCallError>>),
+    AttachTerminal(oneshot::Sender<Result<TerminalAttachment, BridgeCallError>>),
+}
+
+impl PendingCallReply {
+    fn send_err(self, err: BridgeCallError) {
+        match self {
+            Self::Generic(tx) => if tx.send(Err(err)).is_err() {},
+            Self::AttachTerminal(tx) => if tx.send(Err(err)).is_err() {},
+        }
+    }
+}
+
+struct PendingCall {
+    kind: PendingCallKind,
+    reply: PendingCallReply,
+}
+
+const fn classify_call_kind(op: &RequestOp) -> PendingCallKind {
+    match op {
+        RequestOp::CreateTerminalTab { .. } => PendingCallKind::CreateTerminalTab,
+        RequestOp::AttachTerminalTab { tab_id } => {
+            PendingCallKind::AttachTerminalTab { tab_id: *tab_id }
+        },
+        RequestOp::DetachTerminalTab { tab_id } => {
+            PendingCallKind::DetachTerminalTab { tab_id: *tab_id }
+        },
+        RequestOp::CloseTerminalTab { tab_id } => {
+            PendingCallKind::CloseTerminalTab { tab_id: *tab_id }
+        },
+        _ => PendingCallKind::Generic,
+    }
+}
+
 pub(super) struct WorkerActor {
     state: ClientBridgeState,
     config: BridgeWorkerConfig,
@@ -80,8 +134,9 @@ pub(super) struct WorkerActor {
     transport_rx: mpsc::Receiver<TransportEvent>,
     transport_tasks: JoinSet<()>,
     transports: BTreeMap<MachineName, ActiveTransport>,
-    in_flight_calls:
-        BTreeMap<(MachineName, RequestId), oneshot::Sender<Result<ResponseBody, BridgeCallError>>>,
+    in_flight_calls: BTreeMap<(MachineName, RequestId), PendingCall>,
+    terminal_attachments: BTreeMap<(MachineName, TabId), TerminalAttachmentGeneration>,
+    next_terminal_attachment_gen: u64,
     dropped_updates: u64,
     pending_terminal: VecDeque<TerminalOutputChunk>,
     pending_terminal_usage: BTreeMap<MachineName, TerminalBufferUsage>,
@@ -110,6 +165,8 @@ impl WorkerActor {
             transport_tasks: JoinSet::new(),
             transports: BTreeMap::new(),
             in_flight_calls: BTreeMap::new(),
+            terminal_attachments: BTreeMap::new(),
+            next_terminal_attachment_gen: 1,
             dropped_updates: 0,
             pending_terminal: VecDeque::new(),
             pending_terminal_usage: BTreeMap::new(),
@@ -283,10 +340,39 @@ impl WorkerActor {
     fn handle_command(&mut self, command: WorkerCommand) {
         match command {
             WorkerCommand::Call { machine, op, reply } => {
+                let kind = classify_call_kind(&op);
                 match self.state.send_request(&machine, op) {
                     Ok((request_id, action)) => {
                         self.in_flight_calls
-                            .insert((machine.clone(), request_id), reply);
+                            .insert((machine.clone(), request_id), PendingCall {
+                                kind,
+                                reply: PendingCallReply::Generic(reply),
+                            });
+                        if let MachineAction::SendFrame(frame) = action.action
+                            && let Err(SendFrameError::Disconnect(reason)) =
+                                self.send_client_frame(&machine, frame)
+                        {
+                            self.disconnect_after_send_error(&machine, &reason);
+                        }
+                    },
+                    Err(err) => if reply.send(Err(BridgeCallError::Bridge(err))).is_err() {},
+                }
+            },
+            WorkerCommand::AttachTerminalTab {
+                machine,
+                tab_id,
+                reply,
+            } => {
+                match self
+                    .state
+                    .send_request(&machine, RequestOp::AttachTerminalTab { tab_id })
+                {
+                    Ok((request_id, action)) => {
+                        self.in_flight_calls
+                            .insert((machine.clone(), request_id), PendingCall {
+                                kind: PendingCallKind::AttachTerminalTab { tab_id },
+                                reply: PendingCallReply::AttachTerminal(reply),
+                            });
                         if let MachineAction::SendFrame(frame) = action.action
                             && let Err(SendFrameError::Disconnect(reason)) =
                                 self.send_client_frame(&machine, frame)
@@ -348,10 +434,27 @@ impl WorkerActor {
             WorkerCommand::RecordTerminalConsumed {
                 machine,
                 tab_id,
+                attachment_generation,
                 consumed_offset,
                 force_ack,
                 reply,
             } => {
+                let current = self
+                    .terminal_attachments
+                    .get(&(machine.clone(), tab_id))
+                    .copied();
+                if current != Some(attachment_generation) {
+                    let _delivered = reply
+                        .send(Err(BridgeCallError::StaleTerminalAttachment {
+                            machine,
+                            tab_id,
+                            expected: current,
+                            received: attachment_generation,
+                        }))
+                        .is_ok();
+                    return;
+                }
+
                 let outcome = match self.state.record_terminal_consumed(
                     &machine,
                     tab_id,
@@ -379,7 +482,10 @@ impl WorkerActor {
                 if reply.send(outcome).is_err() {}
             },
             WorkerCommand::SnapshotView { reply } => {
-                let snapshot = BridgeViewSnapshot::from_state(&self.state);
+                let snapshot = BridgeViewSnapshot::from_state_and_attachments(
+                    &self.state,
+                    &self.terminal_attachments,
+                );
                 if reply.send(snapshot).is_err() {}
             },
         }
@@ -427,6 +533,7 @@ impl WorkerActor {
                 }
             },
             MachineEvent::SnapshotResynced { seq } => {
+                self.prune_machine_terminal_attachments(&machine);
                 if let Some(sequenced) = self.state.machine_snapshot(&machine) {
                     let snapshot = sequenced.snapshot().clone();
                     self.emit_update(BridgeUpdate::SnapshotResynced {
@@ -437,6 +544,16 @@ impl WorkerActor {
                 }
             },
             MachineEvent::DaemonEventApplied { seq, event } => {
+                match &event {
+                    DaemonEvent::TabRemoved { tab_id } => {
+                        self.terminal_attachments
+                            .remove(&(machine.clone(), *tab_id));
+                    },
+                    DaemonEvent::WorkspaceRemoved { .. } => {
+                        self.prune_machine_terminal_attachments(&machine);
+                    },
+                    _ => {},
+                }
                 self.emit_update(BridgeUpdate::DaemonEventApplied {
                     machine,
                     seq,
@@ -460,6 +577,7 @@ impl WorkerActor {
                 next_retry_at,
                 reason,
             } => {
+                self.clear_machine_terminal_attachments(&machine);
                 self.emit_update(BridgeUpdate::WentOffline {
                     machine,
                     attempt,
@@ -468,18 +586,74 @@ impl WorkerActor {
                 });
             },
             MachineEvent::RpcResponse { request_id, result } => {
-                if let Some(reply_tx) = self.in_flight_calls.remove(&(machine, request_id)) {
-                    let mapped = result.map_err(BridgeCallError::Rpc);
-                    if reply_tx.send(mapped).is_err() {}
+                if let Some(pending) = self.in_flight_calls.remove(&(machine.clone(), request_id)) {
+                    let assigned_generation = match (pending.kind, &result) {
+                        (PendingCallKind::CreateTerminalTab, Ok(ResponseBody::Tab(tab)))
+                            if matches!(tab.details, TabDetails::Terminal) =>
+                        {
+                            let generation = self.allocate_terminal_attachment_generation();
+                            self.terminal_attachments
+                                .insert((machine.clone(), tab.tab_id), generation);
+                            self.purge_pending_terminal_for_tab(
+                                &machine,
+                                tab.tab_id,
+                                Some(generation),
+                            );
+                            Some(generation)
+                        },
+                        (
+                            PendingCallKind::AttachTerminalTab { tab_id },
+                            Ok(ResponseBody::TerminalAttached { .. }),
+                        ) => {
+                            let generation = self.allocate_terminal_attachment_generation();
+                            self.terminal_attachments
+                                .insert((machine.clone(), tab_id), generation);
+                            self.purge_pending_terminal_for_tab(&machine, tab_id, Some(generation));
+                            Some(generation)
+                        },
+                        (
+                            PendingCallKind::DetachTerminalTab { tab_id }
+                            | PendingCallKind::CloseTerminalTab { tab_id },
+                            Ok(_),
+                        ) => {
+                            self.terminal_attachments.remove(&(machine.clone(), tab_id));
+                            self.purge_pending_terminal_for_tab(&machine, tab_id, None);
+                            None
+                        },
+                        _ => None,
+                    };
+
+                    match pending.reply {
+                        PendingCallReply::Generic(tx) => {
+                            let mapped = result.map_err(BridgeCallError::Rpc);
+                            if tx.send(mapped).is_err() {}
+                        },
+                        PendingCallReply::AttachTerminal(tx) => {
+                            let mapped = match (result, assigned_generation) {
+                                (
+                                    Ok(ResponseBody::TerminalAttached { ring_offset }),
+                                    Some(generation),
+                                ) => Ok(TerminalAttachment {
+                                    ring_offset,
+                                    generation,
+                                }),
+                                (Err(rpc_err), _) => Err(BridgeCallError::Rpc(rpc_err)),
+                                _ => Err(BridgeCallError::Disconnected {
+                                    reason: "unexpected response body for AttachTerminalTab"
+                                        .to_owned(),
+                                }),
+                            };
+                            if tx.send(mapped).is_err() {}
+                        },
+                    }
                 }
             },
             MachineEvent::RpcFailed { request_id, error } => {
-                if let Some(reply_tx) = self.in_flight_calls.remove(&(machine, request_id)) {
+                if let Some(pending) = self.in_flight_calls.remove(&(machine, request_id)) {
                     let BridgeRpcError::Disconnected { reason } = error;
-                    if reply_tx
-                        .send(Err(BridgeCallError::Disconnected { reason }))
-                        .is_err()
-                    {}
+                    pending
+                        .reply
+                        .send_err(BridgeCallError::Disconnected { reason });
                 }
             },
             MachineEvent::UnexpectedRpcResponse { request_id } => {
@@ -494,9 +668,15 @@ impl WorkerActor {
                 data,
                 gap_detected,
             } => {
+                let Some(&attachment_generation) =
+                    self.terminal_attachments.get(&(machine.clone(), tab_id))
+                else {
+                    return;
+                };
                 self.emit_terminal_output(TerminalOutputChunk {
                     machine,
                     tab_id,
+                    attachment_generation,
                     stream_offset,
                     data,
                     gap_detected,
@@ -652,6 +832,7 @@ impl WorkerActor {
 
     fn disconnect_after_send_error(&mut self, machine: &MachineName, reason: &str) {
         self.teardown_transport(machine);
+        self.clear_machine_terminal_attachments(machine);
         if let Ok(transition) =
             self.state
                 .on_transport_disconnected(machine, reason, Instant::now())
@@ -768,10 +949,11 @@ impl WorkerActor {
         if !chunk.gap_detected
             && let Some(next_bytes) = usage.bytes.checked_add(chunk.data.len())
             && next_bytes <= self.config.max_pending_terminal_bytes_per_machine
-            && let Some(existing) =
-                self.pending_terminal.iter_mut().rev().find(|pending| {
-                    pending.machine == chunk.machine && pending.tab_id == chunk.tab_id
-                })
+            && let Some(existing) = self.pending_terminal.iter_mut().rev().find(|pending| {
+                pending.machine == chunk.machine
+                    && pending.tab_id == chunk.tab_id
+                    && pending.attachment_generation == chunk.attachment_generation
+            })
             && existing
                 .stream_offset
                 .checked_add(existing.data.len() as u64)
@@ -859,11 +1041,71 @@ impl WorkerActor {
         id
     }
 
+    fn allocate_terminal_attachment_generation(&mut self) -> TerminalAttachmentGeneration {
+        let raw = self.next_terminal_attachment_gen;
+        self.next_terminal_attachment_gen = self.next_terminal_attachment_gen.wrapping_add(1);
+        if self.next_terminal_attachment_gen == 0 {
+            self.next_terminal_attachment_gen = 1;
+        }
+        TerminalAttachmentGeneration::new(raw)
+    }
+
+    fn clear_machine_terminal_attachments(&mut self, machine: &MachineName) {
+        self.terminal_attachments.retain(|(m, _), _| m != machine);
+    }
+
+    fn prune_machine_terminal_attachments(&mut self, machine: &MachineName) {
+        let Some(sequenced) = self.state.machine_snapshot(machine) else {
+            self.clear_machine_terminal_attachments(machine);
+            return;
+        };
+        let snapshot = sequenced.snapshot();
+        self.terminal_attachments.retain(|(m, tab_id), _| {
+            if m != machine {
+                return true;
+            }
+            snapshot
+                .tabs
+                .iter()
+                .any(|tab| tab.tab_id == *tab_id && matches!(tab.details, TabDetails::Terminal))
+        });
+    }
+
+    fn purge_pending_terminal_for_tab(
+        &mut self,
+        machine: &MachineName,
+        tab_id: TabId,
+        keep_generation: Option<TerminalAttachmentGeneration>,
+    ) {
+        let mut idx = 0;
+        while idx < self.pending_terminal.len() {
+            let should_remove = self.pending_terminal.get(idx).is_some_and(|chunk| {
+                chunk.machine == *machine
+                    && chunk.tab_id == tab_id
+                    && keep_generation.is_none_or(|keep| chunk.attachment_generation != keep)
+            });
+            if should_remove {
+                if let Some(removed) = self.pending_terminal.remove(idx) {
+                    decrement_terminal_usage(
+                        &mut self.pending_terminal_usage,
+                        &removed.machine,
+                        removed.data.len(),
+                    );
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     async fn shutdown_cleanup(&mut self) {
         self.cmd_rx.close();
         while let Ok(command) = self.cmd_rx.try_recv() {
             match command {
                 WorkerCommand::Call { reply, .. } => {
+                    if reply.send(Err(BridgeCallError::WorkerStopped)).is_err() {}
+                },
+                WorkerCommand::AttachTerminalTab { reply, .. } => {
                     if reply.send(Err(BridgeCallError::WorkerStopped)).is_err() {}
                 },
                 WorkerCommand::RequestResync { reply, .. }
@@ -879,14 +1121,15 @@ impl WorkerActor {
             }
         }
 
-        for (_, reply) in core::mem::take(&mut self.in_flight_calls) {
-            if reply.send(Err(BridgeCallError::WorkerStopped)).is_err() {}
+        for (_, pending) in core::mem::take(&mut self.in_flight_calls) {
+            pending.reply.send_err(BridgeCallError::WorkerStopped);
         }
 
         for (_, transport) in core::mem::take(&mut self.transports) {
             transport.cancel();
         }
 
+        self.terminal_attachments.clear();
         self.pending_terminal.clear();
         self.pending_terminal_usage.clear();
         self.dropped_updates = 0;

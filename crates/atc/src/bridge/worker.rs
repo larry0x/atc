@@ -25,7 +25,7 @@ use {
         sort_workspaces,
     },
     core::{fmt, time::Duration},
-    std::{sync::Arc, time::Instant},
+    std::{collections::BTreeMap, sync::Arc, time::Instant},
     thiserror::Error,
     tokio::sync::{mpsc, oneshot, watch},
 };
@@ -151,6 +151,36 @@ impl BridgeWorkerConfig {
     }
 }
 
+/// Strictly monotonic client-side generation identifying one `CreateTerminalTab` or
+/// `AttachTerminalTab` session for a `(machine, tab_id)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TerminalAttachmentGeneration(u64);
+
+impl TerminalAttachmentGeneration {
+    pub(super) const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the underlying monotonic generation number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TerminalAttachmentGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Result of [`BridgeHandle::attach_terminal_tab`], pairing the daemon's `ring_offset` with the
+/// freshly allocated client-side [`TerminalAttachmentGeneration`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalAttachment {
+    pub ring_offset: u64,
+    pub generation: TerminalAttachmentGeneration,
+}
+
 /// Typed failure returned by [`BridgeHandle`] asynchronous operations.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum BridgeCallError {
@@ -161,6 +191,17 @@ pub enum BridgeCallError {
     /// The pure bridge state machine rejected the request locally (offline, unknown machine, etc.).
     #[error(transparent)]
     Bridge(#[from] BridgeError),
+
+    /// A terminal flow-control report targeted a superseded or detached attachment generation.
+    #[error(
+        "stale terminal attachment generation {received} for tab '{tab_id}' on machine '{machine}' (active: {expected:?})"
+    )]
+    StaleTerminalAttachment {
+        machine: MachineName,
+        tab_id: TabId,
+        expected: Option<TerminalAttachmentGeneration>,
+        received: TerminalAttachmentGeneration,
+    },
 
     /// The per-connection bounded `0x03` terminal input queue is full; the connection remains open.
     #[error("terminal input outbound queue for machine '{machine}' is full")]
@@ -227,6 +268,7 @@ pub enum BridgeUpdate {
 pub struct TerminalOutputChunk {
     pub machine: MachineName,
     pub tab_id: TabId,
+    pub attachment_generation: TerminalAttachmentGeneration,
     pub stream_offset: u64,
     pub data: Vec<u8>,
     pub gap_detected: bool,
@@ -268,10 +310,14 @@ impl BridgeMachineView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeViewSnapshot {
     machines: Vec<BridgeMachineView>,
+    terminal_attachments: BTreeMap<(MachineName, TabId), TerminalAttachmentGeneration>,
 }
 
 impl BridgeViewSnapshot {
-    pub(super) fn from_state(state: &ClientBridgeState) -> Self {
+    pub(super) fn from_state_and_attachments(
+        state: &ClientBridgeState,
+        terminal_attachments: &BTreeMap<(MachineName, TabId), TerminalAttachmentGeneration>,
+    ) -> Self {
         let machines = state
             .machines()
             .iter()
@@ -283,7 +329,21 @@ impl BridgeViewSnapshot {
                 last_boot_id: conn.last_boot_id().cloned(),
             })
             .collect();
-        Self { machines }
+        Self {
+            machines,
+            terminal_attachments: terminal_attachments.clone(),
+        }
+    }
+
+    /// Returns the active [`TerminalAttachmentGeneration`] for `(machine, tab_id)`, if attached.
+    pub fn terminal_attachment_generation(
+        &self,
+        machine: &MachineName,
+        tab_id: TabId,
+    ) -> Option<TerminalAttachmentGeneration> {
+        self.terminal_attachments
+            .get(&(machine.clone(), tab_id))
+            .copied()
     }
 
     /// Returns all configured machine views in `config.toml` order.
@@ -516,14 +576,35 @@ impl BridgeHandle {
         reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
     }
 
-    /// Advances the consumed byte watermark for an attached Terminal tab and transmits a
-    /// prioritized `0x04` `TerminalAck` frame when thresholded or forced.
+    /// Attaches to an existing Terminal tab and atomically returns both `ring_offset` and the
+    /// newly assigned [`TerminalAttachmentGeneration`].
+    pub async fn attach_terminal_tab(
+        &self,
+        machine: &MachineName,
+        tab_id: TabId,
+    ) -> Result<TerminalAttachment, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::AttachTerminalTab {
+            machine: machine.clone(),
+            tab_id,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
+    }
+
+    /// Advances the consumed byte watermark for an attached Terminal tab matching
+    /// `attachment_generation` and transmits a prioritized `0x04` `TerminalAck` frame when
+    /// thresholded or forced.
     ///
-    /// Returns `Ok(true)` if a `0x04` acknowledgment frame was queued, or `Ok(false)` otherwise.
+    /// Rejects stale reports from superseded or detached sessions with
+    /// [`BridgeCallError::StaleTerminalAttachment`]. Returns `Ok(true)` if a `0x04` acknowledgment
+    /// frame was queued, or `Ok(false)` otherwise.
     pub async fn record_terminal_consumed(
         &self,
         machine: &MachineName,
         tab_id: TabId,
+        attachment_generation: TerminalAttachmentGeneration,
         consumed_offset: u64,
         force_ack: bool,
     ) -> Result<bool, BridgeCallError> {
@@ -531,6 +612,7 @@ impl BridgeHandle {
         self.send_command(WorkerCommand::RecordTerminalConsumed {
             machine: machine.clone(),
             tab_id,
+            attachment_generation,
             consumed_offset,
             force_ack,
             reply: reply_tx,

@@ -16,7 +16,11 @@ use {
         config::{AtcdConfig, HarnessesConfig, ListenConfig, TcpListenTarget},
         paths::AtcdPaths,
         serve::{DaemonServer, ServeOptions},
-        terminal::holder::HolderShellCommand,
+        store::{HolderPid, StateStore},
+        terminal::{
+            holder::{DEFAULT_SHUTDOWN_GRACE_TIMEOUT, HolderShellCommand},
+            tab::terminate_holder_and_cleanup,
+        },
     },
     core::time::Duration,
     std::{
@@ -82,11 +86,79 @@ fn find_compiled_atcd_binary() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// RAII guard that terminates and cleans up any live `atcd pty-holder` tabs if a test returns
+/// early or panics before `CloseTerminalTab` succeeds (because daemon shutdown preserves holders).
+struct TerminalHolderGuard {
+    paths: AtcdPaths,
+    tracked: Vec<(TabId, Option<HolderPid>)>,
+}
+
+impl TerminalHolderGuard {
+    fn new(paths: AtcdPaths) -> Self {
+        Self {
+            paths,
+            tracked: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, tab_id: TabId) {
+        let holder_pid = StateStore::open(&self.paths.state_db_path)
+            .ok()
+            .and_then(|store| store.get_tab(tab_id).ok().flatten())
+            .and_then(|tab| tab.holder_pid);
+        self.tracked.push((tab_id, holder_pid));
+    }
+
+    fn disarm(&mut self, tab_id: TabId) {
+        self.tracked.retain(|(id, _)| *id != tab_id);
+    }
+}
+
+impl Drop for TerminalHolderGuard {
+    fn drop(&mut self) {
+        if self.tracked.is_empty() {
+            return;
+        }
+        let paths = self.paths.clone();
+        let tracked = core::mem::take(&mut self.tracked);
+        let cleanup_thread = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                for (tab_id, cached_pid) in tracked {
+                    let holder_pid = cached_pid.or_else(|| {
+                        StateStore::open(&paths.state_db_path)
+                            .ok()
+                            .and_then(|store| store.get_tab(tab_id).ok().flatten())
+                            .and_then(|tab| tab.holder_pid)
+                    });
+                    terminate_holder_and_cleanup(
+                        tab_id,
+                        paths.holder_socket_path(tab_id),
+                        paths.tab_scrollback_dir(tab_id),
+                        holder_pid,
+                        None,
+                        None,
+                        None,
+                        DEFAULT_SHUTDOWN_GRACE_TIMEOUT,
+                    )
+                    .await;
+                }
+            });
+        });
+        let _ = cleanup_thread.join();
+    }
+}
+
 struct LiveDaemon {
     unix_socket: Option<PathBuf>,
     tcp_addr: Option<std::net::SocketAddr>,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    task: JoinHandle<Result<(), atcd::error::DaemonError>>,
+    task: Option<JoinHandle<Result<(), atcd::error::DaemonError>>>,
 }
 
 impl LiveDaemon {
@@ -110,7 +182,7 @@ impl LiveDaemon {
             unix_socket,
             tcp_addr,
             shutdown_tx: Some(shutdown_tx),
-            task,
+            task: Some(task),
         })
     }
 
@@ -118,8 +190,21 @@ impl LiveDaemon {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        tokio::time::timeout(TEST_TIMEOUT, self.task).await???;
+        if let Some(task) = self.task.take() {
+            tokio::time::timeout(TEST_TIMEOUT, task).await???;
+        }
         Ok(())
+    }
+}
+
+impl Drop for LiveDaemon {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -348,6 +433,8 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
     let paths = build_paths(root.path(), "d")?;
     let home_dir = paths.home_dir.clone();
     let compiled_atcd = find_compiled_atcd_binary();
+    // Declared after `root` and before `daemon` so drop order is `daemon` -> `holder_guard` -> `root`.
+    let mut holder_guard = TerminalHolderGuard::new(paths.clone());
 
     let daemon = LiveDaemon::start(
         paths,
@@ -439,6 +526,12 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
         else {
             return Err("expected Tab response".into());
         };
+        holder_guard.track(tab.tab_id);
+        let attachment_gen = handle
+            .snapshot_view()
+            .await?
+            .terminal_attachment_generation(&machine, tab.tab_id)
+            .ok_or("expected terminal attachment generation after CreateTerminalTab")?;
         let _ = wait_for_update(&mut channels.updates, |u| {
             matches!(
                 u,
@@ -474,13 +567,20 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
                 .await?
                 .ok_or("terminal_output closed unexpectedly")?;
             if chunk.tab_id == tab.tab_id {
+                assert_eq!(chunk.attachment_generation, attachment_gen);
                 pty_output.extend_from_slice(&chunk.data);
             }
         }
 
         assert!(
             handle
-                .record_terminal_consumed(&machine, tab.tab_id, pty_output.len() as u64, true)
+                .record_terminal_consumed(
+                    &machine,
+                    tab.tab_id,
+                    attachment_gen,
+                    pty_output.len() as u64,
+                    true,
+                )
                 .await?
         );
 
@@ -488,6 +588,7 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
             .call(&machine, RequestOp::CloseTerminalTab { tab_id: tab.tab_id })
             .await?;
         assert_eq!(close_tab_resp, ResponseBody::Ack);
+        holder_guard.disarm(tab.tab_id);
         let _ = wait_for_update(&mut channels.updates, |u| {
             matches!(
                 u,
@@ -764,12 +865,8 @@ async fn tcp_peer_terminal_frames_tab_events_and_sequence_gap_resync()
     })
     .await?;
 
-    let attach_resp = handle
-        .call(&machine, RequestOp::AttachTerminalTab { tab_id })
-        .await?;
-    assert_eq!(attach_resp, ResponseBody::TerminalAttached {
-        ring_offset: 0
-    });
+    let attachment = handle.attach_terminal_tab(&machine, tab_id).await?;
+    assert_eq!(attachment.ring_offset, 0);
 
     let mut received = Vec::new();
     while (received.len() as u64) < TERMINAL_ACK_THRESHOLD_BYTES {
@@ -778,6 +875,7 @@ async fn tcp_peer_terminal_frames_tab_events_and_sequence_gap_resync()
             .ok_or("terminal_output closed")?;
         assert_eq!(chunk.machine, machine);
         assert_eq!(chunk.tab_id, tab_id);
+        assert_eq!(chunk.attachment_generation, attachment.generation);
         assert!(!chunk.gap_detected);
         assert_eq!(chunk.stream_offset, received.len() as u64);
         received.extend_from_slice(&chunk.data);
@@ -790,12 +888,24 @@ async fn tcp_peer_terminal_frames_tab_events_and_sequence_gap_resync()
         .await?;
     assert!(
         !handle
-            .record_terminal_consumed(&machine, tab_id, TERMINAL_ACK_THRESHOLD_BYTES - 1, false)
+            .record_terminal_consumed(
+                &machine,
+                tab_id,
+                attachment.generation,
+                TERMINAL_ACK_THRESHOLD_BYTES - 1,
+                false,
+            )
             .await?
     );
     assert!(
         handle
-            .record_terminal_consumed(&machine, tab_id, TERMINAL_ACK_THRESHOLD_BYTES, false)
+            .record_terminal_consumed(
+                &machine,
+                tab_id,
+                attachment.generation,
+                TERMINAL_ACK_THRESHOLD_BYTES,
+                false,
+            )
             .await?
     );
 

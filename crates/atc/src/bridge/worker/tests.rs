@@ -1043,3 +1043,174 @@ async fn saturated_terminal_output_coalesces_healthy_tabs_and_isolates_runaway_p
     assert!(shutdown_start.elapsed() < Duration::from_secs(1));
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_reattach_fences_output_generations_purges_pending_and_rejects_stale_acks()
+-> Result<(), Box<dyn core::error::Error>> {
+    let peer = MockPeer::bind().await?;
+    let machine = MachineName::try_new("box")?;
+    let tab = make_terminal_tab(7, 1)?;
+    let snapshot = DaemonSnapshot {
+        configured_harnesses: Vec::new(),
+        workspaces: vec![make_workspace(1, "ws")?],
+        tabs: vec![tab.clone()],
+    };
+
+    let terminal_wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_counter = Arc::clone(&terminal_wakes);
+    let config = BridgeWorkerConfig {
+        terminal_output_channel_capacity: 1,
+        on_terminal_output: Some(Arc::new(move || {
+            wakes_counter.fetch_add(1, Ordering::Relaxed);
+        })),
+        ..BridgeWorkerConfig::default()
+    };
+    let (handle, mut channels) = spawn_bridge_worker(&[peer.machine_config("box")?], config)?;
+
+    let mut conn = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), snapshot)
+        .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::BecameOnline { .. })
+    })
+    .await?;
+
+    // 1. First attachment -> generation g1.
+    let h1 = handle.clone();
+    let m1 = machine.clone();
+    let t1 = tab.tab_id;
+    let attach1_task = tokio::spawn(async move { h1.attach_terminal_tab(&m1, t1).await });
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: attach1_id,
+        op: RequestOp::AttachTerminalTab { tab_id: req_tab },
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected first AttachTerminalTab request".into());
+    };
+    assert_eq!(req_tab, tab.tab_id);
+    conn.send_control(ServerControl::Response {
+        id: attach1_id,
+        result: Ok(ResponseBody::TerminalAttached { ring_offset: 0 }),
+    })
+    .await?;
+    let attach1 = tokio::time::timeout(TEST_TIMEOUT, attach1_task).await???;
+    let g1 = attach1.generation;
+    assert_eq!(
+        handle
+            .snapshot_view()
+            .await?
+            .terminal_attachment_generation(&machine, tab.tab_id),
+        Some(g1)
+    );
+
+    // Send 2 chunks on g1 without reading `channels.terminal_output`:
+    // chunk 1 fills the 1-slot channel; chunk 2 sits in `pending_terminal` and must be purged on reattach.
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab.tab_id,
+        stream_offset: 0,
+        data: b"old-in-channel".to_vec(),
+    })
+    .await?;
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab.tab_id,
+        stream_offset: b"old-in-channel".len() as u64,
+        data: b"old-in-pending".to_vec(),
+    })
+    .await?;
+
+    // Wait deterministically until the worker has processed both g1 chunks (1 in channel, 1 in pending).
+    let wait_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while terminal_wakes.load(Ordering::Relaxed) < 2 {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for both g1 terminal chunks to be processed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 2. Reattach the SAME tab -> generation g2 > g1, resetting offsets to 0 and purging pending g1.
+    let h2 = handle.clone();
+    let m2 = machine.clone();
+    let t2 = tab.tab_id;
+    let attach2_task = tokio::spawn(async move { h2.attach_terminal_tab(&m2, t2).await });
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: attach2_id,
+        op: RequestOp::AttachTerminalTab { tab_id: req_tab2 },
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected second AttachTerminalTab request".into());
+    };
+    assert_eq!(req_tab2, tab.tab_id);
+    conn.send_control(ServerControl::Response {
+        id: attach2_id,
+        result: Ok(ResponseBody::TerminalAttached { ring_offset: 128 }),
+    })
+    .await?;
+    let attach2 = tokio::time::timeout(TEST_TIMEOUT, attach2_task).await???;
+    let g2 = attach2.generation;
+    assert_eq!(attach2.ring_offset, 128);
+    assert!(g2 > g1);
+    assert_eq!(
+        handle
+            .snapshot_view()
+            .await?
+            .terminal_attachment_generation(&machine, tab.tab_id),
+        Some(g2)
+    );
+
+    // Send new replay chunk for g2 starting at stream_offset 0.
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab.tab_id,
+        stream_offset: 0,
+        data: b"new-replay-g2".to_vec(),
+    })
+    .await?;
+
+    // 3. Drain `channels.terminal_output`: first chunk is stale g1 (in channel), second is fresh g2
+    //    (pending g1 chunk was purged on reattach so it never appears!).
+    let first_chunk = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected queued g1 chunk")?;
+    assert_eq!(first_chunk.attachment_generation, g1);
+    assert_eq!(first_chunk.stream_offset, 0);
+    assert_eq!(first_chunk.data, b"old-in-channel");
+
+    let second_chunk = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected fresh g2 replay chunk")?;
+    assert_eq!(second_chunk.attachment_generation, g2);
+    assert_eq!(second_chunk.stream_offset, 0);
+    assert_eq!(second_chunk.data, b"new-replay-g2");
+
+    // 4. Stale g1 consumption report is rejected with StaleTerminalAttachment and emits NO 0x04 ack.
+    let stale_err = handle
+        .record_terminal_consumed(&machine, tab.tab_id, g1, 65_536, true)
+        .await;
+    assert_eq!(
+        stale_err,
+        Err(BridgeCallError::StaleTerminalAttachment {
+            machine: machine.clone(),
+            tab_id: tab.tab_id,
+            expected: Some(g2),
+            received: g1,
+        })
+    );
+
+    // 5. Current g2 consumption report succeeds and transmits 0x04 TerminalAck (clamped to received len).
+    assert!(
+        handle
+            .record_terminal_consumed(&machine, tab.tab_id, g2, 65_536, true)
+            .await?
+    );
+    let ack_frame = conn.recv_frame().await?;
+    assert_eq!(
+        ack_frame,
+        Some(ClientFrame::TerminalAck {
+            tab_id: tab.tab_id,
+            consumed_offset: b"new-replay-g2".len() as u64,
+        })
+    );
+
+    handle.shutdown().await;
+    Ok(())
+}

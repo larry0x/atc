@@ -27,8 +27,8 @@ pub use {
     },
     worker::{
         BridgeCallError, BridgeChannels, BridgeHandle, BridgeMachineView, BridgeUpdate,
-        BridgeViewSnapshot, BridgeWorker, BridgeWorkerConfig, TerminalOutputChunk,
-        spawn_bridge_worker,
+        BridgeViewSnapshot, BridgeWorker, BridgeWorkerConfig, TerminalAttachment,
+        TerminalAttachmentGeneration, TerminalOutputChunk, spawn_bridge_worker,
     },
 };
 
