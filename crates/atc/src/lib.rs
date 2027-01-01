@@ -10,6 +10,7 @@
 
 //! Desktop GUI client (`atc`) library exports for `main.rs` and integration tests.
 
+pub mod bridge;
 pub mod components;
 pub mod config;
 pub mod error;

@@ -4,9 +4,12 @@ use {
         encode_terminal_output,
     },
     core::time::Duration,
-    std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+    std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
     },
     tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -84,20 +87,78 @@ pub enum TerminalReserveError {
     Closed,
 }
 
+#[derive(Debug)]
+struct TerminalGenerationTable {
+    next_generation: u64,
+    active: HashMap<TabId, u64>,
+}
+
+impl TerminalGenerationTable {
+    fn new() -> Self {
+        Self {
+            next_generation: 1,
+            active: HashMap::new(),
+        }
+    }
+
+    fn allocate_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        generation
+    }
+}
+
+#[derive(Debug)]
+struct QueuedTerminalFrame {
+    tab_id: TabId,
+    generation: u64,
+    bytes: Vec<u8>,
+}
+
+fn current_active_generation(
+    generations: &Mutex<TerminalGenerationTable>,
+    tab_id: TabId,
+) -> Option<u64> {
+    let guard = generations.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.active.get(&tab_id).copied()
+}
+
+fn is_frame_generation_current(
+    generations: &Mutex<TerminalGenerationTable>,
+    tab_id: TabId,
+    frame_generation: u64,
+) -> bool {
+    let guard = generations.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.active.get(&tab_id) == Some(&frame_generation)
+}
+
 /// Reserved slot on a client's bounded `0x02` terminal output channel.
 pub struct TerminalOutputPermit<'a> {
-    permit: mpsc::Permit<'a, Vec<u8>>,
+    permit: mpsc::Permit<'a, QueuedTerminalFrame>,
+    terminal_generations: &'a Mutex<TerminalGenerationTable>,
 }
 
 impl TerminalOutputPermit<'_> {
-    /// Encodes and commits one `0x02` terminal output frame onto the reserved channel slot.
+    /// Encodes and commits one `0x02` terminal output frame onto the reserved channel slot,
+    /// stamping it with the tab's current attachment generation (or dropping it cleanly if the
+    /// tab is no longer attached).
     pub fn send(self, tab_id: TabId, stream_offset: u64, data: &[u8]) -> bool {
+        let Some(generation) = current_active_generation(self.terminal_generations, tab_id) else {
+            return true;
+        };
         let mut encoded = Vec::new();
         if let Err(err) = encode_terminal_output(tab_id, stream_offset, data, &mut encoded) {
             tracing::warn!(%err, "failed to encode 0x02 terminal output frame");
             return false;
         }
-        self.permit.send(encoded);
+        self.permit.send(QueuedTerminalFrame {
+            tab_id,
+            generation,
+            bytes: encoded,
+        });
         true
     }
 }
@@ -114,12 +175,45 @@ pub enum ControlSendError {
 #[derive(Debug)]
 pub struct ClientChannel {
     control_tx: mpsc::Sender<Vec<u8>>,
-    terminal_tx: mpsc::Sender<Vec<u8>>,
+    terminal_tx: mpsc::Sender<QueuedTerminalFrame>,
+    terminal_generations: Arc<Mutex<TerminalGenerationTable>>,
     terminal_writable_notify: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
 }
 
 impl ClientChannel {
+    /// Starts (or restarts) a terminal attachment generation for `tab_id`, immediately invalidating
+    /// any stale queued `0x02` frames for `tab_id` still waiting in `terminal_rx` (including any
+    /// queued `stream_offset == 0` frame from a prior attachment).
+    pub fn begin_terminal_attachment(&self, tab_id: TabId) -> u64 {
+        let mut table = self
+            .terminal_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let generation = table.allocate_generation();
+        table.active.insert(tab_id, generation);
+        generation
+    }
+
+    /// Ends the active terminal attachment for `tab_id`, removing its entry so closed/detached
+    /// tabs retain zero memory while immediately invalidating any queued `0x02` frames.
+    pub fn end_terminal_attachment(&self, tab_id: TabId) {
+        let mut table = self
+            .terminal_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.active.remove(&tab_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_terminal_attachment_count(&self) -> usize {
+        self.terminal_generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .len()
+    }
+
     /// Non-blockingly queues a `0x01` JSON [`ServerControl`] frame for high-priority transmission,
     /// distinguishing wire encoding failures (such as exceeding `MAX_FRAME_PAYLOAD_LEN`) from
     /// saturated or closed writer channels.
@@ -154,12 +248,19 @@ impl ClientChannel {
         stream_offset: u64,
         data: &[u8],
     ) -> TerminalSendStatus {
+        let Some(generation) = current_active_generation(&self.terminal_generations, tab_id) else {
+            return TerminalSendStatus::Queued;
+        };
         let mut encoded = Vec::new();
         if let Err(err) = encode_terminal_output(tab_id, stream_offset, data, &mut encoded) {
             tracing::warn!(%err, "failed to encode 0x02 terminal output frame");
             return TerminalSendStatus::Closed;
         }
-        match self.terminal_tx.try_send(encoded) {
+        match self.terminal_tx.try_send(QueuedTerminalFrame {
+            tab_id,
+            generation,
+            bytes: encoded,
+        }) {
             Ok(()) => TerminalSendStatus::Queued,
             Err(mpsc::error::TrySendError::Full(_)) => TerminalSendStatus::Full,
             Err(mpsc::error::TrySendError::Closed(_)) => TerminalSendStatus::Closed,
@@ -170,7 +271,10 @@ impl ClientChannel {
     /// [`crate::terminal::attach::TerminalSubscription`] solely when capacity is guaranteed.
     pub fn try_reserve_terminal(&self) -> Result<TerminalOutputPermit<'_>, TerminalReserveError> {
         match self.terminal_tx.try_reserve() {
-            Ok(permit) => Ok(TerminalOutputPermit { permit }),
+            Ok(permit) => Ok(TerminalOutputPermit {
+                permit,
+                terminal_generations: &self.terminal_generations,
+            }),
             Err(mpsc::error::TrySendError::Full(())) => Err(TerminalReserveError::Full),
             Err(mpsc::error::TrySendError::Closed(())) => Err(TerminalReserveError::Closed),
         }
@@ -249,7 +353,9 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAPACITY);
-    let (terminal_tx, terminal_rx) = mpsc::channel::<Vec<u8>>(TERMINAL_CHANNEL_CAPACITY);
+    let (terminal_tx, terminal_rx) =
+        mpsc::channel::<QueuedTerminalFrame>(TERMINAL_CHANNEL_CAPACITY);
+    let terminal_generations = Arc::new(Mutex::new(TerminalGenerationTable::new()));
     let terminal_writable_notify = Arc::new(AtomicBool::new(false));
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -264,6 +370,7 @@ where
         writer,
         control_rx,
         terminal_rx,
+        Arc::clone(&terminal_generations),
         Arc::clone(&terminal_writable_notify),
         event_tx,
         cancel_rx,
@@ -273,6 +380,7 @@ where
     ClientChannel {
         control_tx,
         terminal_tx,
+        terminal_generations,
         terminal_writable_notify,
         cancel_tx,
     }
@@ -457,12 +565,18 @@ async fn wait_abort_or_drain_deadline(
     }
 }
 
+enum NextWriteFrame {
+    Control(Vec<u8>),
+    Terminal(QueuedTerminalFrame),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_client_writer<W>(
     client_id: ClientId,
     mut writer: W,
     mut control_rx: mpsc::Receiver<Vec<u8>>,
-    mut terminal_rx: mpsc::Receiver<Vec<u8>>,
+    mut terminal_rx: mpsc::Receiver<QueuedTerminalFrame>,
+    terminal_generations: Arc<Mutex<TerminalGenerationTable>>,
     terminal_writable_notify: Arc<AtomicBool>,
     event_tx: mpsc::Sender<ClientConnEvent>,
     mut abort_rx: watch::Receiver<bool>,
@@ -478,18 +592,18 @@ async fn run_client_writer<W>(
             return;
         }
 
-        let (next_bytes, drained_terminal) = tokio::select! {
+        let next_frame = tokio::select! {
             biased;
             () = wait_until_aborted(&mut abort_rx) => return,
             ctrl = control_rx.recv() => {
                 match ctrl {
-                    Some(bytes) => (bytes, false),
+                    Some(bytes) => NextWriteFrame::Control(bytes),
                     None => break,
                 }
             }
             term = terminal_rx.recv(), if !terminal_closed => {
                 match term {
-                    Some(bytes) => (bytes, true),
+                    Some(frame) => NextWriteFrame::Terminal(frame),
                     None => {
                         terminal_closed = true;
                         continue;
@@ -498,20 +612,35 @@ async fn run_client_writer<W>(
             }
         };
 
-        if drained_terminal && terminal_writable_notify.swap(false, Ordering::AcqRel) {
-            let sent = tokio::select! {
-                biased;
-                _ = wait_abort_or_drain_deadline(
-                    &mut abort_rx,
-                    &mut drain_deadline,
-                    graceful_drain_timeout,
-                ) => return,
-                res = event_tx.send(ClientConnEvent::TerminalWritable { client_id }) => res.is_ok(),
-            };
-            if !sent {
-                return;
-            }
-        }
+        let next_bytes = match next_frame {
+            NextWriteFrame::Control(bytes) => bytes,
+            NextWriteFrame::Terminal(frame) => {
+                if terminal_writable_notify.swap(false, Ordering::AcqRel) {
+                    let sent = tokio::select! {
+                        biased;
+                        _ = wait_abort_or_drain_deadline(
+                            &mut abort_rx,
+                            &mut drain_deadline,
+                            graceful_drain_timeout,
+                        ) => return,
+                        res = event_tx.send(ClientConnEvent::TerminalWritable { client_id }) => res.is_ok(),
+                    };
+                    if !sent {
+                        return;
+                    }
+                }
+
+                if !is_frame_generation_current(
+                    &terminal_generations,
+                    frame.tab_id,
+                    frame.generation,
+                ) {
+                    continue;
+                }
+
+                frame.bytes
+            },
+        };
 
         // Once the coordinator drops `ClientChannel` (graceful close), arm a bounded drain
         // deadline so a peer that stopped reading cannot pin this writer task indefinitely.
@@ -599,6 +728,7 @@ mod tests {
         let channel =
             spawn_client_io_tasks(ClientId::new(1), server_r, server_w, event_tx, &mut tasks);
         let tab_id = TabId::from_bytes([0x33; 16]);
+        let _ = channel.begin_terminal_attachment(tab_id);
         assert_eq!(
             channel.try_send_terminal_output(tab_id, 0, b"term-1"),
             TerminalSendStatus::Queued
@@ -697,6 +827,7 @@ mod tests {
         let channel =
             spawn_client_io_tasks(ClientId::new(3), server_r, server_w, event_tx, &mut tasks);
         let tab_id = TabId::from_bytes([0x44; 16]);
+        let _ = channel.begin_terminal_attachment(tab_id);
         assert_eq!(
             channel.try_send_terminal_output(tab_id, 0, &[b'Z'; 4_096]),
             TerminalSendStatus::Queued
@@ -887,6 +1018,258 @@ mod tests {
 
         channel.abort();
         while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reattach_drops_queued_old_offset_zero_and_followup_frames_before_wire()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1_024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+
+        // Queue old and reattached frames BEFORE the writer task is polled so old offset-0 and
+        // follow-up frames sit in `terminal_rx` when `begin_terminal_attachment` runs.
+        let channel =
+            spawn_client_io_tasks(ClientId::new(7), server_r, server_w, event_tx, &mut tasks);
+        let tab_id = TabId::from_bytes([0x88; 16]);
+
+        let gen1 = channel.begin_terminal_attachment(tab_id);
+        assert_eq!(gen1, 1);
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"OLD_0"),
+            TerminalSendStatus::Queued
+        );
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 5, b"OLD_5"),
+            TerminalSendStatus::Queued
+        );
+
+        // Re-attach: bump attachment generation, emit `Response(TerminalAttached)`, then queue new stream.
+        let gen2 = channel.begin_terminal_attachment(tab_id);
+        assert_eq!(gen2, 2);
+        let attached_resp = ServerControl::Response {
+            id: RequestId::new(42),
+            result: Ok(ResponseBody::TerminalAttached { ring_offset: 10 }),
+        };
+        assert!(channel.try_send_control(&attached_resp));
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"NEW_0"),
+            TerminalSendStatus::Queued
+        );
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 5, b"NEW_5"),
+            TerminalSendStatus::Queued
+        );
+
+        let mut dec = FrameDecoder::new();
+        let mut buf = vec![0_u8; 4_096];
+        let mut frames = Vec::new();
+        while frames.len() < 3 {
+            let n =
+                tokio::time::timeout(Duration::from_secs(1), client_io.read(&mut buf)).await??;
+            assert!(n > 0);
+            dec.extend_from_slice(&buf[..n]);
+            while let Some(frame) = dec.decode_server_frame()? {
+                frames.push(frame);
+            }
+        }
+
+        // Send a trailing control sentinel and close gracefully to verify zero stale frames remain.
+        let sentinel = ServerControl::Response {
+            id: RequestId::new(43),
+            result: Ok(ResponseBody::Ack),
+        };
+        assert!(channel.try_send_control(&sentinel));
+        drop(channel);
+
+        let mut tail = Vec::new();
+        client_io.read_to_end(&mut tail).await?;
+        dec.extend_from_slice(&tail);
+        while let Some(frame) = dec.decode_server_frame()? {
+            frames.push(frame);
+        }
+
+        assert_eq!(frames, vec![
+            ServerFrame::Control(attached_resp),
+            ServerFrame::TerminalOutput {
+                tab_id,
+                stream_offset: 0,
+                data: b"NEW_0".to_vec(),
+            },
+            ServerFrame::TerminalOutput {
+                tab_id,
+                stream_offset: 5,
+                data: b"NEW_5".to_vec(),
+            },
+            ServerFrame::Control(sentinel),
+        ]);
+
+        while let Some(res) = tasks.join_next().await {
+            res?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detach_drops_queued_terminal_output_frames_before_wire()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1_024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+
+        let channel =
+            spawn_client_io_tasks(ClientId::new(8), server_r, server_w, event_tx, &mut tasks);
+        let tab_id = TabId::from_bytes([0x99; 16]);
+
+        let _ = channel.begin_terminal_attachment(tab_id);
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"STALE_BEFORE_DETACH"),
+            TerminalSendStatus::Queued
+        );
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 19, b"STALE_2"),
+            TerminalSendStatus::Queued
+        );
+
+        channel.end_terminal_attachment(tab_id);
+        let detach_ack = ServerControl::Response {
+            id: RequestId::new(99),
+            result: Ok(ResponseBody::Ack),
+        };
+        assert!(channel.try_send_control(&detach_ack));
+        // Any late send after detach is also dropped cleanly.
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 26, b"STALE_AFTER_DETACH"),
+            TerminalSendStatus::Queued
+        );
+
+        // Wait for `detach_ack` and let the writer drain `terminal_rx` before closing.
+        let mut dec = FrameDecoder::new();
+        let mut buf = vec![0_u8; 4_096];
+        let mut frames = Vec::new();
+        while frames.is_empty() {
+            let n =
+                tokio::time::timeout(Duration::from_secs(1), client_io.read(&mut buf)).await??;
+            assert!(n > 0);
+            dec.extend_from_slice(&buf[..n]);
+            while let Some(frame) = dec.decode_server_frame()? {
+                frames.push(frame);
+            }
+        }
+        // Let the writer run and discard the queued stale frames in `terminal_rx`.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        drop(channel);
+
+        let mut tail = Vec::new();
+        client_io.read_to_end(&mut tail).await?;
+        dec.extend_from_slice(&tail);
+        while let Some(frame) = dec.decode_server_frame()? {
+            frames.push(frame);
+        }
+
+        assert_eq!(frames, vec![ServerFrame::Control(detach_ack)]);
+
+        while let Some(res) = tasks.join_next().await {
+            res?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ended_attachments_reclaim_entries_and_detach_reattach_drops_stale_frames()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1_024);
+        let (server_r, server_w) = tokio::io::split(server_io);
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut tasks = JoinSet::new();
+
+        let channel =
+            spawn_client_io_tasks(ClientId::new(9), server_r, server_w, event_tx, &mut tasks);
+
+        // Opening and closing many distinct tabs must leave zero retained entries in the table.
+        for idx in 1_u8..=32 {
+            let tab_id = TabId::from_bytes([idx; 16]);
+            let _ = channel.begin_terminal_attachment(tab_id);
+            assert_eq!(channel.active_terminal_attachment_count(), 1);
+            channel.end_terminal_attachment(tab_id);
+            assert_eq!(channel.active_terminal_attachment_count(), 0);
+        }
+
+        // Detaching (removing the entry) and immediately re-attaching the SAME `tab_id` must
+        // allocate a strictly newer generation so queued pre-detach frames are still dropped.
+        let tab_id = TabId::from_bytes([0xab; 16]);
+        let gen1 = channel.begin_terminal_attachment(tab_id);
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"PRE_DETACH_0"),
+            TerminalSendStatus::Queued
+        );
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 12, b"PRE_DETACH_12"),
+            TerminalSendStatus::Queued
+        );
+
+        channel.end_terminal_attachment(tab_id);
+        assert_eq!(channel.active_terminal_attachment_count(), 0);
+
+        let gen2 = channel.begin_terminal_attachment(tab_id);
+        assert!(gen2 > gen1);
+        assert_eq!(channel.active_terminal_attachment_count(), 1);
+
+        let attached_resp = ServerControl::Response {
+            id: RequestId::new(100),
+            result: Ok(ResponseBody::TerminalAttached { ring_offset: 25 }),
+        };
+        assert!(channel.try_send_control(&attached_resp));
+        assert_eq!(
+            channel.try_send_terminal_output(tab_id, 0, b"POST_REATTACH_0"),
+            TerminalSendStatus::Queued
+        );
+
+        let mut dec = FrameDecoder::new();
+        let mut buf = vec![0_u8; 4_096];
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            let n =
+                tokio::time::timeout(Duration::from_secs(1), client_io.read(&mut buf)).await??;
+            assert!(n > 0);
+            dec.extend_from_slice(&buf[..n]);
+            while let Some(frame) = dec.decode_server_frame()? {
+                frames.push(frame);
+            }
+        }
+
+        let sentinel = ServerControl::Response {
+            id: RequestId::new(101),
+            result: Ok(ResponseBody::Ack),
+        };
+        assert!(channel.try_send_control(&sentinel));
+        drop(channel);
+
+        let mut tail = Vec::new();
+        client_io.read_to_end(&mut tail).await?;
+        dec.extend_from_slice(&tail);
+        while let Some(frame) = dec.decode_server_frame()? {
+            frames.push(frame);
+        }
+
+        assert_eq!(frames, vec![
+            ServerFrame::Control(attached_resp),
+            ServerFrame::TerminalOutput {
+                tab_id,
+                stream_offset: 0,
+                data: b"POST_REATTACH_0".to_vec(),
+            },
+            ServerFrame::Control(sentinel),
+        ]);
+
+        while let Some(res) = tasks.join_next().await {
+            res?;
+        }
         Ok(())
     }
 }

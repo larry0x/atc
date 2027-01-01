@@ -428,6 +428,7 @@ impl DaemonServer {
         let ring_offset = tab.attach_client(client_id, attach_cfg);
         if let Some(entry) = rt.clients.get_mut(&client_id) {
             entry.attached_tabs.insert(tab_id);
+            let _ = entry.channel.begin_terminal_attachment(tab_id);
         }
 
         // Order `0x01` `TerminalAttached` strictly ahead of `0x02` output chunks.
@@ -471,6 +472,7 @@ impl DaemonServer {
         tab.detach_client(client_id);
         if let Some(entry) = rt.clients.get_mut(&client_id) {
             entry.attached_tabs.remove(&tab_id);
+            entry.channel.end_terminal_attachment(tab_id);
         }
         send_response(rt, client_id, request_id, Ok(ResponseBody::Ack));
     }
@@ -535,6 +537,7 @@ impl DaemonServer {
                 for cid in active.attached_client_ids() {
                     if let Some(entry) = rt.clients.get_mut(&cid) {
                         entry.attached_tabs.remove(&tab_id);
+                        entry.channel.end_terminal_attachment(tab_id);
                     }
                 }
                 let plan = active.into_close_plan();
@@ -669,6 +672,7 @@ impl DaemonServer {
                                 .attach_client(client_id, self.options.terminal_attach_config);
                             if let Some(entry) = rt.clients.get_mut(&client_id) {
                                 entry.attached_tabs.insert(result.tab_id);
+                                let _ = entry.channel.begin_terminal_attachment(result.tab_id);
                             }
                             let keep_client = pump_tab_for_client(
                                 &mut active,
@@ -851,6 +855,7 @@ impl DaemonServer {
                 for cid in tab.attached_client_ids() {
                     if let Some(entry) = rt.clients.get_mut(&cid) {
                         entry.attached_tabs.remove(&tab_id);
+                        entry.channel.end_terminal_attachment(tab_id);
                     }
                 }
                 cleanup_tab_artifacts(&self.paths, tab_id);
