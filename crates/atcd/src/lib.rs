@@ -20,6 +20,7 @@ pub mod fd_util;
 pub mod git;
 pub mod harnesses;
 pub mod holder_ipc;
+pub mod holder_lifecycle;
 pub mod paths;
 pub mod rpc_dispatch;
 pub mod serve;

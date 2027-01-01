@@ -1,13 +1,24 @@
 pub mod codec;
+pub mod flow;
 
-pub use crate::acp::codec::{
-    ACP_CLIENT_NAME, ACP_CLIENT_VERSION, AcpCodecError, AcpJsonRpcDecoder, IncomingAcpMessage,
-    IncomingAcpResponse, MAX_ACP_LINE_BYTES, build_auto_permission_response,
-    build_initialize_request, encode_cancel_notification, encode_error_response,
-    encode_initialize_request, encode_new_session_request, encode_permission_response,
-    encode_prompt_request, parse_agent_response, parse_initialize_response,
-    parse_new_session_response, parse_prompt_response, prompt_blocks_to_acp_content,
-    select_permission_outcome,
+pub use crate::acp::{
+    codec::{
+        ACP_CLIENT_NAME, ACP_CLIENT_VERSION, AcpCodecError, AcpJsonRpcDecoder, IncomingAcpMessage,
+        IncomingAcpResponse, MAX_ACP_LINE_BYTES, build_auto_permission_response,
+        build_initialize_request, encode_cancel_notification, encode_error_response,
+        encode_initialize_request, encode_new_session_request, encode_permission_response,
+        encode_prompt_request, parse_agent_response, parse_initialize_response,
+        parse_new_session_response, parse_prompt_response, prompt_blocks_to_acp_content,
+        select_permission_outcome,
+    },
+    flow::{
+        ACP_CMD_TAG_CANCEL_TURN, ACP_CMD_TAG_GET_STATE, ACP_CMD_TAG_SEND_PROMPT,
+        ACP_CMD_TAG_SHUTDOWN, ACP_EVT_TAG_AGENT_UPDATED, ACP_EVT_TAG_COMMAND_RESULT,
+        ACP_EVT_TAG_HARNESS_EXITED, ACP_EVT_TAG_HELLO, ACP_EVT_TAG_STATE_SNAPSHOT,
+        AcpHolderCommand, AcpHolderEvent, AcpHolderHello, AcpHolderRequestId,
+        decode_acp_holder_command, decode_acp_holder_event, encode_acp_holder_command,
+        encode_acp_holder_command_parts, encode_acp_holder_event, encode_acp_holder_event_parts,
+    },
 };
 use {
     agent_client_protocol_schema::v1::{
