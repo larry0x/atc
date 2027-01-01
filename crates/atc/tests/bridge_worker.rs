@@ -467,8 +467,14 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
         })
         .await?;
 
+        // Use `printf` formatting so observing `ATC_LIVE_TERM_OK` proves actual shell execution
+        // rather than PTY line-discipline echo of the input command text.
         handle
-            .send_terminal_input(&machine, tab.tab_id, b"echo ATC_LIVE_TERM_OK\n".to_vec())
+            .send_terminal_input(
+                &machine,
+                tab.tab_id,
+                b"printf 'ATC_LIVE_%s_OK\\n' TERM\n".to_vec(),
+            )
             .await?;
 
         let mut captured = Vec::new();
@@ -917,8 +923,10 @@ async fn exponential_backoff_reconnect_after_live_daemon_restart()
     };
 
     // Shut down daemon 1 cleanly -> expect WentOffline { attempt: 1 }.
+    // Record `shutdown_started` before awaiting shutdown so timing holds even if EOF arrives
+    // slightly before `daemon1.shutdown()` returns on a loaded runner.
+    let shutdown_started = Instant::now();
     daemon1.shutdown().await?;
-    let offline1_at = Instant::now();
     let offline1 = recv_update_until(&mut updates, Duration::from_secs(3), |u| {
         matches!(
             u,
@@ -948,7 +956,7 @@ async fn exponential_backoff_reconnect_after_live_daemon_restart()
         "expected exponential backoff growth between attempt 1 and attempt 2"
     );
     assert!(
-        offline1_at.elapsed() >= Duration::from_millis(400),
+        shutdown_started.elapsed() >= Duration::from_millis(400),
         "attempt 2 must wait for attempt 1's 500 ms backoff instead of busy-spinning"
     );
 
