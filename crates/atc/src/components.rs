@@ -50,8 +50,8 @@ use gpui::{App, ClickEvent, Hsla, Styled, Svg, Window, svg};
 pub use {
     badge::{
         ActivityStatusIndicator, ActivityStatusVisual, CodeTag, CodeTagStyle, CodeTagTone, Pill,
-        PillStyle, PillTone, activity_status_visual, format_bracket_badge, format_harness_label,
-        resolve_code_tag_style, resolve_pill_style,
+        PillStyle, PillTone, WORKING_SPIN_PERIOD, activity_status_visual, format_bracket_badge,
+        format_harness_label, resolve_code_tag_style, resolve_pill_style,
     },
     banner::{
         Banner, BannerKind, BannerMessage, BannerSlot, BannerStyle, ERROR_AUTO_DISMISS,
