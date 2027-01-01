@@ -1,19 +1,16 @@
-//! Pure, sans-I/O multi-machine client replica coordinator and reconnect/backoff state machine.
+//! Multi-machine client replica coordinator, reconnect/backoff state machine, and async socket
+//! bridge worker.
 //!
-//! This module coordinates one [`MachineConnection`] per configured `[[machines]]` entry from
-//! `config.toml` without performing any socket I/O, spawning asynchronous tasks, or depending on
-//! `tokio` or `gpui`. Every time-dependent transition accepts an explicit `now: Instant` so all
-//! reconnect, resynchronization, RPC correlation, and terminal flow transitions remain 100%
-//! deterministic.
+//! - [`state`] implements the pure, sans-I/O per-machine connection, handshake, resynchronization,
+//!   backoff, RPC correlation, and terminal flow-control state machine without any `tokio` or
+//!   `gpui` dependencies.
+//! - [`worker`] drives concurrent `tokio` Unix domain socket (`unix://`) and Tailnet/loopback TCP
+//!   (`tcp://`, with `TCP_NODELAY`) connections using [`ClientBridgeState`], forwarding RPCs and
+//!   `0x03`/`0x04` terminal frames while pushing typed [`BridgeUpdate`] notifications to callers.
 
 pub mod state;
+pub mod worker;
 
-pub use state::{
-    BACKOFF_INITIAL, BACKOFF_MAX, BridgeError, BridgeRpcError, HandshakeStep,
-    MAX_TERMINAL_INPUT_DATA_LEN, MachineAction, MachineConnection, MachineEvent, MachinePhase,
-    MachineTransition, ServerHelloMeta, TERMINAL_ACK_THRESHOLD_BYTES, TerminalFlowState,
-    compute_reconnect_backoff,
-};
 use {
     crate::config::MachineConfig,
     atc_protocol::{
@@ -22,6 +19,18 @@ use {
         WorkspaceListItem, sort_agents, sort_workspaces,
     },
     std::{collections::BTreeMap, time::Instant},
+};
+pub use {
+    state::{
+        BACKOFF_INITIAL, BACKOFF_MAX, BridgeError, BridgeRpcError, HandshakeStep,
+        MAX_TERMINAL_INPUT_DATA_LEN, MachineAction, MachineConnection, MachineEvent, MachinePhase,
+        MachineTransition, ServerHelloMeta, TERMINAL_ACK_THRESHOLD_BYTES, TerminalFlowState,
+        compute_reconnect_backoff,
+    },
+    worker::{
+        BridgeCallError, BridgeHandle, BridgeMachineView, BridgeUpdate, BridgeViewSnapshot,
+        BridgeWorker, BridgeWorkerConfig, spawn_bridge_worker,
+    },
 };
 
 /// Side-effect command tagged with the target configured [`MachineName`].

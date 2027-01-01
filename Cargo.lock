@@ -441,6 +441,7 @@ name = "atc"
 version = "0.1.0"
 dependencies = [
  "atc-protocol",
+ "atcd",
  "clap",
  "gpui",
  "gpui_platform",

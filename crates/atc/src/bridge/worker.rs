@@ -1,0 +1,2011 @@
+//! Asynchronous multi-machine Unix domain socket and TCP bridge worker.
+//!
+//! Drives one independent connection lifecycle per configured `[[machines]]` entry on top of
+//! [`ClientBridgeState`] and [`atc_protocol::FrameDecoder`] with:
+//! - Strict connection-generation isolation (`conn_id: u64`) so late EOFs or frames from a torn
+//!   down socket never corrupt a subsequent reconnect.
+//! - Bounded prioritized outbound queues (`tokio::select! { biased; ... }`) ensuring `0x01`
+//!   control frames and `0x04` terminal flow-control acks always transmit ahead of `0x03`
+//!   terminal input frames.
+//! - Zero busy-spinning retry scheduling sleeping accurately until
+//!   [`ClientBridgeState::next_retry_deadline`].
+//! - Idempotent graceful shutdown stopping all dial, reader, and writer tasks and resolving
+//!   in-flight caller RPCs cleanly with [`BridgeCallError::WorkerStopped`].
+
+use {
+    crate::{
+        bridge::{
+            BridgeAction, BridgeError, BridgeEvent, BridgeRpcError, BridgeTransition,
+            ClientBridgeState, MachineAction, MachineEvent, MachinePhase, ServerHelloMeta,
+        },
+        config::{MachineConfig, MachineEndpoint, TcpHost},
+    },
+    atc_protocol::{
+        ActivityStatus, AgentListItem, AgentsSortOrder, ClientFrame, DaemonEvent, DaemonSnapshot,
+        FrameDecoder, MachineName, RequestId, RequestOp, ResponseBody, RpcError, SeqNo,
+        SequencedSnapshot, ServerFrame, SpacesSortOrder, TabDetails, TabId, WorkspaceId,
+        WorkspaceListItem, sort_agents, sort_workspaces,
+    },
+    core::{fmt, time::Duration},
+    std::{
+        collections::{BTreeMap, HashMap},
+        net::SocketAddr,
+        sync::Arc,
+        time::Instant,
+    },
+    thiserror::Error,
+    tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+        net::{TcpStream, UnixStream},
+        sync::{mpsc, oneshot, watch},
+        task::JoinSet,
+    },
+};
+
+const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
+const DEFAULT_UPDATE_CHANNEL_CAPACITY: usize = 1_024;
+const DEFAULT_CONTROL_OUTBOUND_CAPACITY: usize = 256;
+const DEFAULT_TERMINAL_INPUT_OUTBOUND_CAPACITY: usize = 64;
+const INTERNAL_TRANSPORT_EVENT_CAPACITY: usize = 1_024;
+const READER_SCRATCH_BUFFER_LEN: usize = 32 * 1_024;
+
+/// Configuration for spawning the asynchronous multi-machine bridge worker.
+#[derive(Clone)]
+pub struct BridgeWorkerConfig {
+    /// Maximum time allowed for a single Unix or TCP socket connect attempt.
+    pub dial_timeout: Duration,
+    /// Bounded capacity of the UI-to-worker command channel.
+    pub command_channel_capacity: usize,
+    /// Bounded capacity of the worker-to-UI [`BridgeUpdate`] notification channel.
+    pub update_channel_capacity: usize,
+    /// Per-connection bounded queue capacity for `0x01` control and `0x04` terminal-ack frames.
+    pub control_outbound_capacity: usize,
+    /// Per-connection bounded queue capacity for `0x03` terminal-input frames.
+    pub terminal_input_outbound_capacity: usize,
+    /// Optional lightweight wakeup callback invoked whenever a [`BridgeUpdate`] is enqueued,
+    /// allowing GPUI or another frontend to wake its UI thread without coupling this module to
+    /// `gpui`.
+    pub on_update: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for BridgeWorkerConfig {
+    fn default() -> Self {
+        Self {
+            dial_timeout: DEFAULT_DIAL_TIMEOUT,
+            command_channel_capacity: DEFAULT_COMMAND_CHANNEL_CAPACITY,
+            update_channel_capacity: DEFAULT_UPDATE_CHANNEL_CAPACITY,
+            control_outbound_capacity: DEFAULT_CONTROL_OUTBOUND_CAPACITY,
+            terminal_input_outbound_capacity: DEFAULT_TERMINAL_INPUT_OUTBOUND_CAPACITY,
+            on_update: None,
+        }
+    }
+}
+
+impl fmt::Debug for BridgeWorkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BridgeWorkerConfig")
+            .field("dial_timeout", &self.dial_timeout)
+            .field("command_channel_capacity", &self.command_channel_capacity)
+            .field("update_channel_capacity", &self.update_channel_capacity)
+            .field("control_outbound_capacity", &self.control_outbound_capacity)
+            .field(
+                "terminal_input_outbound_capacity",
+                &self.terminal_input_outbound_capacity,
+            )
+            .field("on_update", &self.on_update.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
+}
+
+/// Typed error returned by [`BridgeHandle`] operations.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum BridgeCallError {
+    /// Daemon rejected the RPC with a structured [`RpcError`].
+    #[error("daemon returned RPC error ({:?}): {}", .0.code, .0.message)]
+    Rpc(RpcError),
+
+    /// Client-side bridge precondition failed (unknown machine, offline machine, invalid tab, etc.).
+    #[error(transparent)]
+    Bridge(#[from] BridgeError),
+
+    /// Machine connection dropped or outbound backpressure tripped before the response arrived.
+    #[error("machine disconnected before operation completed: {reason}")]
+    Disconnected { reason: String },
+
+    /// Bridge worker was shut down before completing the operation.
+    #[error("bridge worker stopped before completing operation")]
+    WorkerStopped,
+}
+
+/// Typed notification streamed from the async bridge worker to the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeUpdate {
+    BecameOnline {
+        machine: MachineName,
+        hello: ServerHelloMeta,
+        seq: SeqNo,
+        snapshot: DaemonSnapshot,
+        reboot_detected: bool,
+    },
+    SnapshotResynced {
+        machine: MachineName,
+        seq: SeqNo,
+        snapshot: DaemonSnapshot,
+    },
+    DaemonEventApplied {
+        machine: MachineName,
+        seq: SeqNo,
+        event: DaemonEvent,
+    },
+    ResyncRequested {
+        machine: MachineName,
+        expected_seq: Option<SeqNo>,
+        received_seq: SeqNo,
+        reason: String,
+    },
+    WentOffline {
+        machine: MachineName,
+        attempt: u32,
+        next_retry_at: Instant,
+        reason: String,
+    },
+    RpcResponse {
+        machine: MachineName,
+        request_id: RequestId,
+        result: Result<ResponseBody, RpcError>,
+    },
+    RpcFailed {
+        machine: MachineName,
+        request_id: RequestId,
+        error: BridgeRpcError,
+    },
+    UnexpectedRpcResponse {
+        machine: MachineName,
+        request_id: RequestId,
+    },
+    TerminalOutput {
+        machine: MachineName,
+        tab_id: TabId,
+        stream_offset: u64,
+        data: Vec<u8>,
+        gap_detected: bool,
+    },
+}
+
+/// Point-in-time read-only view of one configured machine inside [`BridgeViewSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeMachineView {
+    pub name: MachineName,
+    pub endpoint: MachineEndpoint,
+    pub phase: MachinePhase,
+    pub is_online: bool,
+    pub can_create_workspace: bool,
+}
+
+impl BridgeMachineView {
+    /// Returns this machine's live [`SequencedSnapshot`] when `Online`, or `None` otherwise.
+    pub fn sequenced_snapshot(&self) -> Option<&SequencedSnapshot> {
+        match &self.phase {
+            MachinePhase::Online { sequenced, .. } => Some(sequenced),
+            MachinePhase::Connecting { .. } | MachinePhase::Offline { .. } => None,
+        }
+    }
+}
+
+/// Point-in-time multi-machine replica view returned by [`BridgeHandle::snapshot_view`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeViewSnapshot {
+    pub machines: Vec<BridgeMachineView>,
+}
+
+impl BridgeViewSnapshot {
+    fn from_bridge_state(state: &ClientBridgeState) -> Self {
+        let machines = state
+            .machines()
+            .iter()
+            .map(|conn| {
+                let is_online = conn.is_online();
+                BridgeMachineView {
+                    name: conn.name().clone(),
+                    endpoint: conn.endpoint().clone(),
+                    phase: conn.phase().clone(),
+                    is_online,
+                    can_create_workspace: is_online,
+                }
+            })
+            .collect();
+        Self { machines }
+    }
+
+    /// Looks up one configured machine view by its authoritative configured [`MachineName`].
+    pub fn machine(&self, name: &MachineName) -> Option<&BridgeMachineView> {
+        self.machines.iter().find(|entry| &entry.name == name)
+    }
+
+    /// Returns `true` strictly when `name` is configured and currently `Online`.
+    pub fn is_machine_online(&self, name: &MachineName) -> bool {
+        self.machine(name).is_some_and(|entry| entry.is_online)
+    }
+
+    /// Returns `true` strictly when creating a workspace on `name` is currently permitted.
+    pub fn can_create_workspace(&self, name: &MachineName) -> bool {
+        self.machine(name)
+            .is_some_and(|entry| entry.can_create_workspace)
+    }
+
+    /// Returns the live [`SequencedSnapshot`] for `name` when `Online`, or `None` otherwise.
+    pub fn machine_snapshot(&self, name: &MachineName) -> Option<&SequencedSnapshot> {
+        self.machine(name)
+            .and_then(BridgeMachineView::sequenced_snapshot)
+    }
+
+    /// Zero-clone borrowed projection of all open workspaces across all currently `Online`
+    /// machines, sorted deterministically by `order` via [`atc_protocol::sort_workspaces`].
+    pub fn sorted_workspaces(&self, order: SpacesSortOrder) -> Vec<WorkspaceListItem<'_>> {
+        let total = self
+            .machines
+            .iter()
+            .filter_map(BridgeMachineView::sequenced_snapshot)
+            .map(|sequenced| sequenced.snapshot().workspaces.len())
+            .sum();
+        let mut items = Vec::with_capacity(total);
+
+        for entry in &self.machines {
+            let Some(sequenced) = entry.sequenced_snapshot() else {
+                continue;
+            };
+            let machine_name = &entry.name;
+            for workspace in &sequenced.snapshot().workspaces {
+                items.push(WorkspaceListItem {
+                    machine_name,
+                    workspace,
+                });
+            }
+        }
+
+        sort_workspaces(order, &mut items);
+        items
+    }
+
+    /// Zero-clone borrowed projection of all open `Agent` tabs across all currently `Online`
+    /// machines, sorted deterministically by `order` via [`atc_protocol::sort_agents`].
+    pub fn sorted_agents(&self, order: AgentsSortOrder) -> Vec<AgentListItem<'_>> {
+        let mut items = Vec::new();
+
+        for entry in &self.machines {
+            let Some(sequenced) = entry.sequenced_snapshot() else {
+                continue;
+            };
+            let machine_name = &entry.name;
+            let snapshot = sequenced.snapshot();
+            for tab in &snapshot.tabs {
+                if !matches!(tab.details, TabDetails::Agent(_)) {
+                    continue;
+                }
+                if let Some(workspace) = snapshot
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.workspace_id == tab.workspace_id)
+                {
+                    items.push(AgentListItem {
+                        machine_name,
+                        workspace_sub_path: &workspace.sub_path,
+                        tab,
+                    });
+                }
+            }
+        }
+
+        sort_agents(order, &mut items);
+        items
+    }
+
+    /// Computes the deterministic rolled-up [`ActivityStatus`] for `workspace_id` on `machine`.
+    pub fn workspace_activity_status(
+        &self,
+        machine: &MachineName,
+        workspace_id: WorkspaceId,
+    ) -> Option<ActivityStatus> {
+        let snapshot = self.machine_snapshot(machine)?.snapshot();
+        if !snapshot
+            .workspaces
+            .iter()
+            .any(|ws| ws.workspace_id == workspace_id)
+        {
+            return None;
+        }
+        Some(snapshot.workspace_activity_status(workspace_id))
+    }
+}
+
+/// Namespace entrypoint mirroring [`spawn_bridge_worker`].
+#[derive(Clone, Copy, Debug)]
+pub struct BridgeWorker;
+
+impl BridgeWorker {
+    /// Spawns the asynchronous multi-machine bridge worker on the current `tokio` runtime.
+    pub fn spawn(
+        machines: &[MachineConfig],
+        config: BridgeWorkerConfig,
+    ) -> Result<(BridgeHandle, mpsc::Receiver<BridgeUpdate>), BridgeError> {
+        spawn_bridge_worker(machines, config)
+    }
+}
+
+/// Spawns the asynchronous multi-machine bridge worker on the caller's active `tokio` runtime.
+///
+/// Validates machine configuration synchronously via [`ClientBridgeState::from_machines`] before
+/// spawning the coordinator actor task, returning a clonable [`BridgeHandle`] and a bounded
+/// [`BridgeUpdate`] receiver.
+pub fn spawn_bridge_worker(
+    machines: &[MachineConfig],
+    config: BridgeWorkerConfig,
+) -> Result<(BridgeHandle, mpsc::Receiver<BridgeUpdate>), BridgeError> {
+    let state = ClientBridgeState::from_machines(machines)?;
+
+    let cmd_cap = config.command_channel_capacity.max(1);
+    let update_cap = config.update_channel_capacity.max(1);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>(cmd_cap);
+    let (update_tx, update_rx) = mpsc::channel::<BridgeUpdate>(update_cap);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
+
+    let actor = WorkerActor::new(state, config, cmd_rx, update_tx, shutdown_rx);
+    tokio::spawn(async move {
+        let _done_guard = ShutdownDoneGuard(done_tx);
+        actor.run().await;
+    });
+
+    let handle = BridgeHandle {
+        cmd_tx,
+        shutdown: Arc::new(ShutdownController {
+            shutdown_tx,
+            done_rx,
+        }),
+    };
+    Ok((handle, update_rx))
+}
+
+#[derive(Debug)]
+struct ShutdownController {
+    shutdown_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+struct ShutdownDoneGuard(watch::Sender<bool>);
+
+impl Drop for ShutdownDoneGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// Clonable, thread-safe UI-to-worker command handle for communicating with a running bridge worker.
+#[derive(Clone, Debug)]
+pub struct BridgeHandle {
+    cmd_tx: mpsc::Sender<WorkerCommand>,
+    shutdown: Arc<ShutdownController>,
+}
+
+impl BridgeHandle {
+    /// Sends an RPC request to `machine`, correlates `(machine, request_id)` inside the worker,
+    /// and resolves with the daemon's [`ResponseBody`] or a typed [`BridgeCallError`].
+    pub async fn call(
+        &self,
+        machine: &MachineName,
+        op: RequestOp,
+    ) -> Result<ResponseBody, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::Call {
+            machine: machine.clone(),
+            op,
+            reply_tx,
+        })
+        .await?;
+        reply_rx
+            .await
+            .unwrap_or(Err(BridgeCallError::WorkerStopped))
+    }
+
+    /// Sends an RPC request to `machine` and immediately returns its correlated [`RequestId`];
+    /// the daemon's reply arrives asynchronously on [`BridgeUpdate::RpcResponse`] (or
+    /// [`BridgeUpdate::RpcFailed`] on transport disconnect).
+    pub async fn send_request(
+        &self,
+        machine: &MachineName,
+        op: RequestOp,
+    ) -> Result<RequestId, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::SendRequest {
+            machine: machine.clone(),
+            op,
+            reply_tx,
+        })
+        .await?;
+        reply_rx
+            .await
+            .unwrap_or(Err(BridgeCallError::WorkerStopped))
+    }
+
+    /// Requests a single-flight `GetSnapshot` resynchronization on `machine`.
+    ///
+    /// Returns `Ok(true)` if a new `GetSnapshot` request was emitted, or `Ok(false)` if one was
+    /// already in flight.
+    pub async fn request_resync(&self, machine: &MachineName) -> Result<bool, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::RequestResync {
+            machine: machine.clone(),
+            reply_tx,
+        })
+        .await?;
+        reply_rx
+            .await
+            .unwrap_or(Err(BridgeCallError::WorkerStopped))
+    }
+
+    /// Validates and transmits a `0x03` binary terminal input frame for `tab_id` on `machine`.
+    pub async fn send_terminal_input(
+        &self,
+        machine: &MachineName,
+        tab_id: TabId,
+        data: Vec<u8>,
+    ) -> Result<(), BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::SendTerminalInput {
+            machine: machine.clone(),
+            tab_id,
+            data,
+            reply_tx,
+        })
+        .await?;
+        reply_rx
+            .await
+            .unwrap_or(Err(BridgeCallError::WorkerStopped))
+    }
+
+    /// Advances the consumed byte watermark for an attached Terminal tab on `machine` and emits
+    /// a prioritized `0x04` `TerminalAck` frame when `force_ack` is `true` or unacknowledged bytes
+    /// reach [`crate::bridge::TERMINAL_ACK_THRESHOLD_BYTES`].
+    ///
+    /// Returns `Ok(true)` if a `0x04` frame was emitted, or `Ok(false)` otherwise.
+    pub async fn record_terminal_consumed(
+        &self,
+        machine: &MachineName,
+        tab_id: TabId,
+        consumed_offset: u64,
+        force_ack: bool,
+    ) -> Result<bool, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::RecordTerminalConsumed {
+            machine: machine.clone(),
+            tab_id,
+            consumed_offset,
+            force_ack,
+            reply_tx,
+        })
+        .await?;
+        reply_rx
+            .await
+            .unwrap_or(Err(BridgeCallError::WorkerStopped))
+    }
+
+    /// Returns a point-in-time [`BridgeViewSnapshot`] of all configured machines and their live
+    /// replicas without locking shared state across the UI thread.
+    pub async fn snapshot_view(&self) -> Result<BridgeViewSnapshot, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::SnapshotView { reply_tx })
+            .await?;
+        reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)
+    }
+
+    /// Idempotently shuts down the bridge worker, aborting all per-machine dial, reader, and
+    /// writer tasks, failing any in-flight [`Self::call`] futures with
+    /// [`BridgeCallError::WorkerStopped`], and awaiting full task join before returning.
+    pub async fn shutdown(&self) {
+        self.shutdown.shutdown_tx.send_replace(true);
+        let mut done_rx = self.shutdown.done_rx.clone();
+        if done_rx.wait_for(|&done| done).await.is_err() {
+            // `done_tx` dropped only once the worker task has exited.
+        }
+    }
+
+    async fn send_command(&self, cmd: WorkerCommand) -> Result<(), BridgeCallError> {
+        if *self.shutdown.shutdown_tx.borrow() {
+            return Err(BridgeCallError::WorkerStopped);
+        }
+        self.cmd_tx
+            .send(cmd)
+            .await
+            .map_err(|_| BridgeCallError::WorkerStopped)
+    }
+}
+
+enum WorkerCommand {
+    Call {
+        machine: MachineName,
+        op: RequestOp,
+        reply_tx: oneshot::Sender<Result<ResponseBody, BridgeCallError>>,
+    },
+    SendRequest {
+        machine: MachineName,
+        op: RequestOp,
+        reply_tx: oneshot::Sender<Result<RequestId, BridgeCallError>>,
+    },
+    RequestResync {
+        machine: MachineName,
+        reply_tx: oneshot::Sender<Result<bool, BridgeCallError>>,
+    },
+    SendTerminalInput {
+        machine: MachineName,
+        tab_id: TabId,
+        data: Vec<u8>,
+        reply_tx: oneshot::Sender<Result<(), BridgeCallError>>,
+    },
+    RecordTerminalConsumed {
+        machine: MachineName,
+        tab_id: TabId,
+        consumed_offset: u64,
+        force_ack: bool,
+        reply_tx: oneshot::Sender<Result<bool, BridgeCallError>>,
+    },
+    SnapshotView {
+        reply_tx: oneshot::Sender<BridgeViewSnapshot>,
+    },
+}
+
+impl WorkerCommand {
+    fn fail_worker_stopped(self) {
+        match self {
+            Self::Call { reply_tx, .. } => {
+                send_reply(reply_tx, Err(BridgeCallError::WorkerStopped));
+            },
+            Self::SendRequest { reply_tx, .. } => {
+                send_reply(reply_tx, Err(BridgeCallError::WorkerStopped));
+            },
+            Self::RequestResync { reply_tx, .. } => {
+                send_reply(reply_tx, Err(BridgeCallError::WorkerStopped));
+            },
+            Self::SendTerminalInput { reply_tx, .. } => {
+                send_reply(reply_tx, Err(BridgeCallError::WorkerStopped));
+            },
+            Self::RecordTerminalConsumed { reply_tx, .. } => {
+                send_reply(reply_tx, Err(BridgeCallError::WorkerStopped));
+            },
+            Self::SnapshotView { reply_tx } => {
+                drop(reply_tx);
+            },
+        }
+    }
+}
+
+fn send_reply<T>(tx: oneshot::Sender<T>, value: T) {
+    if tx.send(value).is_err() {
+        tracing::debug!("bridge caller dropped oneshot reply receiver before response");
+    }
+}
+
+enum ConnectedStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+enum TransportEvent {
+    Connected {
+        machine: MachineName,
+        conn_id: u64,
+        stream: ConnectedStream,
+    },
+    Frame {
+        machine: MachineName,
+        conn_id: u64,
+        frame: ServerFrame,
+    },
+    Disconnected {
+        machine: MachineName,
+        conn_id: u64,
+        reason: String,
+    },
+}
+
+enum ActiveTransport {
+    Dialing {
+        conn_id: u64,
+        cancel_tx: watch::Sender<bool>,
+    },
+    Connected {
+        conn_id: u64,
+        control_tx: mpsc::Sender<Vec<u8>>,
+        input_tx: mpsc::Sender<Vec<u8>>,
+        cancel_tx: watch::Sender<bool>,
+    },
+}
+
+impl ActiveTransport {
+    const fn conn_id(&self) -> u64 {
+        match self {
+            Self::Dialing { conn_id, .. } | Self::Connected { conn_id, .. } => *conn_id,
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            Self::Dialing { cancel_tx, .. } | Self::Connected { cancel_tx, .. } => {
+                cancel_tx.send_replace(true);
+            },
+        }
+    }
+}
+
+struct WorkerActor {
+    state: ClientBridgeState,
+    config: BridgeWorkerConfig,
+    cmd_rx: mpsc::Receiver<WorkerCommand>,
+    update_tx: mpsc::Sender<BridgeUpdate>,
+    shutdown_rx: watch::Receiver<bool>,
+    transport_tx: mpsc::Sender<TransportEvent>,
+    transport_rx: mpsc::Receiver<TransportEvent>,
+    transport_tasks: JoinSet<()>,
+    active_transports: BTreeMap<MachineName, ActiveTransport>,
+    next_conn_id: u64,
+    in_flight_calls:
+        HashMap<(MachineName, RequestId), oneshot::Sender<Result<ResponseBody, BridgeCallError>>>,
+}
+
+impl WorkerActor {
+    fn new(
+        state: ClientBridgeState,
+        config: BridgeWorkerConfig,
+        cmd_rx: mpsc::Receiver<WorkerCommand>,
+        update_tx: mpsc::Sender<BridgeUpdate>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Self {
+        let (transport_tx, transport_rx) =
+            mpsc::channel::<TransportEvent>(INTERNAL_TRANSPORT_EVENT_CAPACITY);
+        Self {
+            state,
+            config,
+            cmd_rx,
+            update_tx,
+            shutdown_rx,
+            transport_tx,
+            transport_rx,
+            transport_tasks: JoinSet::new(),
+            active_transports: BTreeMap::new(),
+            next_conn_id: 1,
+            in_flight_calls: HashMap::new(),
+        }
+    }
+
+    async fn run(mut self) {
+        for action in self.state.initial_connect_actions() {
+            self.dispatch_action(action);
+        }
+
+        loop {
+            if *self.shutdown_rx.borrow() {
+                break;
+            }
+
+            self.dispatch_due_retries();
+
+            let next_retry = self.state.next_retry_deadline();
+            tokio::select! {
+                () = wait_cancelled(&mut self.shutdown_rx) => {
+                    tracing::debug!("bridge worker received shutdown signal");
+                    break;
+                }
+                () = sleep_until_optional_instant(next_retry) => {
+                    self.dispatch_due_retries();
+                }
+                Some(join_res) = self.transport_tasks.join_next(), if !self.transport_tasks.is_empty() => {
+                    if let Err(err) = join_res
+                        && !err.is_cancelled()
+                    {
+                        tracing::warn!(%err, "bridge transport task terminated abnormally");
+                    }
+                }
+                Some(transport_evt) = self.transport_rx.recv() => {
+                    self.handle_transport_event(transport_evt);
+                }
+                maybe_cmd = self.cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        tracing::debug!("all BridgeHandle clones dropped; stopping bridge worker");
+                        break;
+                    };
+                    self.handle_command(cmd);
+                }
+            }
+        }
+
+        self.shutdown_cleanup().await;
+    }
+
+    async fn shutdown_cleanup(mut self) {
+        for (_, transport) in core::mem::take(&mut self.active_transports) {
+            transport.cancel();
+        }
+        self.transport_tasks.abort_all();
+
+        for (_, reply_tx) in self.in_flight_calls.drain() {
+            send_reply(reply_tx, Err(BridgeCallError::WorkerStopped));
+        }
+
+        self.cmd_rx.close();
+        while let Some(cmd) = self.cmd_rx.recv().await {
+            cmd.fail_worker_stopped();
+        }
+
+        while let Some(join_res) = self.transport_tasks.join_next().await {
+            if let Err(err) = join_res
+                && !err.is_cancelled()
+            {
+                tracing::debug!(%err, "bridge transport task finished with error during shutdown");
+            }
+        }
+        tracing::debug!("bridge worker shutdown complete");
+    }
+
+    fn dispatch_due_retries(&mut self) {
+        while let Some(deadline) = self.state.next_retry_deadline() {
+            let now = Instant::now();
+            if deadline > now {
+                break;
+            }
+            let actions = self.state.poll_retries(now);
+            if actions.is_empty() {
+                break;
+            }
+            for action in actions {
+                self.dispatch_action(action);
+            }
+        }
+    }
+
+    fn handle_command(&mut self, cmd: WorkerCommand) {
+        match cmd {
+            WorkerCommand::Call {
+                machine,
+                op,
+                reply_tx,
+            } => match self.state.send_request(&machine, op) {
+                Ok((request_id, action)) => {
+                    self.in_flight_calls.insert((machine, request_id), reply_tx);
+                    // If dispatch fails, `dispatch_action` transitions the machine offline and
+                    // `apply_transition` resolves `reply_tx` with `BridgeCallError::Disconnected`.
+                    self.dispatch_action(action);
+                },
+                Err(err) => {
+                    send_reply(reply_tx, Err(BridgeCallError::Bridge(err)));
+                },
+            },
+            WorkerCommand::SendRequest {
+                machine,
+                op,
+                reply_tx,
+            } => match self.state.send_request(&machine, op) {
+                Ok((request_id, action)) => {
+                    self.dispatch_action(action);
+                    send_reply(reply_tx, Ok(request_id));
+                },
+                Err(err) => {
+                    send_reply(reply_tx, Err(BridgeCallError::Bridge(err)));
+                },
+            },
+            WorkerCommand::RequestResync { machine, reply_tx } => {
+                match self.state.request_resync(&machine) {
+                    Ok(Some(action)) => {
+                        let outcome = match self.dispatch_action_checked(action) {
+                            Ok(()) => Ok(true),
+                            Err(reason) => Err(BridgeCallError::Disconnected { reason }),
+                        };
+                        send_reply(reply_tx, outcome);
+                    },
+                    Ok(None) => {
+                        send_reply(reply_tx, Ok(false));
+                    },
+                    Err(err) => {
+                        send_reply(reply_tx, Err(BridgeCallError::Bridge(err)));
+                    },
+                }
+            },
+            WorkerCommand::SendTerminalInput {
+                machine,
+                tab_id,
+                data,
+                reply_tx,
+            } => match self.state.send_terminal_input(&machine, tab_id, &data) {
+                Ok(action) => {
+                    let outcome = match self.dispatch_action_checked(action) {
+                        Ok(()) => Ok(()),
+                        Err(reason) => Err(BridgeCallError::Disconnected { reason }),
+                    };
+                    send_reply(reply_tx, outcome);
+                },
+                Err(err) => {
+                    send_reply(reply_tx, Err(BridgeCallError::Bridge(err)));
+                },
+            },
+            WorkerCommand::RecordTerminalConsumed {
+                machine,
+                tab_id,
+                consumed_offset,
+                force_ack,
+                reply_tx,
+            } => match self.state.record_terminal_consumed(
+                &machine,
+                tab_id,
+                consumed_offset,
+                force_ack,
+            ) {
+                Ok(Some(action)) => {
+                    let outcome = match self.dispatch_action_checked(action) {
+                        Ok(()) => Ok(true),
+                        Err(reason) => Err(BridgeCallError::Disconnected { reason }),
+                    };
+                    send_reply(reply_tx, outcome);
+                },
+                Ok(None) => {
+                    send_reply(reply_tx, Ok(false));
+                },
+                Err(err) => {
+                    send_reply(reply_tx, Err(BridgeCallError::Bridge(err)));
+                },
+            },
+            WorkerCommand::SnapshotView { reply_tx } => {
+                send_reply(reply_tx, BridgeViewSnapshot::from_bridge_state(&self.state));
+            },
+        }
+    }
+
+    fn handle_transport_event(&mut self, event: TransportEvent) {
+        match event {
+            TransportEvent::Connected {
+                machine,
+                conn_id,
+                stream,
+            } => {
+                let is_matching_dial = matches!(
+                    self.active_transports.get(&machine),
+                    Some(ActiveTransport::Dialing { conn_id: active_id, .. }) if *active_id == conn_id
+                );
+                if !is_matching_dial {
+                    tracing::debug!(
+                        machine = machine.as_str(),
+                        conn_id,
+                        "ignoring stale transport-connected event"
+                    );
+                    drop(stream);
+                    return;
+                }
+
+                self.install_connected_stream(&machine, conn_id, stream);
+                tracing::debug!(
+                    machine = machine.as_str(),
+                    conn_id,
+                    "daemon transport connected"
+                );
+
+                match self.state.on_transport_connected(&machine) {
+                    Ok(transition) => self.apply_transition(transition),
+                    Err(err) => {
+                        tracing::warn!(
+                            machine = machine.as_str(),
+                            conn_id,
+                            %err,
+                            "bridge state rejected transport-connected event; tearing down stream"
+                        );
+                        self.teardown_transport(&machine);
+                    },
+                }
+            },
+            TransportEvent::Frame {
+                machine,
+                conn_id,
+                frame,
+            } => {
+                if !self.is_current_connection(&machine, conn_id) {
+                    return;
+                }
+                match self.state.on_server_frame(&machine, frame, Instant::now()) {
+                    Ok(transition) => self.apply_transition(transition),
+                    Err(err) => {
+                        tracing::warn!(
+                            machine = machine.as_str(),
+                            conn_id,
+                            %err,
+                            "bridge state rejected inbound server frame"
+                        );
+                    },
+                }
+            },
+            TransportEvent::Disconnected {
+                machine,
+                conn_id,
+                reason,
+            } => {
+                if !self.is_current_connection(&machine, conn_id) {
+                    tracing::debug!(
+                        machine = machine.as_str(),
+                        conn_id,
+                        "ignoring stale transport-disconnected event"
+                    );
+                    return;
+                }
+                self.teardown_transport(&machine);
+                if let Ok(transition) =
+                    self.state
+                        .on_transport_disconnected(&machine, &reason, Instant::now())
+                {
+                    self.apply_transition(transition);
+                }
+            },
+        }
+    }
+
+    fn install_connected_stream(
+        &mut self,
+        machine: &MachineName,
+        conn_id: u64,
+        stream: ConnectedStream,
+    ) {
+        let control_cap = self.config.control_outbound_capacity.max(1);
+        let input_cap = self.config.terminal_input_outbound_capacity.max(1);
+        let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(control_cap);
+        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(input_cap);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        match stream {
+            ConnectedStream::Unix(unix) => {
+                let (reader, writer) = unix.into_split();
+                self.spawn_io_tasks(
+                    machine.clone(),
+                    conn_id,
+                    reader,
+                    writer,
+                    control_rx,
+                    input_rx,
+                    cancel_rx,
+                );
+            },
+            ConnectedStream::Tcp(tcp) => {
+                let (reader, writer) = tcp.into_split();
+                self.spawn_io_tasks(
+                    machine.clone(),
+                    conn_id,
+                    reader,
+                    writer,
+                    control_rx,
+                    input_rx,
+                    cancel_rx,
+                );
+            },
+        }
+
+        if let Some(prev) =
+            self.active_transports
+                .insert(machine.clone(), ActiveTransport::Connected {
+                    conn_id,
+                    control_tx,
+                    input_tx,
+                    cancel_tx,
+                })
+        {
+            prev.cancel();
+        }
+    }
+
+    fn spawn_io_tasks<R, W>(
+        &mut self,
+        machine: MachineName,
+        conn_id: u64,
+        reader: R,
+        writer: W,
+        control_rx: mpsc::Receiver<Vec<u8>>,
+        input_rx: mpsc::Receiver<Vec<u8>>,
+        cancel_rx: watch::Receiver<bool>,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        self.transport_tasks.spawn(run_transport_reader(
+            machine.clone(),
+            conn_id,
+            reader,
+            self.transport_tx.clone(),
+            cancel_rx.clone(),
+        ));
+        self.transport_tasks.spawn(run_transport_writer(
+            machine,
+            conn_id,
+            writer,
+            control_rx,
+            input_rx,
+            self.transport_tx.clone(),
+            cancel_rx,
+        ));
+    }
+
+    fn apply_transition(&mut self, transition: BridgeTransition) {
+        for event in transition.events {
+            self.handle_bridge_event(event);
+        }
+        for action in transition.actions {
+            self.dispatch_action(action);
+        }
+    }
+
+    fn handle_bridge_event(&mut self, bridge_event: BridgeEvent) {
+        let machine = bridge_event.machine;
+        match bridge_event.event {
+            MachineEvent::BecameOnline {
+                hello,
+                seq,
+                reboot_detected,
+            } => {
+                let snapshot = self
+                    .state
+                    .machine_snapshot(&machine)
+                    .map(|sequenced| sequenced.snapshot().clone())
+                    .unwrap_or_default();
+                tracing::debug!(
+                    machine = machine.as_str(),
+                    server_machine = hello.server_machine_name.as_str(),
+                    seq = seq.get(),
+                    reboot_detected,
+                    "daemon connection online"
+                );
+                self.emit_update(BridgeUpdate::BecameOnline {
+                    machine,
+                    hello,
+                    seq,
+                    snapshot,
+                    reboot_detected,
+                });
+            },
+            MachineEvent::SnapshotResynced { seq } => {
+                let snapshot = self
+                    .state
+                    .machine_snapshot(&machine)
+                    .map(|sequenced| sequenced.snapshot().clone())
+                    .unwrap_or_default();
+                tracing::debug!(
+                    machine = machine.as_str(),
+                    seq = seq.get(),
+                    "daemon snapshot resynchronized"
+                );
+                self.emit_update(BridgeUpdate::SnapshotResynced {
+                    machine,
+                    seq,
+                    snapshot,
+                });
+            },
+            MachineEvent::DaemonEventApplied { seq, event } => {
+                self.emit_update(BridgeUpdate::DaemonEventApplied {
+                    machine,
+                    seq,
+                    event,
+                });
+            },
+            MachineEvent::ResyncRequested {
+                expected_seq,
+                received_seq,
+                reason,
+            } => {
+                tracing::warn!(
+                    machine = machine.as_str(),
+                    expected_seq = expected_seq.map(SeqNo::get),
+                    received_seq = received_seq.get(),
+                    %reason,
+                    "requesting daemon snapshot resynchronization"
+                );
+                self.emit_update(BridgeUpdate::ResyncRequested {
+                    machine,
+                    expected_seq,
+                    received_seq,
+                    reason,
+                });
+            },
+            MachineEvent::WentOffline {
+                attempt,
+                next_retry_at,
+                reason,
+            } => {
+                tracing::warn!(
+                    machine = machine.as_str(),
+                    attempt,
+                    %reason,
+                    "daemon connection offline; scheduling reconnect"
+                );
+                self.emit_update(BridgeUpdate::WentOffline {
+                    machine,
+                    attempt,
+                    next_retry_at,
+                    reason,
+                });
+            },
+            MachineEvent::RpcResponse { request_id, result } => {
+                if let Some(reply_tx) = self.in_flight_calls.remove(&(machine.clone(), request_id))
+                {
+                    let update_result = result.clone();
+                    let call_result = result.map_err(BridgeCallError::Rpc);
+                    send_reply(reply_tx, call_result);
+                    self.emit_update(BridgeUpdate::RpcResponse {
+                        machine,
+                        request_id,
+                        result: update_result,
+                    });
+                } else {
+                    self.emit_update(BridgeUpdate::RpcResponse {
+                        machine,
+                        request_id,
+                        result,
+                    });
+                }
+            },
+            MachineEvent::RpcFailed { request_id, error } => {
+                if let Some(reply_tx) = self.in_flight_calls.remove(&(machine.clone(), request_id))
+                {
+                    let BridgeRpcError::Disconnected { reason } = &error;
+                    send_reply(
+                        reply_tx,
+                        Err(BridgeCallError::Disconnected {
+                            reason: reason.clone(),
+                        }),
+                    );
+                }
+                self.emit_update(BridgeUpdate::RpcFailed {
+                    machine,
+                    request_id,
+                    error,
+                });
+            },
+            MachineEvent::UnexpectedRpcResponse { request_id } => {
+                tracing::debug!(
+                    machine = machine.as_str(),
+                    request_id = request_id.get(),
+                    "received RPC response for unknown request id"
+                );
+                self.emit_update(BridgeUpdate::UnexpectedRpcResponse {
+                    machine,
+                    request_id,
+                });
+            },
+            MachineEvent::TerminalOutput {
+                tab_id,
+                stream_offset,
+                data,
+                gap_detected,
+            } => {
+                self.emit_update(BridgeUpdate::TerminalOutput {
+                    machine,
+                    tab_id,
+                    stream_offset,
+                    data,
+                    gap_detected,
+                });
+            },
+        }
+    }
+
+    fn dispatch_action(&mut self, bridge_action: BridgeAction) {
+        if let Err(reason) = self.dispatch_action_checked(bridge_action) {
+            tracing::debug!(%reason, "outbound action failed and triggered disconnect");
+        }
+    }
+
+    fn dispatch_action_checked(&mut self, bridge_action: BridgeAction) -> Result<(), String> {
+        let machine = bridge_action.machine;
+        match bridge_action.action {
+            MachineAction::Connect { endpoint } => {
+                self.teardown_transport(&machine);
+                let conn_id = self.allocate_conn_id();
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                self.active_transports
+                    .insert(machine.clone(), ActiveTransport::Dialing {
+                        conn_id,
+                        cancel_tx,
+                    });
+                tracing::debug!(
+                    machine = machine.as_str(),
+                    conn_id,
+                    %endpoint,
+                    "dialing daemon endpoint"
+                );
+                self.transport_tasks.spawn(run_dial_task(
+                    machine,
+                    conn_id,
+                    endpoint,
+                    self.config.dial_timeout,
+                    self.transport_tx.clone(),
+                    cancel_rx,
+                ));
+                Ok(())
+            },
+            MachineAction::Disconnect => {
+                self.teardown_transport(&machine);
+                Ok(())
+            },
+            MachineAction::SendFrame(frame) => {
+                let encoded = match frame.encode_to_vec() {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let reason = format!("failed to encode outbound client frame: {err}");
+                        self.disconnect_after_send_error(&machine, &reason);
+                        return Err(reason);
+                    },
+                };
+
+                let send_result = match self.active_transports.get(&machine) {
+                    Some(ActiveTransport::Connected {
+                        control_tx,
+                        input_tx,
+                        ..
+                    }) => match frame {
+                        ClientFrame::Control(_) | ClientFrame::TerminalAck { .. } => control_tx
+                            .try_send(encoded)
+                            .map_err(|err| format!("outbound control channel unavailable: {err}")),
+                        ClientFrame::TerminalInput { .. } => {
+                            input_tx.try_send(encoded).map_err(|err| {
+                                format!("outbound terminal input channel unavailable: {err}")
+                            })
+                        },
+                    },
+                    Some(ActiveTransport::Dialing { .. }) | None => {
+                        Err("no active connected transport for outbound frame".to_owned())
+                    },
+                };
+
+                if let Err(reason) = send_result {
+                    self.disconnect_after_send_error(&machine, &reason);
+                    return Err(reason);
+                }
+                Ok(())
+            },
+        }
+    }
+
+    fn disconnect_after_send_error(&mut self, machine: &MachineName, reason: &str) {
+        self.teardown_transport(machine);
+        if let Ok(transition) =
+            self.state
+                .on_transport_disconnected(machine, reason, Instant::now())
+        {
+            self.apply_transition(transition);
+        }
+    }
+
+    fn teardown_transport(&mut self, machine: &MachineName) {
+        if let Some(active) = self.active_transports.remove(machine) {
+            active.cancel();
+        }
+    }
+
+    fn is_current_connection(&self, machine: &MachineName, conn_id: u64) -> bool {
+        self.active_transports
+            .get(machine)
+            .is_some_and(|active| active.conn_id() == conn_id)
+    }
+
+    fn allocate_conn_id(&mut self) -> u64 {
+        let id = self.next_conn_id;
+        self.next_conn_id = self.next_conn_id.wrapping_add(1);
+        if self.next_conn_id == 0 {
+            self.next_conn_id = 1;
+        }
+        id
+    }
+
+    fn emit_update(&self, update: BridgeUpdate) {
+        match self.update_tx.try_send(update) {
+            Ok(()) => {
+                if let Some(callback) = &self.config.on_update {
+                    callback();
+                }
+            },
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    "bridge update channel full; dropping update to avoid blocking worker"
+                );
+            },
+            Err(mpsc::error::TrySendError::Closed(_)) => {},
+        }
+    }
+}
+
+async fn run_dial_task(
+    machine: MachineName,
+    conn_id: u64,
+    endpoint: MachineEndpoint,
+    dial_timeout: Duration,
+    transport_tx: mpsc::Sender<TransportEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+
+    let dial_result = tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel_rx) => return,
+        res = dial_endpoint(&endpoint, dial_timeout) => res,
+    };
+
+    let event = match dial_result {
+        Ok(stream) => TransportEvent::Connected {
+            machine,
+            conn_id,
+            stream,
+        },
+        Err(reason) => TransportEvent::Disconnected {
+            machine,
+            conn_id,
+            reason,
+        },
+    };
+    let _ = send_transport_or_cancel(&transport_tx, &mut cancel_rx, event).await;
+}
+
+async fn dial_endpoint(
+    endpoint: &MachineEndpoint,
+    dial_timeout: Duration,
+) -> Result<ConnectedStream, String> {
+    match endpoint {
+        MachineEndpoint::Unix(path) => {
+            let connect_res =
+                tokio::time::timeout(dial_timeout, UnixStream::connect(path.as_path())).await;
+            match connect_res {
+                Ok(Ok(stream)) => Ok(ConnectedStream::Unix(stream)),
+                Ok(Err(err)) => Err(format!("Unix socket connect failed: {err}")),
+                Err(_) => Err(format!(
+                    "Unix socket connect timed out after {} ms",
+                    dial_timeout.as_millis()
+                )),
+            }
+        },
+        MachineEndpoint::Tcp(tcp) => {
+            let port = tcp.port().get();
+            let connect_res = match tcp.host() {
+                TcpHost::Ip(ip) => {
+                    let addr = SocketAddr::new(*ip, port);
+                    tokio::time::timeout(dial_timeout, TcpStream::connect(addr)).await
+                },
+                TcpHost::Hostname(host) => {
+                    tokio::time::timeout(dial_timeout, TcpStream::connect((host.as_str(), port)))
+                        .await
+                },
+            };
+            match connect_res {
+                Ok(Ok(stream)) => {
+                    stream
+                        .set_nodelay(true)
+                        .map_err(|err| format!("failed to enable TCP_NODELAY: {err}"))?;
+                    Ok(ConnectedStream::Tcp(stream))
+                },
+                Ok(Err(err)) => Err(format!("TCP connect failed: {err}")),
+                Err(_) => Err(format!(
+                    "TCP connect timed out after {} ms",
+                    dial_timeout.as_millis()
+                )),
+            }
+        },
+    }
+}
+
+async fn run_transport_reader<R>(
+    machine: MachineName,
+    conn_id: u64,
+    mut reader: R,
+    transport_tx: mpsc::Sender<TransportEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+) where
+    R: AsyncRead + Unpin,
+{
+    let mut decoder = FrameDecoder::new();
+    let mut scratch = vec![0_u8; READER_SCRATCH_BUFFER_LEN];
+
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        let read_res = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => return,
+            res = reader.read(&mut scratch) => res,
+        };
+
+        match read_res {
+            Ok(0) => {
+                let reason = if decoder.buffered_len() > 0 {
+                    format!(
+                        "peer closed stream mid-frame with {} trailing byte(s)",
+                        decoder.buffered_len()
+                    )
+                } else {
+                    "peer closed connection (EOF)".to_owned()
+                };
+                let _ = send_transport_or_cancel(
+                    &transport_tx,
+                    &mut cancel_rx,
+                    TransportEvent::Disconnected {
+                        machine,
+                        conn_id,
+                        reason,
+                    },
+                )
+                .await;
+                return;
+            },
+            Ok(n) => {
+                decoder.extend_from_slice(&scratch[..n]);
+                loop {
+                    match decoder.decode_server_frame() {
+                        Ok(Some(frame)) => {
+                            let sent = send_transport_or_cancel(
+                                &transport_tx,
+                                &mut cancel_rx,
+                                TransportEvent::Frame {
+                                    machine: machine.clone(),
+                                    conn_id,
+                                    frame,
+                                },
+                            )
+                            .await;
+                            if !sent {
+                                return;
+                            }
+                        },
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = send_transport_or_cancel(
+                                &transport_tx,
+                                &mut cancel_rx,
+                                TransportEvent::Disconnected {
+                                    machine,
+                                    conn_id,
+                                    reason: format!("protocol frame error: {err}"),
+                                },
+                            )
+                            .await;
+                            return;
+                        },
+                    }
+                }
+            },
+            Err(err) => {
+                let _ = send_transport_or_cancel(
+                    &transport_tx,
+                    &mut cancel_rx,
+                    TransportEvent::Disconnected {
+                        machine,
+                        conn_id,
+                        reason: format!("socket read error: {err}"),
+                    },
+                )
+                .await;
+                return;
+            },
+        }
+    }
+}
+
+async fn run_transport_writer<W>(
+    machine: MachineName,
+    conn_id: u64,
+    mut writer: W,
+    mut control_rx: mpsc::Receiver<Vec<u8>>,
+    mut input_rx: mpsc::Receiver<Vec<u8>>,
+    transport_tx: mpsc::Sender<TransportEvent>,
+    mut cancel_rx: watch::Receiver<bool>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let mut input_closed = false;
+
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        let next_bytes = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => return,
+            ctrl = control_rx.recv() => {
+                match ctrl {
+                    Some(bytes) => bytes,
+                    None => return,
+                }
+            }
+            inp = input_rx.recv(), if !input_closed => {
+                match inp {
+                    Some(bytes) => bytes,
+                    None => {
+                        input_closed = true;
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let write_res = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel_rx) => return,
+            res = writer.write_all(&next_bytes) => res,
+        };
+        if let Err(err) = write_res {
+            let _ = send_transport_or_cancel(
+                &transport_tx,
+                &mut cancel_rx,
+                TransportEvent::Disconnected {
+                    machine,
+                    conn_id,
+                    reason: format!("socket write error: {err}"),
+                },
+            )
+            .await;
+            return;
+        }
+    }
+}
+
+async fn send_transport_or_cancel(
+    transport_tx: &mpsc::Sender<TransportEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    event: TransportEvent,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_cancelled(cancel_rx) => false,
+        res = transport_tx.send(event) => res.is_ok(),
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        match rx.changed().await {
+            Ok(()) if *rx.borrow() => return,
+            Ok(()) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+async fn sleep_until_optional_instant(deadline: Option<Instant>) {
+    let Some(at) = deadline else {
+        core::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        let Some(remaining) = at.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::time::sleep(remaining).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        atc_protocol::{
+            BootId, ClientControl, PROTOCOL_VERSION, ServerControl, encode_client_control,
+            encode_terminal_ack, encode_terminal_input,
+        },
+        std::sync::atomic::{AtomicUsize, Ordering},
+        tokio::net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn spawn_rejects_duplicate_machine_names_synchronously()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let machines = vec![
+            MachineConfig {
+                name: MachineName::try_new("dup")?,
+                endpoint: MachineEndpoint::parse("unix:///tmp/atc-dup-a.sock")?,
+            },
+            MachineConfig {
+                name: MachineName::try_new("dup")?,
+                endpoint: MachineEndpoint::parse("unix:///tmp/atc-dup-b.sock")?,
+            },
+        ];
+
+        let err = spawn_bridge_worker(&machines, BridgeWorkerConfig::default()).unwrap_err();
+        assert_eq!(err, BridgeError::DuplicateMachineName {
+            name: MachineName::try_new("dup")?,
+        });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_prioritizes_control_and_ack_frames_ahead_of_terminal_input()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (client_io, mut peer_io) = tokio::io::duplex(64 * 1_024);
+        let (_reader, writer) = tokio::io::split(client_io);
+        let (control_tx, control_rx) = mpsc::channel(8);
+        let (input_tx, input_rx) = mpsc::channel(8);
+        let (transport_tx, _transport_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let tab_id = TabId::from_bytes([0x42; 16]);
+
+        // Pre-fill terminal input, then queue a control frame and an ack frame BEFORE spawning
+        // the writer so the biased select loop sees all queues ready simultaneously.
+        let mut inp_bytes = Vec::new();
+        encode_terminal_input(tab_id, b"input-payload", &mut inp_bytes)?;
+        input_tx.try_send(inp_bytes)?;
+
+        let mut ctrl_bytes = Vec::new();
+        encode_client_control(
+            &ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                auth_token: None,
+            },
+            &mut ctrl_bytes,
+        )?;
+        control_tx.try_send(ctrl_bytes)?;
+
+        let mut ack_bytes = Vec::new();
+        encode_terminal_ack(tab_id, 65_536, &mut ack_bytes);
+        control_tx.try_send(ack_bytes)?;
+
+        let writer_task = tokio::spawn(run_transport_writer(
+            MachineName::try_new("prio-box")?,
+            1,
+            writer,
+            control_rx,
+            input_rx,
+            transport_tx,
+            cancel_rx,
+        ));
+
+        // Read all three frames while the channels remain open, verifying that both `0x01`
+        // control and `0x04` ack preempt `0x03` terminal input before `0x03` drains right after.
+        let mut scratch = [0_u8; 4_096];
+        let mut decoder = FrameDecoder::new();
+        let mut frames = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while frames.len() < 3 {
+            let n = tokio::time::timeout_at(deadline, peer_io.read(&mut scratch)).await??;
+            if n == 0 {
+                break;
+            }
+            decoder.extend_from_slice(&scratch[..n]);
+            while let Some(frame) = decoder.decode_client_frame()? {
+                frames.push(frame);
+            }
+        }
+        drop(control_tx);
+        drop(input_tx);
+        cancel_tx.send_replace(true);
+        writer_task.await?;
+
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[0],
+            ClientFrame::Control(ClientControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                auth_token: None,
+            })
+        );
+        assert_eq!(frames[1], ClientFrame::TerminalAck {
+            tab_id,
+            consumed_offset: 65_536,
+        });
+        assert_eq!(frames[2], ClientFrame::TerminalInput {
+            tab_id,
+            data: b"input-payload".to_vec(),
+        });
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn on_update_callback_fires_and_shutdown_is_idempotent()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let peer_task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            // Wait for Hello, reply Hello, wait for GetSnapshot, reply Snapshot.
+            loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("mock-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-mock") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: DaemonSnapshot::default(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_cb = Arc::clone(&wakeups);
+        let machine = MachineName::try_new("cb-test")?;
+        let machines = vec![MachineConfig {
+            name: machine.clone(),
+            endpoint: MachineEndpoint::parse(&format!("tcp://{addr}"))?,
+        }];
+        let config = BridgeWorkerConfig {
+            on_update: Some(Arc::new(move || {
+                wakeups_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+            ..BridgeWorkerConfig::default()
+        };
+
+        let (handle, mut updates) = BridgeWorker::spawn(&machines, config)?;
+        let update = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await?
+            .expect("expected BecameOnline update");
+        assert!(matches!(
+            update,
+            BridgeUpdate::BecameOnline {
+                machine: ref m,
+                reboot_detected: false,
+                ..
+            } if m == &machine
+        ));
+        assert!(wakeups.load(Ordering::Relaxed) >= 1);
+
+        // Concurrent and repeated shutdown calls must all return promptly and cleanly.
+        let h2 = handle.clone();
+        let ((), ()) = tokio::join!(handle.shutdown(), h2.shutdown());
+        handle.shutdown().await;
+
+        assert_eq!(
+            handle.snapshot_view().await,
+            Err(BridgeCallError::WorkerStopped)
+        );
+        let _ = peer_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_flight_call_fails_with_disconnected_on_peer_drop_and_worker_stopped_on_shutdown()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // Case 1: peer accepts Hello + GetSnapshot, then drops the socket mid-RPC.
+        let drop_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let drop_addr = drop_listener.local_addr()?;
+        let drop_peer = tokio::spawn(async move {
+            let Ok((mut stream, _)) = drop_listener.accept().await else {
+                return;
+            };
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("drop-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-drop") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: DaemonSnapshot::default(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            op: RequestOp::ListHarnesses,
+                            ..
+                        }) => {
+                            // Drop socket abruptly before replying to ListHarnesses.
+                            return;
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let m_drop = MachineName::try_new("m-drop")?;
+        let (handle1, mut updates1) = spawn_bridge_worker(
+            &[MachineConfig {
+                name: m_drop.clone(),
+                endpoint: MachineEndpoint::parse(&format!("tcp://{drop_addr}"))?,
+            }],
+            BridgeWorkerConfig::default(),
+        )?;
+        let _ = tokio::time::timeout(Duration::from_secs(3), updates1.recv())
+            .await?
+            .expect("BecameOnline");
+
+        let call_err = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle1.call(&m_drop, RequestOp::ListHarnesses),
+        )
+        .await?
+        .unwrap_err();
+        assert!(matches!(call_err, BridgeCallError::Disconnected { .. }));
+        handle1.shutdown().await;
+        let _ = drop_peer.await;
+
+        // Case 2: peer holds an RPC open while `handle.shutdown()` is called -> WorkerStopped.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let stall_addr = stall_listener.local_addr()?;
+        let (rpc_received_tx, rpc_received_rx) = oneshot::channel::<()>();
+        let stall_peer = tokio::spawn(async move {
+            let Ok((mut stream, _)) = stall_listener.accept().await else {
+                return;
+            };
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            let mut notified = Some(rpc_received_tx);
+            loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("stall-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-stall") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: DaemonSnapshot::default(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            op: RequestOp::ListHarnesses,
+                            ..
+                        }) => {
+                            if let Some(tx) = notified.take() {
+                                let _ = tx.send(());
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let m_stall = MachineName::try_new("m-stall")?;
+        let (handle2, mut updates2) = spawn_bridge_worker(
+            &[MachineConfig {
+                name: m_stall.clone(),
+                endpoint: MachineEndpoint::parse(&format!("tcp://{stall_addr}"))?,
+            }],
+            BridgeWorkerConfig::default(),
+        )?;
+        let _ = tokio::time::timeout(Duration::from_secs(3), updates2.recv())
+            .await?
+            .expect("BecameOnline");
+
+        let handle2_call = handle2.clone();
+        let m_stall_call = m_stall.clone();
+        let pending_call = tokio::spawn(async move {
+            handle2_call
+                .call(&m_stall_call, RequestOp::ListHarnesses)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), rpc_received_rx).await??;
+        handle2.shutdown().await;
+
+        let stopped_err = tokio::time::timeout(Duration::from_secs(3), pending_call)
+            .await??
+            .unwrap_err();
+        assert_eq!(stopped_err, BridgeCallError::WorkerStopped);
+        let _ = stall_peer.await;
+        Ok(())
+    }
+}
