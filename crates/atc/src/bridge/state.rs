@@ -150,19 +150,28 @@ pub enum MachinePhase {
 /// coordinate space (`received_end_offset`, `consumed_offset`, and
 /// `last_acked_offset`) always starts at `0` (matching `atcd`'s
 /// `TerminalSubscription`).
+///
+/// Because `atcd`'s multiplexed writer prioritizes `0x01` control frames
+/// (`Response(TerminalAttached)`) ahead of queued `0x02` output frames from an
+/// earlier attachment, `awaiting_stream_start` begins `true` and discards any
+/// stale non-zero-offset `0x02` frames until the new attachment's first
+/// `stream_offset == 0` frame arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalFlowState {
     pub ring_offset: u64,
+    pub awaiting_stream_start: bool,
     pub received_end_offset: u64,
     pub consumed_offset: u64,
     pub last_acked_offset: u64,
 }
 
 impl TerminalFlowState {
-    /// Initializes flow tracking recording `ring_offset` metadata with zero-based wire offsets.
+    /// Initializes flow tracking recording `ring_offset` metadata with zero-based wire offsets
+    /// awaiting the new attachment's initial `stream_offset == 0` frame.
     pub const fn new(ring_offset: u64) -> Self {
         Self {
             ring_offset,
+            awaiting_stream_start: true,
             received_end_offset: 0,
             consumed_offset: 0,
             last_acked_offset: 0,
@@ -976,6 +985,26 @@ impl MachineConnection {
         };
 
         let end_offset = stream_offset.saturating_add(data.len() as u64);
+        if flow.awaiting_stream_start {
+            if stream_offset != 0 {
+                // `atcd`'s writer prioritizes `0x01` `Response(TerminalAttached)` ahead of
+                // queued `0x02` frames from a previous attachment; discard stale non-zero-offset
+                // frames until the new attachment's initial `stream_offset == 0` frame arrives.
+                return MachineTransition::default();
+            }
+            flow.awaiting_stream_start = false;
+            flow.received_end_offset = end_offset;
+            return MachineTransition {
+                actions: Vec::new(),
+                events: vec![MachineEvent::TerminalOutput {
+                    tab_id,
+                    stream_offset,
+                    data,
+                    gap_detected: false,
+                }],
+            };
+        }
+
         let gap_detected = stream_offset > flow.received_end_offset;
         flow.received_end_offset = flow.received_end_offset.max(end_offset);
         MachineTransition {
@@ -1671,6 +1700,7 @@ mod tests {
             conn.terminal_flow(term_tab.tab_id),
             Some(&TerminalFlowState {
                 ring_offset: 1_000_000,
+                awaiting_stream_start: true,
                 received_end_offset: 0,
                 consumed_offset: 0,
                 last_acked_offset: 0,
@@ -2144,6 +2174,156 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reattach_discards_stale_queued_output_until_new_zero_offset_stream_starts()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let mut conn = MachineConnection::new(&sample_config("host-alpha")?);
+        let now = Instant::now();
+        let ws = make_workspace(1, "workspace/atc", 100)?;
+        let term_tab = make_terminal_tab(40, 1, "Busy Terminal", 100)?;
+        let tab_id = term_tab.tab_id;
+
+        let _ = bring_online(
+            &mut conn,
+            "host-alpha",
+            "boot-1",
+            SeqNo::new(1),
+            DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws],
+                tabs: vec![term_tab],
+            },
+            now,
+        )?;
+
+        // Initial attach: receive output up to offset 100_000 and acknowledge 65_536.
+        let (attach1, _) = conn.send_request(RequestOp::AttachTerminalTab { tab_id })?;
+        let _ = conn.on_server_frame(
+            ServerFrame::Control(ServerControl::Response {
+                id: attach1,
+                result: Ok(ResponseBody::TerminalAttached { ring_offset: 0 }),
+            }),
+            now,
+        );
+        let chunk_a = conn.on_server_frame(
+            ServerFrame::TerminalOutput {
+                tab_id,
+                stream_offset: 0,
+                data: vec![b'A'; 65_536],
+            },
+            now,
+        );
+        assert_eq!(chunk_a.events.len(), 1);
+        let chunk_b = conn.on_server_frame(
+            ServerFrame::TerminalOutput {
+                tab_id,
+                stream_offset: 65_536,
+                data: vec![b'B'; 34_464],
+            },
+            now,
+        );
+        assert_eq!(chunk_b.events.len(), 1);
+        assert_eq!(
+            conn.terminal_flow(tab_id).map(|f| f.received_end_offset),
+            Some(100_000)
+        );
+        assert_eq!(
+            conn.record_terminal_consumed(tab_id, 65_536, false)?,
+            Some(MachineAction::SendFrame(ClientFrame::TerminalAck {
+                tab_id,
+                consumed_offset: 65_536,
+            }))
+        );
+
+        // Re-attach the busy terminal tab: `TerminalAttached` preempts stale queued `0x02` frames.
+        let (attach2, _) = conn.send_request(RequestOp::AttachTerminalTab { tab_id })?;
+        let _ = conn.on_server_frame(
+            ServerFrame::Control(ServerControl::Response {
+                id: attach2,
+                result: Ok(ResponseBody::TerminalAttached {
+                    ring_offset: 100_000,
+                }),
+            }),
+            now,
+        );
+        assert_eq!(
+            conn.terminal_flow(tab_id),
+            Some(&TerminalFlowState {
+                ring_offset: 100_000,
+                awaiting_stream_start: true,
+                received_end_offset: 0,
+                consumed_offset: 0,
+                last_acked_offset: 0,
+            })
+        );
+
+        // Stale queued old-stream `0x02` frames arriving AFTER `TerminalAttached` must be discarded.
+        for stale_offset in [100_000_u64, 104_096, 500_000] {
+            let stale_tx = conn.on_server_frame(
+                ServerFrame::TerminalOutput {
+                    tab_id,
+                    stream_offset: stale_offset,
+                    data: b"stale old stream".to_vec(),
+                },
+                now,
+            );
+            assert_eq!(stale_tx, MachineTransition::default());
+            assert_eq!(
+                conn.terminal_flow(tab_id),
+                Some(&TerminalFlowState {
+                    ring_offset: 100_000,
+                    awaiting_stream_start: true,
+                    received_end_offset: 0,
+                    consumed_offset: 0,
+                    last_acked_offset: 0,
+                })
+            );
+            assert_eq!(
+                conn.record_terminal_consumed(tab_id, u64::MAX, false)?,
+                None
+            );
+            assert_eq!(
+                conn.terminal_flow(tab_id).map(|f| f.consumed_offset),
+                Some(0)
+            );
+        }
+
+        // New attachment's first `0x02` frame at `stream_offset == 0` starts the new stream cleanly.
+        let fresh_payload = vec![b'C'; 65_536];
+        let fresh_tx = conn.on_server_frame(
+            ServerFrame::TerminalOutput {
+                tab_id,
+                stream_offset: 0,
+                data: fresh_payload.clone(),
+            },
+            now,
+        );
+        assert_eq!(fresh_tx.events, vec![MachineEvent::TerminalOutput {
+            tab_id,
+            stream_offset: 0,
+            data: fresh_payload,
+            gap_detected: false,
+        }]);
+        assert_eq!(
+            conn.terminal_flow(tab_id),
+            Some(&TerminalFlowState {
+                ring_offset: 100_000,
+                awaiting_stream_start: false,
+                received_end_offset: 65_536,
+                consumed_offset: 0,
+                last_acked_offset: 0,
+            })
+        );
+        assert_eq!(
+            conn.record_terminal_consumed(tab_id, 65_536, false)?,
+            Some(MachineAction::SendFrame(ClientFrame::TerminalAck {
+                tab_id,
+                consumed_offset: 65_536,
+            }))
+        );
+        Ok(())
+    }
+
     proptest! {
         #[test]
         fn backoff_is_bounded_monotonic_and_overflow_safe_for_all_u32(
@@ -2166,6 +2346,7 @@ mod tests {
         #[test]
         fn terminal_consumed_offset_is_strictly_monotonic_and_ack_threshold_holds(
             ring_offset in 0_u64..10_000_000,
+            stale_offsets in prop::collection::vec(1_u64..10_000_000, 0..6),
             steps in prop::collection::vec((0_u64..128_000, any::<u64>(), any::<bool>()), 1..40),
         ) {
             let config = MachineConfig {
@@ -2207,13 +2388,46 @@ mod tests {
                 now,
             );
 
+            // Stale non-zero-offset `0x02` frames prior to the new stream's `stream_offset == 0`
+            // boundary must be discarded without advancing offsets or clearing `awaiting_stream_start`.
+            for stale_offset in stale_offsets {
+                let stale_tx = conn.on_server_frame(
+                    ServerFrame::TerminalOutput {
+                        tab_id,
+                        stream_offset: stale_offset,
+                        data: b"stale".to_vec(),
+                    },
+                    now,
+                );
+                prop_assert_eq!(stale_tx, MachineTransition::default());
+                let flow = conn
+                    .terminal_flow(tab_id)
+                    .ok_or_else(|| TestCaseError::fail("missing terminal flow state"))?;
+                prop_assert!(flow.awaiting_stream_start);
+                prop_assert_eq!(flow.received_end_offset, 0);
+            }
+
+            // Start the new attachment's stream at `stream_offset == 0`.
+            let start_tx = conn.on_server_frame(
+                ServerFrame::TerminalOutput {
+                    tab_id,
+                    stream_offset: 0,
+                    data: Vec::new(),
+                },
+                now,
+            );
+            prop_assert_eq!(start_tx.events.len(), 1);
+            let flow = conn
+                .terminal_flow(tab_id)
+                .ok_or_else(|| TestCaseError::fail("missing terminal flow state"))?;
+            prop_assert!(!flow.awaiting_stream_start);
+
             let mut expected_received: u64 = 0;
             let mut expected_consumed: u64 = 0;
             let mut expected_acked: u64 = 0;
             for (advance_bytes, raw_candidate, force_ack) in steps {
                 if advance_bytes > 0 {
-                    // Advance wire received offset via zero-based `0x02` frame (sending empty
-                    // payload at shifted offset simulates arbitrary received watermarks cheaply).
+                    // Advance wire received offset via `0x02` frame after stream start.
                     let next_end = expected_received.saturating_add(advance_bytes);
                     let _ = conn.on_server_frame(
                         ServerFrame::TerminalOutput {
@@ -2256,6 +2470,7 @@ mod tests {
                     .terminal_flow(tab_id)
                     .ok_or_else(|| TestCaseError::fail("missing terminal flow state"))?;
                 prop_assert_eq!(flow.ring_offset, ring_offset);
+                prop_assert!(!flow.awaiting_stream_start);
                 prop_assert_eq!(flow.received_end_offset, expected_received);
                 prop_assert_eq!(flow.consumed_offset, expected_consumed);
                 prop_assert_eq!(flow.last_acked_offset, expected_acked);
