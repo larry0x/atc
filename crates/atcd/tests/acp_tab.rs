@@ -459,9 +459,10 @@ async fn sigstop_paused_acp_holder_reattaches_as_deferred_fails_requests_and_rec
     ]);
 
     // Hand off and tear down cleanly via `into_close_plan` + `terminate_acp_holder_and_cleanup`.
-    let (plan, remaining_pending) = active.into_close_plan();
+    let (mut plan, remaining_pending) = active.into_close_plan();
     assert!(remaining_pending.is_empty());
-    let handed_off = tokio::time::timeout(Duration::from_secs(2), plan.handoff_rx).await??;
+    let handoff = tokio::time::timeout(Duration::from_secs(2), &mut plan.handoff_rx).await??;
+    let handed_off = plan.apply_handoff(handoff);
     assert!(handed_off.is_some());
 
     terminate_acp_holder_and_cleanup(
@@ -634,14 +635,17 @@ async fn parallel_startup_reattachment_classifies_live_paused_and_confirmed_dead
     let mut sandbox = TestSandbox::new("reattach-mix")?;
     let mock_live =
         sandbox.write_mock_script("mock-live.sh", &simple_mock_acp_script("sess-live"))?;
-    let mock_paused =
-        sandbox.write_mock_script("mock-paused.sh", &simple_mock_acp_script("sess-paused"))?;
     let mock_dead =
         sandbox.write_mock_script("mock-dead.sh", &simple_mock_acp_script("sess-dead"))?;
 
     let ws_id = WorkspaceId::from_bytes([0x40; 16]);
     let tab_live = TabId::from_bytes([0x41; 16]);
-    let tab_paused = TabId::from_bytes([0x42; 16]);
+    let paused_tab_ids = [
+        TabId::from_bytes([0x42; 16]),
+        TabId::from_bytes([0x46; 16]),
+        TabId::from_bytes([0x47; 16]),
+        TabId::from_bytes([0x48; 16]),
+    ];
     let tab_dead_stale_sock = TabId::from_bytes([0x43; 16]);
     let tab_dead_missing_sock = TabId::from_bytes([0x44; 16]);
 
@@ -669,32 +673,39 @@ async fn parallel_startup_reattachment_classifies_live_paused_and_confirmed_dead
     sandbox.track_pid(Pid::from_raw(live_spawned.holder_pid.as_raw()));
     sandbox.track_pid(Pid::from_raw(i32::try_from(live_spawned.harness_pid)?));
 
-    // 2. SIGSTOP-paused live holder.
-    let paused_spec = AcpHolderLaunchSpec {
-        tab_id: tab_paused,
-        harness: HarnessKind::Opencode,
-        workspace_dir: sandbox.workspace_dir.clone(),
-        holder_socket_path: sandbox.paths.holder_socket_path(tab_paused),
-        program: mock_paused,
-        args: Vec::new(),
-        handshake_timeout_ms: 5_000,
-        shutdown_grace_ms: 300,
-    };
-    let paused_spawned = spawn_acp_holder_async(
-        atcd_bin(),
-        &paused_spec,
-        Duration::from_secs(10),
-        &mut shutdown_rx,
-    )
-    .await
-    .map_err(|err| err.error)?;
-    let paused_hpid = Pid::from_raw(paused_spawned.holder_pid.as_raw());
-    sandbox.track_pid(paused_hpid);
-    sandbox.track_pid(Pid::from_raw(i32::try_from(paused_spawned.harness_pid)?));
-    kill(paused_hpid, Signal::SIGSTOP)?;
-    assert!(
-        wait_until_pid_stopped(paused_spawned.holder_pid.as_raw(), Duration::from_secs(2)).await
-    );
+    // 2. Four SIGSTOP-paused live holders so sequential reattachment (4 * 300ms = 1,200ms)
+    //    would clearly exceed the parallel upper bound (< 900ms).
+    let mut paused_spawned = Vec::with_capacity(paused_tab_ids.len());
+    for (idx, &paused_tab_id) in paused_tab_ids.iter().enumerate() {
+        let mock_paused = sandbox.write_mock_script(
+            &format!("mock-paused-{idx}.sh"),
+            &simple_mock_acp_script(&format!("sess-paused-{idx}")),
+        )?;
+        let paused_spec = AcpHolderLaunchSpec {
+            tab_id: paused_tab_id,
+            harness: HarnessKind::Opencode,
+            workspace_dir: sandbox.workspace_dir.clone(),
+            holder_socket_path: sandbox.paths.holder_socket_path(paused_tab_id),
+            program: mock_paused,
+            args: Vec::new(),
+            handshake_timeout_ms: 5_000,
+            shutdown_grace_ms: 300,
+        };
+        let spawned = spawn_acp_holder_async(
+            atcd_bin(),
+            &paused_spec,
+            Duration::from_secs(10),
+            &mut shutdown_rx,
+        )
+        .await
+        .map_err(|err| err.error)?;
+        let paused_hpid = Pid::from_raw(spawned.holder_pid.as_raw());
+        sandbox.track_pid(paused_hpid);
+        sandbox.track_pid(Pid::from_raw(i32::try_from(spawned.harness_pid)?));
+        kill(paused_hpid, Signal::SIGSTOP)?;
+        assert!(wait_until_pid_stopped(spawned.holder_pid.as_raw(), Duration::from_secs(2)).await);
+        paused_spawned.push((paused_tab_id, spawned));
+    }
 
     // 3. SIGKILLed holder leaving a stale unowned socket file (`ECONNREFUSED`).
     let dead_spec = AcpHolderLaunchSpec {
@@ -731,50 +742,50 @@ async fn parallel_startup_reattachment_classifies_live_paused_and_confirmed_dead
         "SIGKILL leaves stale socket on disk"
     );
 
-    let tabs = vec![
-        persisted_agent_tab(
+    let mut tabs = vec![persisted_agent_tab(
+        ws_id,
+        tab_live,
+        HarnessKind::Agy,
+        Some("sess-live"),
+        Some(live_spawned.holder_pid),
+    )];
+    for (idx, (paused_tab_id, spawned)) in paused_spawned.iter().enumerate() {
+        tabs.push(persisted_agent_tab(
             ws_id,
-            tab_live,
-            HarnessKind::Agy,
-            Some("sess-live"),
-            Some(live_spawned.holder_pid),
-        ),
-        persisted_agent_tab(
-            ws_id,
-            tab_paused,
+            *paused_tab_id,
             HarnessKind::Opencode,
-            Some("sess-paused"),
-            Some(paused_spawned.holder_pid),
-        ),
-        persisted_agent_tab(
-            ws_id,
-            tab_dead_stale_sock,
-            HarnessKind::Agy,
-            Some("sess-dead"),
-            Some(dead_spawned.holder_pid),
-        ),
-        persisted_agent_tab(
-            ws_id,
-            tab_dead_missing_sock,
-            HarnessKind::Opencode,
-            None,
-            None,
-        ),
-    ];
+            Some(&format!("sess-paused-{idx}")),
+            Some(spawned.holder_pid),
+        ));
+    }
+    tabs.push(persisted_agent_tab(
+        ws_id,
+        tab_dead_stale_sock,
+        HarnessKind::Agy,
+        Some("sess-dead"),
+        Some(dead_spawned.holder_pid),
+    ));
+    tabs.push(persisted_agent_tab(
+        ws_id,
+        tab_dead_missing_sock,
+        HarnessKind::Opencode,
+        None,
+        None,
+    ));
 
+    let shared_timeout = Duration::from_millis(300);
     let started = Instant::now();
     let outcomes =
-        reattach_persisted_agent_tabs_in_parallel(&sandbox.paths, tabs, Duration::from_millis(250))
-            .await;
+        reattach_persisted_agent_tabs_in_parallel(&sandbox.paths, tabs, shared_timeout).await;
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(2),
-        "parallel reattachment must share one deadline rather than multiplying per tab (took {elapsed:?})"
+        elapsed < Duration::from_millis(900),
+        "4 paused holders must share one 300 ms deadline rather than timing out sequentially (>= 1,200 ms); took {elapsed:?}"
     );
-    assert_eq!(outcomes.len(), 4);
+    assert_eq!(outcomes.len(), 7);
 
     let mut live_client = None;
-    let mut saw_paused_deferred = false;
+    let mut deferred_ids = Vec::new();
     let mut confirmed_dead_ids = Vec::new();
     for outcome in outcomes {
         match outcome {
@@ -784,8 +795,7 @@ async fn parallel_startup_reattachment_classifies_live_paused_and_confirmed_dead
                 live_client = Some(client);
             },
             AgentStartupReattachOutcome::Deferred { tab } => {
-                assert_eq!(tab.record.tab_id, tab_paused);
-                saw_paused_deferred = true;
+                deferred_ids.push(tab.record.tab_id);
             },
             AgentStartupReattachOutcome::ConfirmedDead { tab } => {
                 confirmed_dead_ids.push(tab.record.tab_id);
@@ -794,7 +804,10 @@ async fn parallel_startup_reattachment_classifies_live_paused_and_confirmed_dead
     }
 
     assert!(live_client.is_some(), "live holder must be Connected");
-    assert!(saw_paused_deferred, "paused holder must be Deferred");
+    assert_eq!(deferred_ids.len(), paused_tab_ids.len());
+    for paused_tab_id in paused_tab_ids {
+        assert!(deferred_ids.contains(&paused_tab_id));
+    }
     assert_eq!(confirmed_dead_ids.len(), 2);
     assert!(confirmed_dead_ids.contains(&tab_dead_stale_sock));
     assert!(confirmed_dead_ids.contains(&tab_dead_missing_sock));
@@ -821,7 +834,7 @@ async fn parallel_startup_reattachment_classifies_live_paused_and_confirmed_dead
     );
     assert_eq!(fs::read(&victim)?, b"keep-me");
 
-    // Cleanly tear down both surviving holders (live and SIGSTOP-paused).
+    // Cleanly tear down all surviving holders (live and SIGSTOP-paused).
     terminate_acp_holder_and_cleanup(
         tab_live,
         sandbox.paths.holder_socket_path(tab_live),
@@ -833,19 +846,21 @@ async fn parallel_startup_reattachment_classifies_live_paused_and_confirmed_dead
         Duration::from_millis(300),
     )
     .await;
-    terminate_acp_holder_and_cleanup(
-        tab_paused,
-        sandbox.paths.holder_socket_path(tab_paused),
-        Some(paused_spawned.holder_pid),
-        Some(paused_spawned.harness_pid),
-        false,
-        None,
-        Some(paused_spawned.child),
-        Duration::from_millis(300),
-    )
-    .await;
     assert!(!sandbox.paths.holder_socket_path(tab_live).exists());
-    assert!(!sandbox.paths.holder_socket_path(tab_paused).exists());
+    for (paused_tab_id, spawned) in paused_spawned {
+        terminate_acp_holder_and_cleanup(
+            paused_tab_id,
+            sandbox.paths.holder_socket_path(paused_tab_id),
+            Some(spawned.holder_pid),
+            Some(spawned.harness_pid),
+            false,
+            None,
+            Some(spawned.child),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(!sandbox.paths.holder_socket_path(paused_tab_id).exists());
+    }
     Ok(())
 }
 

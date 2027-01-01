@@ -43,6 +43,14 @@ pub const ACP_HOLDER_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis
 /// Maximum exponential reconnect backoff for per-tab `acp-holder` supervision.
 pub const ACP_HOLDER_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(2);
 
+/// Maximum number of concurrent in-flight client RPCs (`SendPrompt`, `CancelTurn`, `GetState`)
+/// queued per open Agent tab before rejecting additional requests with `RpcErrorCode::IoError`.
+pub const MAX_PENDING_AGENT_REQUESTS: usize = 64;
+
+/// Maximum cumulative text bytes across queued in-flight `SendPrompt` requests per open Agent tab
+/// so a paused or slow `acp-holder` cannot cause unbounded daemon memory growth.
+pub const MAX_PENDING_AGENT_PROMPT_BYTES: usize = 1_048_576;
+
 const HOLDER_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 const HOLDER_SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const HOLDER_FALLBACK_SIGNAL_WAIT: Duration = Duration::from_millis(250);
@@ -137,6 +145,16 @@ pub struct AcpHelloEffects {
     pub harness_exited_changed: bool,
 }
 
+/// Latest holder connection and process metadata handed off from the per-tab supervisor task to
+/// `CloseAgentTab` teardown so buffered `Reconnected` or `HarnessExited` updates are never lost.
+#[derive(Debug)]
+pub struct AcpCloseHandoff {
+    pub client: Option<AcpHolderClient>,
+    pub holder_pid: Option<HolderPid>,
+    pub harness_pid: Option<u32>,
+    pub harness_exited: bool,
+}
+
 /// Ownership bundle extracted from [`ActiveAgentTab::into_close_plan`] for async teardown.
 pub struct CloseAcpHolderPlan {
     pub tab_id: TabId,
@@ -146,7 +164,24 @@ pub struct CloseAcpHolderPlan {
     pub harness_pid: Option<u32>,
     pub harness_exited: bool,
     pub spawned_child: Option<Child>,
-    pub handoff_rx: oneshot::Receiver<Option<AcpHolderClient>>,
+    pub handoff_rx: oneshot::Receiver<AcpCloseHandoff>,
+}
+
+impl CloseAcpHolderPlan {
+    /// Merges the latest process state observed by the supervisor task prior to handoff into this
+    /// plan and returns any connected [`AcpHolderClient`] ready for `Shutdown`.
+    pub fn apply_handoff(&mut self, handoff: AcpCloseHandoff) -> Option<AcpHolderClient> {
+        if let Some(pid) = handoff.holder_pid {
+            self.holder_pid = Some(pid);
+        }
+        if let Some(hpid) = handoff.harness_pid {
+            self.harness_pid = Some(hpid);
+        }
+        if handoff.harness_exited {
+            self.harness_exited = true;
+        }
+        handoff.client
+    }
 }
 
 /// Coordinator-owned state for one persisted open Agent tab.
@@ -163,7 +198,8 @@ pub struct ActiveAgentTab {
     spawned_child: Option<Child>,
     supervisor_tx: mpsc::UnboundedSender<AcpSupervisorCmd>,
     next_request_id: AcpHolderRequestId,
-    pending_requests: HashMap<AcpHolderRequestId, PendingAgentRequest>,
+    pending_requests: HashMap<AcpHolderRequestId, (PendingAgentRequest, usize)>,
+    pending_prompt_bytes: usize,
 }
 
 impl ActiveAgentTab {
@@ -194,6 +230,7 @@ impl ActiveAgentTab {
             supervisor_tx,
             next_request_id: AcpHolderRequestId::new(1),
             pending_requests: HashMap::new(),
+            pending_prompt_bytes: 0,
         }
     }
 
@@ -222,6 +259,7 @@ impl ActiveAgentTab {
             supervisor_tx,
             next_request_id: AcpHolderRequestId::new(1),
             pending_requests: HashMap::new(),
+            pending_prompt_bytes: 0,
         }
     }
 
@@ -265,6 +303,34 @@ impl ActiveAgentTab {
         self.pending_requests.len()
     }
 
+    pub const fn pending_prompt_bytes(&self) -> usize {
+        self.pending_prompt_bytes
+    }
+
+    fn check_pending_request_capacity(
+        &self,
+        additional_prompt_bytes: usize,
+    ) -> Result<(), RpcError> {
+        if self.pending_requests.len() >= MAX_PENDING_AGENT_REQUESTS {
+            return Err(RpcError::new(
+                RpcErrorCode::IoError,
+                "too many in-flight requests queued for this Agent tab",
+            ));
+        }
+        if additional_prompt_bytes > 0
+            && self
+                .pending_prompt_bytes
+                .saturating_add(additional_prompt_bytes)
+                > MAX_PENDING_AGENT_PROMPT_BYTES
+        {
+            return Err(RpcError::new(
+                RpcErrorCode::IoError,
+                "queued prompt payload bytes exceeded per-tab limit",
+            ));
+        }
+        Ok(())
+    }
+
     fn alloc_request_id(&mut self) -> Result<AcpHolderRequestId, RpcError> {
         let current = self.next_request_id;
         let next = current.next().ok_or_else(|| {
@@ -298,6 +364,8 @@ impl ActiveAgentTab {
                 "ACP harness process has exited",
             ));
         }
+        let prompt_bytes = prompt_blocks_byte_len(&blocks);
+        self.check_pending_request_capacity(prompt_bytes)?;
         let request_id = self.alloc_request_id()?;
         self.supervisor_tx
             .send(AcpSupervisorCmd::SendPrompt {
@@ -311,11 +379,17 @@ impl ActiveAgentTab {
                     "ACP holder supervisor is not running",
                 )
             })?;
-        self.pending_requests
-            .insert(request_id, PendingAgentRequest::SendPrompt {
-                client_id,
-                request_id: client_request_id,
-            });
+        self.pending_prompt_bytes = self.pending_prompt_bytes.saturating_add(prompt_bytes);
+        self.pending_requests.insert(
+            request_id,
+            (
+                PendingAgentRequest::SendPrompt {
+                    client_id,
+                    request_id: client_request_id,
+                },
+                prompt_bytes,
+            ),
+        );
         Ok(request_id)
     }
 
@@ -332,6 +406,7 @@ impl ActiveAgentTab {
                 "ACP holder is currently disconnected",
             ));
         }
+        self.check_pending_request_capacity(0)?;
         let request_id = self.alloc_request_id()?;
         self.supervisor_tx
             .send(AcpSupervisorCmd::CancelTurn { request_id })
@@ -341,11 +416,16 @@ impl ActiveAgentTab {
                     "ACP holder supervisor is not running",
                 )
             })?;
-        self.pending_requests
-            .insert(request_id, PendingAgentRequest::CancelTurn {
-                client_id,
-                request_id: client_request_id,
-            });
+        self.pending_requests.insert(
+            request_id,
+            (
+                PendingAgentRequest::CancelTurn {
+                    client_id,
+                    request_id: client_request_id,
+                },
+                0,
+            ),
+        );
         Ok(request_id)
     }
 
@@ -362,6 +442,7 @@ impl ActiveAgentTab {
                 "ACP holder is currently disconnected",
             ));
         }
+        self.check_pending_request_capacity(0)?;
         let request_id = self.alloc_request_id()?;
         self.supervisor_tx
             .send(AcpSupervisorCmd::GetState { request_id })
@@ -371,11 +452,16 @@ impl ActiveAgentTab {
                     "ACP holder supervisor is not running",
                 )
             })?;
-        self.pending_requests
-            .insert(request_id, PendingAgentRequest::GetState {
-                client_id,
-                request_id: client_request_id,
-            });
+        self.pending_requests.insert(
+            request_id,
+            (
+                PendingAgentRequest::GetState {
+                    client_id,
+                    request_id: client_request_id,
+                },
+                0,
+            ),
+        );
         Ok(request_id)
     }
 
@@ -384,14 +470,20 @@ impl ActiveAgentTab {
         &mut self,
         request_id: AcpHolderRequestId,
     ) -> Option<PendingAgentRequest> {
-        self.pending_requests.remove(&request_id)
+        let (pending, prompt_bytes) = self.pending_requests.remove(&request_id)?;
+        self.pending_prompt_bytes = self.pending_prompt_bytes.saturating_sub(prompt_bytes);
+        Some(pending)
     }
 
     /// Drains every in-flight client RPC in deterministic `AcpHolderRequestId` order so callers
     /// can fail them with `RpcErrorCode::IoError` on disconnect, confirmed death, or close.
     pub fn fail_all_pending_requests(&mut self) -> Vec<PendingAgentRequest> {
-        let mut drained: Vec<(AcpHolderRequestId, PendingAgentRequest)> =
-            self.pending_requests.drain().collect();
+        self.pending_prompt_bytes = 0;
+        let mut drained: Vec<(AcpHolderRequestId, PendingAgentRequest)> = self
+            .pending_requests
+            .drain()
+            .map(|(req_id, (pending, _))| (req_id, pending))
+            .collect();
         drained.sort_by_key(|(req_id, _)| *req_id);
         drained.into_iter().map(|(_, pending)| pending).collect()
     }
@@ -399,8 +491,16 @@ impl ActiveAgentTab {
     /// Drops all pending correlation entries owned by a disconnected client, returning the count removed.
     pub fn cancel_client_requests(&mut self, client_id: ClientId) -> usize {
         let before = self.pending_requests.len();
-        self.pending_requests
-            .retain(|_, pending| pending.client_id() != client_id);
+        let mut freed_bytes = 0_usize;
+        self.pending_requests.retain(|_, (pending, bytes)| {
+            if pending.client_id() == client_id {
+                freed_bytes = freed_bytes.saturating_add(*bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.pending_prompt_bytes = self.pending_prompt_bytes.saturating_sub(freed_bytes);
         before.saturating_sub(self.pending_requests.len())
     }
 
@@ -525,8 +625,53 @@ pub enum AcpSupervisorCmd {
     },
     DisconnectForRestart,
     HandOffForClose {
-        reply_tx: oneshot::Sender<Option<AcpHolderClient>>,
+        reply_tx: oneshot::Sender<AcpCloseHandoff>,
     },
+}
+
+fn prompt_blocks_byte_len(blocks: &[PromptBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| match block {
+            PromptBlock::Text { text } => text.len(),
+        })
+        .fold(0_usize, usize::saturating_add)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SupervisorProcState {
+    holder_pid: Option<HolderPid>,
+    harness_pid: Option<u32>,
+    harness_exited: bool,
+}
+
+impl SupervisorProcState {
+    fn new(holder_pid: Option<HolderPid>) -> Self {
+        Self {
+            holder_pid,
+            harness_pid: None,
+            harness_exited: false,
+        }
+    }
+
+    fn apply_hello(&mut self, hello: &AcpHolderHello) {
+        if let Ok(pid) = HolderPid::try_new(hello.holder_pid) {
+            self.holder_pid = Some(pid);
+        }
+        if hello.harness_pid > 0 {
+            self.harness_pid = Some(hello.harness_pid);
+        }
+        self.harness_exited = hello.harness_exited;
+    }
+
+    fn build_handoff(&self, client: Option<AcpHolderClient>) -> AcpCloseHandoff {
+        AcpCloseHandoff {
+            client,
+            holder_pid: self.holder_pid,
+            harness_pid: self.harness_pid,
+            harness_exited: self.harness_exited,
+        }
+    }
 }
 
 /// Events emitted by one tab's asynchronous ACP holder supervisor task back to the coordinator actor.
@@ -595,6 +740,7 @@ async fn fail_queued_disconnected_commands(
     evt_tx: &mpsc::Sender<AcpSupervisorEvent>,
     cmd_rx: &mut mpsc::UnboundedReceiver<AcpSupervisorCmd>,
     client: &mut Option<AcpHolderClient>,
+    proc_state: SupervisorProcState,
     pending_cmds: &mut VecDeque<AcpHolderCommand>,
 ) -> bool {
     while let Some(cmd) = pending_cmds.pop_front() {
@@ -603,6 +749,7 @@ async fn fail_queued_disconnected_commands(
                 evt_tx,
                 cmd_rx,
                 client,
+                proc_state,
                 pending_cmds,
                 AcpSupervisorEvent::CommandFailed {
                     tab_id,
@@ -621,16 +768,15 @@ async fn fail_queued_disconnected_commands(
 async fn run_acp_holder_supervisor(
     tab_id: TabId,
     holder_socket_path: PathBuf,
-    mut holder_pid: Option<HolderPid>,
+    initial_holder_pid: Option<HolderPid>,
     initial_connection: Option<(AcpHolderClient, AcpHolderHello)>,
     mut cmd_rx: mpsc::UnboundedReceiver<AcpSupervisorCmd>,
     evt_tx: mpsc::Sender<AcpSupervisorEvent>,
 ) {
+    let mut proc_state = SupervisorProcState::new(initial_holder_pid);
     let (mut client, mut backoff) = match initial_connection {
         Some((c, hello)) => {
-            if let Ok(pid) = HolderPid::try_new(hello.holder_pid) {
-                holder_pid = Some(pid);
-            }
+            proc_state.apply_hello(&hello);
             (Some(c), ACP_HOLDER_RECONNECT_INITIAL_BACKOFF)
         },
         None => (None, ACP_HOLDER_RECONNECT_INITIAL_BACKOFF),
@@ -652,6 +798,7 @@ async fn run_acp_holder_supervisor(
                         &evt_tx,
                         &mut cmd_rx,
                         &mut client,
+                        proc_state,
                         &mut pending_cmds,
                         AcpSupervisorEvent::CommandFailed {
                             tab_id,
@@ -673,6 +820,8 @@ async fn run_acp_holder_supervisor(
             };
             let (reader, writer) = active_client.split_mut();
             let has_pending_write = writer.has_pending_bytes();
+            let can_accept_more_cmds = pending_cmds.len() < MAX_PENDING_AGENT_REQUESTS
+                && writer.pending_len() <= MAX_PENDING_AGENT_PROMPT_BYTES;
 
             enum ConnectedStep {
                 Cmd(Option<AcpSupervisorCmd>),
@@ -682,11 +831,11 @@ async fn run_acp_holder_supervisor(
 
             let step = tokio::select! {
                 biased;
-                cmd = cmd_rx.recv() => ConnectedStep::Cmd(cmd),
                 // Prioritize flushing queued RPC commands (such as `CancelTurn` or `GetState`)
                 // ahead of reading incoming streaming `AgentUpdated` bursts so outbound controls
                 // are never starved under heavy token output.
                 res = writer.flush_pending(), if has_pending_write => ConnectedStep::Flushed(res),
+                cmd = cmd_rx.recv() => ConnectedStep::Cmd(cmd),
                 evt = reader.next_event() => ConnectedStep::Event(evt),
             };
 
@@ -696,37 +845,109 @@ async fn run_acp_holder_supervisor(
                     blocks,
                     submitted_at_utc,
                 })) => {
-                    pending_cmds.push_back(AcpHolderCommand::SendPrompt {
-                        request_id,
-                        blocks,
-                        submitted_at_utc,
-                    });
+                    if !can_accept_more_cmds {
+                        if !send_acp_supervisor_event(
+                            &evt_tx,
+                            &mut cmd_rx,
+                            &mut client,
+                            proc_state,
+                            &mut pending_cmds,
+                            AcpSupervisorEvent::CommandFailed {
+                                tab_id,
+                                request_id,
+                                error: RpcError::new(
+                                    RpcErrorCode::IoError,
+                                    "ACP holder outbound command buffer is full",
+                                ),
+                            },
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    } else {
+                        pending_cmds.push_back(AcpHolderCommand::SendPrompt {
+                            request_id,
+                            blocks,
+                            submitted_at_utc,
+                        });
+                    }
                 },
                 ConnectedStep::Cmd(Some(AcpSupervisorCmd::CancelTurn { request_id })) => {
-                    pending_cmds.push_back(AcpHolderCommand::CancelTurn { request_id });
+                    if !can_accept_more_cmds {
+                        if !send_acp_supervisor_event(
+                            &evt_tx,
+                            &mut cmd_rx,
+                            &mut client,
+                            proc_state,
+                            &mut pending_cmds,
+                            AcpSupervisorEvent::CommandFailed {
+                                tab_id,
+                                request_id,
+                                error: RpcError::new(
+                                    RpcErrorCode::IoError,
+                                    "ACP holder outbound command buffer is full",
+                                ),
+                            },
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    } else {
+                        pending_cmds.push_back(AcpHolderCommand::CancelTurn { request_id });
+                    }
                 },
                 ConnectedStep::Cmd(Some(AcpSupervisorCmd::GetState { request_id })) => {
-                    pending_cmds.push_back(AcpHolderCommand::GetState { request_id });
+                    if !can_accept_more_cmds {
+                        if !send_acp_supervisor_event(
+                            &evt_tx,
+                            &mut cmd_rx,
+                            &mut client,
+                            proc_state,
+                            &mut pending_cmds,
+                            AcpSupervisorEvent::CommandFailed {
+                                tab_id,
+                                request_id,
+                                error: RpcError::new(
+                                    RpcErrorCode::IoError,
+                                    "ACP holder outbound command buffer is full",
+                                ),
+                            },
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    } else {
+                        pending_cmds.push_back(AcpHolderCommand::GetState { request_id });
+                    }
                 },
                 ConnectedStep::Cmd(Some(AcpSupervisorCmd::DisconnectForRestart) | None) => {
                     return;
                 },
                 ConnectedStep::Cmd(Some(AcpSupervisorCmd::HandOffForClose { reply_tx })) => {
-                    if reply_tx.send(client.take()).is_err() {
+                    if reply_tx
+                        .send(proc_state.build_handoff(client.take()))
+                        .is_err()
+                    {
                         tracing::debug!(tab_id = %tab_id, "close waiter dropped before ACP holder handoff");
                     }
                     return;
                 },
                 ConnectedStep::Event(Ok(Some(event))) => {
-                    if let AcpHolderEvent::Hello(ref hello) = event
-                        && let Ok(pid) = HolderPid::try_new(hello.holder_pid)
-                    {
-                        holder_pid = Some(pid);
+                    match &event {
+                        AcpHolderEvent::Hello(hello) => proc_state.apply_hello(hello),
+                        AcpHolderEvent::HarnessExited { .. } => {
+                            proc_state.harness_exited = true;
+                        },
+                        _ => {},
                     }
                     if !send_acp_supervisor_event(
                         &evt_tx,
                         &mut cmd_rx,
                         &mut client,
+                        proc_state,
                         &mut pending_cmds,
                         AcpSupervisorEvent::HolderEvent { tab_id, event },
                     )
@@ -738,11 +959,12 @@ async fn run_acp_holder_supervisor(
                 ConnectedStep::Event(Ok(None) | Err(_)) | ConnectedStep::Flushed(Err(_)) => {
                     client = None;
                     backoff = ACP_HOLDER_RECONNECT_INITIAL_BACKOFF;
-                    if holder_pid.is_some_and(is_pid_confirmed_dead) {
+                    if proc_state.holder_pid.is_some_and(is_pid_confirmed_dead) {
                         let _ = send_acp_supervisor_event(
                             &evt_tx,
                             &mut cmd_rx,
                             &mut client,
+                            proc_state,
                             &mut pending_cmds,
                             AcpSupervisorEvent::ConfirmedDead { tab_id },
                         )
@@ -753,6 +975,7 @@ async fn run_acp_holder_supervisor(
                         &evt_tx,
                         &mut cmd_rx,
                         &mut client,
+                        proc_state,
                         &mut pending_cmds,
                         AcpSupervisorEvent::Disconnected { tab_id },
                     )
@@ -772,6 +995,7 @@ async fn run_acp_holder_supervisor(
                 &evt_tx,
                 &mut cmd_rx,
                 &mut client,
+                proc_state,
                 &mut pending_cmds,
             )
             .await
@@ -794,6 +1018,7 @@ async fn run_acp_holder_supervisor(
                                     &evt_tx,
                                     &mut cmd_rx,
                                     &mut client,
+                                    proc_state,
                                     &mut pending_cmds,
                                     AcpSupervisorEvent::CommandFailed {
                                         tab_id,
@@ -810,6 +1035,7 @@ async fn run_acp_holder_supervisor(
                                     &evt_tx,
                                     &mut cmd_rx,
                                     &mut client,
+                                    proc_state,
                                     &mut pending_cmds,
                                 )
                                 .await
@@ -819,7 +1045,7 @@ async fn run_acp_holder_supervisor(
                             },
                             Some(AcpSupervisorCmd::DisconnectForRestart) | None => return,
                             Some(AcpSupervisorCmd::HandOffForClose { reply_tx }) => {
-                                if reply_tx.send(None).is_err() {
+                                if reply_tx.send(proc_state.build_handoff(None)).is_err() {
                                     tracing::debug!(tab_id = %tab_id, "close waiter dropped before disconnected ACP handoff");
                                 }
                                 return;
@@ -850,6 +1076,7 @@ async fn run_acp_holder_supervisor(
                                     &evt_tx,
                                     &mut cmd_rx,
                                     &mut client,
+                                    proc_state,
                                     &mut pending_cmds,
                                     AcpSupervisorEvent::CommandFailed {
                                         tab_id,
@@ -866,6 +1093,7 @@ async fn run_acp_holder_supervisor(
                                     &evt_tx,
                                     &mut cmd_rx,
                                     &mut client,
+                                    proc_state,
                                     &mut pending_cmds,
                                 )
                                 .await
@@ -875,7 +1103,7 @@ async fn run_acp_holder_supervisor(
                             },
                             Some(AcpSupervisorCmd::DisconnectForRestart) | None => return,
                             Some(AcpSupervisorCmd::HandOffForClose { reply_tx }) => {
-                                if reply_tx.send(None).is_err() {
+                                if reply_tx.send(proc_state.build_handoff(None)).is_err() {
                                     tracing::debug!(tab_id = %tab_id, "close waiter dropped during ACP reconnect attempt");
                                 }
                                 return;
@@ -888,15 +1116,14 @@ async fn run_acp_holder_supervisor(
 
             match connect_outcome {
                 Ok(Ok((new_client, hello))) => {
-                    if let Ok(pid) = HolderPid::try_new(hello.holder_pid) {
-                        holder_pid = Some(pid);
-                    }
+                    proc_state.apply_hello(&hello);
                     client = Some(new_client);
                     backoff = ACP_HOLDER_RECONNECT_INITIAL_BACKOFF;
                     if !send_acp_supervisor_event(
                         &evt_tx,
                         &mut cmd_rx,
                         &mut client,
+                        proc_state,
                         &mut pending_cmds,
                         AcpSupervisorEvent::Reconnected { tab_id, hello },
                     )
@@ -910,6 +1137,7 @@ async fn run_acp_holder_supervisor(
                         &evt_tx,
                         &mut cmd_rx,
                         &mut client,
+                        proc_state,
                         &mut pending_cmds,
                         AcpSupervisorEvent::ConfirmedDead { tab_id },
                     )
@@ -917,11 +1145,12 @@ async fn run_acp_holder_supervisor(
                     return;
                 },
                 Ok(Err(_)) | Err(_) => {
-                    if holder_pid.is_some_and(is_pid_confirmed_dead) {
+                    if proc_state.holder_pid.is_some_and(is_pid_confirmed_dead) {
                         let _ = send_acp_supervisor_event(
                             &evt_tx,
                             &mut cmd_rx,
                             &mut client,
+                            proc_state,
                             &mut pending_cmds,
                             AcpSupervisorEvent::ConfirmedDead { tab_id },
                         )
@@ -941,6 +1170,7 @@ async fn send_acp_supervisor_event(
     evt_tx: &mpsc::Sender<AcpSupervisorEvent>,
     cmd_rx: &mut mpsc::UnboundedReceiver<AcpSupervisorCmd>,
     client: &mut Option<AcpHolderClient>,
+    proc_state: SupervisorProcState,
     pending_cmds: &mut VecDeque<AcpHolderCommand>,
     event: AcpSupervisorEvent,
 ) -> bool {
@@ -977,7 +1207,10 @@ async fn send_acp_supervisor_event(
                         return false;
                     },
                     Some(AcpSupervisorCmd::HandOffForClose { reply_tx }) => {
-                        if reply_tx.send(client.take()).is_err() {
+                        if reply_tx
+                            .send(proc_state.build_handoff(client.take()))
+                            .is_err()
+                        {
                             tracing::debug!("close waiter dropped before ACP holder handoff");
                         }
                         return false;
@@ -1145,6 +1378,18 @@ pub async fn terminate_acp_holder_and_cleanup(
                     Ok(Ok(None)) => {
                         clean_shutdown_completed = true;
                         break;
+                    },
+                    Ok(Ok(Some(AcpHolderEvent::HarnessExited { .. }))) => {
+                        harness_exited = true;
+                    },
+                    Ok(Ok(Some(AcpHolderEvent::Hello(hello)))) => {
+                        if let Ok(pid) = HolderPid::try_new(hello.holder_pid) {
+                            holder_pid = Some(pid);
+                        }
+                        if hello.harness_pid > 0 {
+                            harness_pid = Some(hello.harness_pid);
+                        }
+                        harness_exited = hello.harness_exited;
                     },
                     Ok(Ok(Some(_))) => continue,
                     Ok(Err(_)) | Err(_) => break,
@@ -1538,11 +1783,190 @@ mod tests {
         let (reply_tx, reply_rx) = oneshot::channel();
         cmd_tx.send(AcpSupervisorCmd::HandOffForClose { reply_tx })?;
         let handed_off = tokio::time::timeout(Duration::from_secs(2), reply_rx).await??;
-        assert!(handed_off.is_none());
+        assert!(handed_off.client.is_none());
+        assert!(!handed_off.harness_exited);
 
         while let Some(res) = tasks.join_next().await {
             res?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn active_agent_tab_enforces_pending_request_count_and_prompt_byte_limits() {
+        let tab_id = TabId::from_bytes([0x88; 16]);
+        let ws_id = WorkspaceId::from_bytes([0x89; 16]);
+        let (sup_tx, _sup_rx) = mpsc::unbounded_channel();
+        let hello = sample_hello(tab_id);
+
+        let mut tab = ActiveAgentTab::new_from_hello(
+            tab_id,
+            ws_id,
+            PathBuf::from("/tmp/acp-limits.sock"),
+            &hello,
+            None,
+            sup_tx,
+        );
+
+        let c1 = ClientId::new(1);
+        let c2 = ClientId::new(2);
+
+        // Enforce per-tab prompt byte limit (`MAX_PENDING_AGENT_PROMPT_BYTES`).
+        let half_limit = MAX_PENDING_AGENT_PROMPT_BYTES / 2;
+        let p1 = tab
+            .enqueue_send_prompt(
+                c1,
+                RequestId::new(1),
+                vec![PromptBlock::Text {
+                    text: "a".repeat(half_limit),
+                }],
+                sample_ts(1),
+            )
+            .expect("first half fits");
+        let p2 = tab
+            .enqueue_send_prompt(
+                c2,
+                RequestId::new(2),
+                vec![PromptBlock::Text {
+                    text: "b".repeat(half_limit),
+                }],
+                sample_ts(2),
+            )
+            .expect("second half fits exact cap");
+        assert_eq!(tab.pending_prompt_bytes(), half_limit * 2);
+
+        let byte_err = tab
+            .enqueue_send_prompt(
+                c1,
+                RequestId::new(3),
+                vec![PromptBlock::Text {
+                    text: "x".to_owned(),
+                }],
+                sample_ts(3),
+            )
+            .expect_err("exceeding prompt byte limit must fail");
+        assert_eq!(byte_err.code, RpcErrorCode::IoError);
+
+        // Completing `p1` and disconnecting `c2` frees all prompt byte accounting.
+        assert!(tab.take_pending_request(p1).is_some());
+        assert_eq!(tab.pending_prompt_bytes(), half_limit);
+        assert_eq!(tab.cancel_client_requests(c2), 1);
+        assert_eq!(tab.pending_prompt_bytes(), 0);
+        assert!(tab.take_pending_request(p2).is_none());
+
+        // Enforce per-tab pending request count limit (`MAX_PENDING_AGENT_REQUESTS`).
+        let mut req_ids = Vec::new();
+        for idx in 0..MAX_PENDING_AGENT_REQUESTS {
+            let id = tab
+                .enqueue_get_state(c1, RequestId::new(100 + idx as u64))
+                .expect("within count cap");
+            req_ids.push(id);
+        }
+        let count_err = tab
+            .enqueue_get_state(c1, RequestId::new(999))
+            .expect_err("exceeding request count cap must fail");
+        assert_eq!(count_err.code, RpcErrorCode::IoError);
+
+        // Freeing one request immediately restores capacity.
+        assert!(tab.take_pending_request(req_ids[0]).is_some());
+        assert!(tab.enqueue_cancel_turn(c1, RequestId::new(1000)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn handoff_for_close_preserves_buffered_harness_exited_state_under_backpressure()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use {
+            crate::{acp::flow::encode_acp_holder_event, transport::bind_private_unix_listener},
+            std::{fs, os::unix::fs::PermissionsExt},
+            tokio::{io::AsyncWriteExt, net::UnixListener},
+        };
+
+        let dir = PathBuf::from(format!("/tmp/atc-handoff-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let sock_path = dir.join("tab.sock");
+
+        let std_listener = bind_private_unix_listener(&sock_path)?;
+        std_listener.set_nonblocking(true)?;
+        let listener = UnixListener::from_std(std_listener)?;
+
+        let tab_id = TabId::from_bytes([0x91; 16]);
+        let hello = sample_hello(tab_id);
+        let hello_for_server = hello.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            // Send Hello (`harness_exited: false`), followed by a filler event to fill cap-1 `evt_tx`,
+            // followed immediately by `HarnessExited` so the supervisor observes `HarnessExited`
+            // while blocked on `evt_tx.reserve()`.
+            let mut batch = encode_acp_holder_event(&AcpHolderEvent::Hello(hello_for_server))
+                .expect("encode hello");
+            batch.extend_from_slice(
+                &encode_acp_holder_event(&AcpHolderEvent::CommandResult {
+                    request_id: AcpHolderRequestId::new(1),
+                    result: Ok(()),
+                })
+                .expect("encode filler"),
+            );
+            batch.extend_from_slice(
+                &encode_acp_holder_event(&AcpHolderEvent::HarnessExited {
+                    exit_code: Some(1),
+                    signal: None,
+                })
+                .expect("encode harness exited"),
+            );
+            stream.write_all(&batch).await.expect("write batch");
+            // Keep socket open until test finishes.
+            let _ = tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let (client, received_hello) = AcpHolderClient::connect(&sock_path).await?;
+        let (evt_tx, _evt_rx) = mpsc::channel(1);
+        let mut tasks = JoinSet::new();
+        let cmd_tx = spawn_acp_holder_supervisor(
+            tab_id,
+            sock_path.clone(),
+            HolderPid::try_new(received_hello.holder_pid).ok(),
+            Some((client, received_hello)),
+            evt_tx,
+            &mut tasks,
+        );
+
+        // Allow supervisor to deliver filler event into cap-1 `evt_tx` and then block sending
+        // `HarnessExited` without the coordinator draining `_evt_rx`.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx.send(AcpSupervisorCmd::HandOffForClose { reply_tx })?;
+        let handoff = tokio::time::timeout(Duration::from_secs(2), reply_rx).await??;
+        assert!(handoff.client.is_some());
+        assert_eq!(handoff.harness_pid, Some(1002));
+        assert!(
+            handoff.harness_exited,
+            "HandOffForClose must carry harness_exited = true even when HarnessExited was blocked in evt_tx"
+        );
+
+        let mut plan = CloseAcpHolderPlan {
+            tab_id,
+            workspace_id: WorkspaceId::from_bytes([0x92; 16]),
+            holder_socket_path: sock_path,
+            holder_pid: None,
+            harness_pid: None,
+            harness_exited: false,
+            spawned_child: None,
+            handoff_rx: oneshot::channel().1,
+        };
+        let handed_client = plan.apply_handoff(handoff);
+        assert!(handed_client.is_some());
+        assert!(plan.harness_exited);
+        assert_eq!(plan.harness_pid, Some(1002));
+
+        server.abort();
+        while let Some(res) = tasks.join_next().await {
+            res?;
+        }
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
