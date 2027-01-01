@@ -1146,3 +1146,131 @@ done
     assert!(!holder_sock.exists(), "holder socket must be unlinked");
     Ok(())
 }
+
+#[tokio::test]
+async fn acp_holder_unexpected_harness_exit_cleans_up_session_helpers_before_shutdown()
+-> Result<(), Box<dyn core::error::Error>> {
+    let mut sandbox = TestSandbox::new("crashpgid")?;
+    let bg_pid_file = sandbox.root.join("crash-bg.pid");
+
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+BG_PID_FILE='{bg_pid_file}'
+extract_id() {{
+    rest=${{1#*\"id\":}}
+    id=${{rest%%,*}}
+    id=${{id%%\}}*}}
+    printf '%s' "$id"
+}}
+
+if command -v bash >/dev/null 2>&1; then
+    bash -c 'set -m; trap "" TERM; /bin/sh -c "trap \"\" TERM; while :; do sleep 1; done" </dev/null >/dev/null 2>/dev/null & bg=$!; printf "%s\n" "$bg" > "$1.tmp"; mv "$1.tmp" "$1"; wait' _ "$BG_PID_FILE" </dev/null >/dev/null 2>/dev/null &
+else
+    set -m
+    /bin/sh -c 'trap "" TERM; while :; do sleep 1; done' </dev/null >/dev/null 2>/dev/null &
+    bg=$!
+    printf '%s\n' "$bg" > "$BG_PID_FILE.tmp"
+    mv "$BG_PID_FILE.tmp" "$BG_PID_FILE"
+fi
+
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            id=$(extract_id "$line")
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            id=$(extract_id "$line")
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-crash-pgid"}}}}\n' "$id"
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-crash-pgid","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Before crash"}}}}}}}}\n'
+            exit 2
+            ;;
+    esac
+done
+"#,
+        bg_pid_file = bg_pid_file.display()
+    );
+    let mock_bin = sandbox.write_mock_script("mock-crash-pgid.sh", &script)?;
+
+    let tab_id = TabId::from_bytes([0x77; 16]);
+    let holder_sock = sandbox.paths.holder_socket_path(tab_id);
+    let spec = AcpHolderLaunchSpec {
+        tab_id,
+        harness: HarnessKind::Agy,
+        workspace_dir: sandbox.workspace_dir.clone(),
+        holder_socket_path: holder_sock.clone(),
+        program: mock_bin,
+        args: Vec::new(),
+        handshake_timeout_ms: 5_000,
+        shutdown_grace_ms: 200,
+    };
+
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let mut spawned =
+        spawn_acp_holder_async(atcd_bin(), &spec, Duration::from_secs(10), &mut shutdown_rx)
+            .await
+            .map_err(|err| err.error)?;
+    let holder_pid = Pid::from_raw(spawned.holder_pid.as_raw());
+    let harness_pid = Pid::from_raw(i32::try_from(spawned.harness_pid)?);
+    sandbox.track_pid(holder_pid);
+    sandbox.track_pid(harness_pid);
+
+    wait_for_file(&bg_pid_file, Duration::from_secs(5)).await?;
+    let bg_pid = Pid::from_raw(fs::read_to_string(&bg_pid_file)?.trim().parse::<i32>()?);
+    sandbox.track_pid(bg_pid);
+    let bg_pgid = getpgid(Some(bg_pid))?;
+    assert_eq!(getsid(Some(bg_pid))?, harness_pid);
+    assert_ne!(bg_pgid, harness_pid);
+
+    let (mut client, _) = TestAcpClient::connect(&holder_sock).await?;
+    client
+        .send_command(&AcpHolderCommand::SendPrompt {
+            request_id: AcpHolderRequestId::new(1),
+            blocks: vec![PromptBlock::Text {
+                text: "Crash with helper".to_owned(),
+            }],
+            submitted_at_utc: sample_ts(600),
+        })
+        .await?;
+
+    let mut saw_exited = false;
+    while !saw_exited {
+        if let Some(AcpHolderEvent::HarnessExited { exit_code, .. }) =
+            client.next_event(Duration::from_secs(5)).await?
+        {
+            assert_eq!(exit_code, Some(2));
+            saw_exited = true;
+        }
+    }
+
+    // Session helper must be terminated upon harness exit (BEFORE `Shutdown` is even sent), while
+    // `acp-holder` stays alive with the buffered transcript readable.
+    wait_for_pid_esrch(bg_pid, Duration::from_secs(3)).await?;
+    assert_eq!(killpg(bg_pgid, None), Err(Errno::ESRCH));
+    assert!(kill(holder_pid, None).is_ok());
+
+    client
+        .send_command(&AcpHolderCommand::GetState {
+            request_id: AcpHolderRequestId::new(2),
+        })
+        .await?;
+    let state = match client.next_event(Duration::from_secs(5)).await? {
+        Some(AcpHolderEvent::StateSnapshot { snapshot, .. }) => snapshot,
+        other => panic!("expected StateSnapshot, got {other:?}"),
+    };
+    assert_eq!(state.status, ActivityStatus::Done);
+
+    // Final `Shutdown` exits cleanly without signaling any old/reused session PID.
+    client.send_command(&AcpHolderCommand::Shutdown).await?;
+    client.drain_until_eof(Duration::from_secs(5)).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), spawned.child.wait())
+            .await??
+            .success()
+    );
+    assert!(!holder_sock.exists());
+    Ok(())
+}

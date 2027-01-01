@@ -86,6 +86,8 @@ const STDERR_DRAIN_WAIT_ON_STARTUP_FAILURE: Duration = Duration::from_millis(100
 const HARNESS_READ_BUF_LEN: usize = 16_384;
 const COORD_READ_BUF_LEN: usize = 16_384;
 const COORDINATOR_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+const COORDINATOR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const COORDINATOR_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const HARNESS_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const HARNESS_EXIT_WAIT_AFTER_EOF_TIMEOUT: Duration = Duration::from_secs(2);
@@ -640,7 +642,10 @@ struct InitializedAcpHolder {
     spec: AcpHolderLaunchSpec,
     holder_pid: i32,
     harness_pid: u32,
-    harness_session_pid: Pid,
+    /// Active POSIX session ID (`PID == PGID == SID`) of the harness subprocess. Cleared to
+    /// `None` as soon as the harness session has been terminated and reaped so later `Shutdown`
+    /// never signals an OS-reused PID.
+    harness_session_pid: Option<Pid>,
     acp_session_id: String,
     listener: TokioUnixListener,
     bound_socket_identity: (u64, u64),
@@ -657,10 +662,14 @@ struct InitializedAcpHolder {
     stream_broken: bool,
     last_timestamp: UtcTimestamp,
     coordinator: Option<CoordinatorConn>,
+    draining_writer: Option<JoinHandle<()>>,
 }
 
 impl Drop for InitializedAcpHolder {
     fn drop(&mut self) {
+        if let Some(task) = self.draining_writer.take() {
+            task.abort();
+        }
         cleanup_bound_socket_if_same_inode(
             &self.spec.holder_socket_path,
             self.bound_socket_identity,
@@ -854,7 +863,7 @@ impl InitializedAcpHolder {
             spec,
             holder_pid: Pid::this().as_raw(),
             harness_pid,
-            harness_session_pid,
+            harness_session_pid: Some(harness_session_pid),
             acp_session_id,
             listener,
             bound_socket_identity,
@@ -870,6 +879,7 @@ impl InitializedAcpHolder {
             stream_broken: false,
             last_timestamp: initial_timestamp,
             coordinator: None,
+            draining_writer: None,
         })
     }
 
@@ -918,13 +928,14 @@ impl InitializedAcpHolder {
                     }
                     false
                 }
-                wait_res = wait_harness_child_opt(&mut self.harness_child, self.harness_exited) => {
+                wait_res = wait_harness_child_opt(&mut self.harness_child) => {
                     match wait_res {
                         Ok(status) => {
                             self.handle_harness_child_exited(status, &mut harness_read_buf).await;
                         },
                         Err(err) => {
                             tracing::debug!(%err, "waiting for ACP harness child failed");
+                            self.harness_child = None;
                             self.handle_harness_stdout_closed().await;
                         },
                     }
@@ -1004,9 +1015,20 @@ impl InitializedAcpHolder {
 
         let writer_task = tokio::spawn(async move {
             while let Some(frame) = writer_rx.recv().await {
-                if let Err(err) = write_half.write_all(&frame).await {
-                    tracing::debug!(%err, "acp-holder coordinator writer stopped on write error");
-                    break;
+                match tokio::time::timeout(COORDINATOR_WRITE_TIMEOUT, write_half.write_all(&frame))
+                    .await
+                {
+                    Ok(Ok(())) => {},
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "acp-holder coordinator writer stopped on write error");
+                        break;
+                    },
+                    Err(_) => {
+                        tracing::warn!(
+                            "acp-holder coordinator writer timed out writing frame; closing write half"
+                        );
+                        break;
+                    },
                 }
             }
         });
@@ -1021,10 +1043,24 @@ impl InitializedAcpHolder {
     }
 
     fn disconnect_coordinator(&mut self, abort_writer: bool) {
+        if let Some(prev_draining) = self.draining_writer.take() {
+            prev_draining.abort();
+        }
         if let Some(mut coord) = self.coordinator.take() {
             coord.writer_tx = None;
-            if abort_writer && let Some(task) = coord.writer_task.take() {
-                task.abort();
+            if let Some(mut task) = coord.writer_task.take() {
+                if abort_writer {
+                    task.abort();
+                } else {
+                    self.draining_writer = Some(tokio::spawn(async move {
+                        if tokio::time::timeout(COORDINATOR_EOF_DRAIN_TIMEOUT, &mut task)
+                            .await
+                            .is_err()
+                        {
+                            task.abort();
+                        }
+                    }));
+                }
             }
         }
     }
@@ -1169,7 +1205,7 @@ impl InitializedAcpHolder {
                 request_id,
                 result: Err(RpcError::new(
                     RpcErrorCode::IoError,
-                    "ACP harness stdout stream is unrecoverable",
+                    "ACP harness stdio stream is unrecoverable",
                 )),
             });
             return;
@@ -1301,7 +1337,7 @@ impl InitializedAcpHolder {
                 "ACP harness stdin is closed",
             ));
         };
-        match tokio::time::timeout(timeout, async {
+        let write_res = match tokio::time::timeout(timeout, async {
             stdin.write_all(bytes).await?;
             stdin.flush().await
         })
@@ -1315,7 +1351,17 @@ impl InitializedAcpHolder {
                     timeout.as_millis()
                 ),
             )),
+        };
+        if write_res.is_err() {
+            // `write_all` is not cancel-safe: a timeout or I/O error may have written a partial
+            // JSON-RPC line into the pipe. Close stdin and poison the stream so no subsequent
+            // prompt, cancellation, or permission reply can be spliced onto the truncated line.
+            self.harness_stdin = None;
+            self.stream_broken = true;
+            self.in_flight_prompt_id = None;
+            self.finalize_translator_on_harness_exit();
         }
+        write_res
     }
 
     async fn process_harness_stdout_chunk(&mut self, chunk: &[u8]) {
@@ -1480,35 +1526,42 @@ impl InitializedAcpHolder {
         self.harness_stdout = None;
         self.harness_stdin = None;
 
-        let (exit_code, signal) = if let Some(child) = self.harness_child.as_mut() {
+        let (exit_code, signal, child_reaped) = if let Some(child) = self.harness_child.as_mut() {
             match tokio::time::timeout(HARNESS_EXIT_WAIT_AFTER_EOF_TIMEOUT, child.wait()).await {
                 Ok(Ok(status)) => {
                     self.harness_child = None;
-                    (status.code(), status.signal())
+                    (status.code(), status.signal(), true)
                 },
                 Ok(Err(err)) => {
                     tracing::debug!(%err, "reaping ACP harness after stdout EOF failed");
                     self.harness_child = None;
-                    (None, None)
+                    (None, None, true)
                 },
                 Err(_) => {
                     tracing::warn!(
                         "ACP harness closed stdout without exiting within {} ms",
                         HARNESS_EXIT_WAIT_AFTER_EOF_TIMEOUT.as_millis()
                     );
-                    (None, None)
+                    (None, None, false)
                 },
             }
         } else {
-            (None, None)
+            (None, None, true)
         };
 
         self.record_harness_exited(exit_code, signal);
+        if child_reaped {
+            self.cleanup_exited_harness_session().await;
+        }
     }
 
     async fn handle_harness_child_exited(&mut self, status: ExitStatus, read_buf: &mut [u8]) {
         self.harness_child = None;
         if self.harness_exited {
+            // Delayed exit after an earlier `stdout` EOF: reap completed, now clean up any
+            // remaining session process groups and clear `harness_session_pid` so later `Shutdown`
+            // never targets a reused PID.
+            self.cleanup_exited_harness_session().await;
             return;
         }
 
@@ -1537,6 +1590,14 @@ impl InitializedAcpHolder {
         self.harness_stdout = None;
         self.harness_stdin = None;
         self.record_harness_exited(status.code(), status.signal());
+        self.cleanup_exited_harness_session().await;
+    }
+
+    async fn cleanup_exited_harness_session(&mut self) {
+        if let Some(session_pid) = self.harness_session_pid.take() {
+            let grace = Duration::from_millis(self.spec.shutdown_grace_ms);
+            terminate_and_reap_harness_child(session_pid, None, grace).await;
+        }
     }
 
     fn record_harness_exited(&mut self, exit_code: Option<i32>, signal: Option<i32>) {
@@ -1570,6 +1631,7 @@ impl InitializedAcpHolder {
 
     async fn perform_shutdown_with_grace(&mut self, grace: Duration) {
         if !self.harness_exited
+            && !self.stream_broken
             && (self.in_flight_prompt_id.is_some()
                 || self.translator.status() == ActivityStatus::Working)
             && let Ok(cancel_wire) = encode_cancel_notification(&self.acp_session_id)
@@ -1584,14 +1646,20 @@ impl InitializedAcpHolder {
         self.harness_stdout = None;
 
         let child_opt = self.harness_child.take();
-        terminate_and_reap_harness_child(self.harness_session_pid, child_opt, grace).await;
+        if let Some(session_pid) = self.harness_session_pid.take() {
+            terminate_and_reap_harness_child(session_pid, child_opt, grace).await;
+        } else if let Some(mut child) = child_opt
+            && let Err(err) = child.kill().await
+        {
+            tracing::debug!(%err, "failed to kill lingering harness child during shutdown");
+        }
 
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
         let _retained_stderr = &self.stderr_ring;
 
-        self.disconnect_coordinator(false);
+        self.disconnect_coordinator(true);
         cleanup_bound_socket_if_same_inode(
             &self.spec.holder_socket_path,
             self.bound_socket_identity,
@@ -1832,13 +1900,7 @@ async fn read_harness_stdout_opt(
     }
 }
 
-async fn wait_harness_child_opt(
-    child: &mut Option<TokioChild>,
-    harness_exited: bool,
-) -> std::io::Result<ExitStatus> {
-    if harness_exited {
-        return std::future::pending().await;
-    }
+async fn wait_harness_child_opt(child: &mut Option<TokioChild>) -> std::io::Result<ExitStatus> {
     match child.as_mut() {
         Some(c) => c.wait().await,
         None => std::future::pending().await,
@@ -1847,7 +1909,7 @@ async fn wait_harness_child_opt(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, std::os::unix::fs::PermissionsExt};
 
     #[test]
     fn bounded_stderr_ring_retains_most_recent_bytes_and_handles_truncation_cleanly() {
@@ -1904,5 +1966,188 @@ mod tests {
         utf8_ring.push("éé".as_bytes()); // 4 bytes: [0xC3, 0xA9, 0xC3, 0xA9] -> keeps [0xA9, 0xC3, 0xA9]
         assert_eq!(utf8_ring.len(), 3);
         assert_eq!(utf8_ring.snapshot_lossy(), "\u{FFFD}é");
+    }
+
+    #[tokio::test]
+    async fn write_harness_stdin_timeout_closes_stdin_poisons_stream_and_finalizes_turn()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let dir = PathBuf::from(format!("/tmp/atc-ah-stdin-to-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let sock_path = dir.join("tab.sock");
+
+        let std_listener = bind_private_unix_listener(&sock_path)?;
+        let sock_meta = fs::symlink_metadata(&sock_path)?;
+        let bound_socket_identity = (sock_meta.dev(), sock_meta.ino());
+        set_cloexec_and_nonblocking(&std_listener)?;
+        let listener = TokioUnixListener::from_std(std_listener)?;
+
+        // Spawn a child that never reads stdin so a 512 KiB write saturates the pipe and times out.
+        let mut child = TokioCommand::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let child_pid = child.id().expect("child pid");
+
+        let tab_id = TabId::from_bytes([0x99; 16]);
+        let mut translator = AcpTranscriptTranslator::new(tab_id);
+        let ts = current_utc_timestamp()?;
+        let _ = translator.begin_turn(
+            &[PromptBlock::Text {
+                text: "in-flight".to_owned(),
+            }],
+            &ts,
+        )?;
+        assert_eq!(translator.status(), ActivityStatus::Working);
+
+        let mut holder = InitializedAcpHolder {
+            spec: AcpHolderLaunchSpec {
+                tab_id,
+                harness: HarnessKind::Agy,
+                workspace_dir: dir.clone(),
+                holder_socket_path: sock_path,
+                program: PathBuf::from("/bin/sh"),
+                args: Vec::new(),
+                handshake_timeout_ms: 1_000,
+                shutdown_grace_ms: 100,
+            },
+            holder_pid: Pid::this().as_raw(),
+            harness_pid: child_pid,
+            harness_session_pid: None,
+            acp_session_id: "sess-test".to_owned(),
+            listener,
+            bound_socket_identity,
+            harness_child: Some(child),
+            harness_stdin: Some(stdin),
+            harness_stdout: None,
+            decoder: AcpJsonRpcDecoder::new(),
+            stderr_ring: Arc::new(Mutex::new(BoundedStderrRing::new(1024))),
+            stderr_task: None,
+            translator,
+            next_rpc_id: 1,
+            in_flight_prompt_id: Some(AcpRequestId::Number(1)),
+            harness_exited: false,
+            stream_broken: false,
+            last_timestamp: ts,
+            coordinator: None,
+            draining_writer: None,
+        };
+
+        let large_payload = vec![b'x'; 512 * 1024];
+        let err = holder
+            .write_harness_stdin(&large_payload, Duration::from_millis(50))
+            .await
+            .expect_err("saturated stdin pipe must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(holder.harness_stdin.is_none(), "stdin must be closed");
+        assert!(holder.stream_broken, "stream must be marked broken");
+        assert!(holder.in_flight_prompt_id.is_none());
+        assert_eq!(holder.translator.status(), ActivityStatus::Done);
+
+        // Clean up the spawned sleeping child and temp directory.
+        if let Some(mut c) = holder.harness_child.take() {
+            let _ = c.kill().await;
+        }
+        drop(holder);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_harness_child_opt_reaps_child_handle_cleanly()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let child = TokioCommand::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut child_opt = Some(child);
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_harness_child_opt(&mut child_opt),
+        )
+        .await??;
+        assert_eq!(status.code(), Some(7));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnect_coordinator_tracks_and_aborts_stalled_writer_task()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let dir = PathBuf::from(format!("/tmp/atc-ah-drain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        let sock_path = dir.join("tab.sock");
+
+        let std_listener = bind_private_unix_listener(&sock_path)?;
+        let sock_meta = fs::symlink_metadata(&sock_path)?;
+        let bound_socket_identity = (sock_meta.dev(), sock_meta.ino());
+        set_cloexec_and_nonblocking(&std_listener)?;
+        let listener = TokioUnixListener::from_std(std_listener)?;
+
+        let (server_sock, _peer_sock) = TokioUnixStream::pair()?;
+        let (read_half, _write_half) = server_sock.into_split();
+        let (writer_tx, _writer_rx) = mpsc::channel::<Vec<u8>>(4);
+        let stalled_writer = tokio::spawn(std::future::pending::<()>());
+
+        let tab_id = TabId::from_bytes([0x9a; 16]);
+        let ts = current_utc_timestamp()?;
+        let mut holder = InitializedAcpHolder {
+            spec: AcpHolderLaunchSpec {
+                tab_id,
+                harness: HarnessKind::Agy,
+                workspace_dir: dir.clone(),
+                holder_socket_path: sock_path,
+                program: PathBuf::from("/bin/sh"),
+                args: Vec::new(),
+                handshake_timeout_ms: 1_000,
+                shutdown_grace_ms: 100,
+            },
+            holder_pid: Pid::this().as_raw(),
+            harness_pid: 1,
+            harness_session_pid: None,
+            acp_session_id: "sess-drain".to_owned(),
+            listener,
+            bound_socket_identity,
+            harness_child: None,
+            harness_stdin: None,
+            harness_stdout: None,
+            decoder: AcpJsonRpcDecoder::new(),
+            stderr_ring: Arc::new(Mutex::new(BoundedStderrRing::new(1024))),
+            stderr_task: None,
+            translator: AcpTranscriptTranslator::new(tab_id),
+            next_rpc_id: 1,
+            in_flight_prompt_id: None,
+            harness_exited: false,
+            stream_broken: false,
+            last_timestamp: ts,
+            coordinator: Some(CoordinatorConn {
+                reader: read_half,
+                decoder: FrameDecoder::new(),
+                scratch: Vec::new(),
+                writer_tx: Some(writer_tx),
+                writer_task: Some(stalled_writer),
+            }),
+            draining_writer: None,
+        };
+
+        // Read EOF moves the writer task into a bounded `draining_writer` tracker.
+        holder.disconnect_coordinator(false);
+        assert!(holder.coordinator.is_none());
+        assert!(holder.draining_writer.is_some());
+
+        // Subsequent hard disconnect aborts the tracked draining writer immediately.
+        holder.disconnect_coordinator(true);
+        assert!(holder.draining_writer.is_none());
+
+        drop(holder);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
