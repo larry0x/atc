@@ -88,6 +88,31 @@ impl DesignSystemGallery {
         }
     }
 
+    fn open_modal(
+        &mut self,
+        action: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal_open = true;
+        window.focus(&self.focus_handle, cx);
+        self.last_action = action.into();
+        cx.notify();
+    }
+
+    fn toggle_host_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_dropdown_open = !self.host_dropdown_open;
+        if self.host_dropdown_open {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.last_action = SharedString::from(if self.host_dropdown_open {
+            "Opened host dropdown"
+        } else {
+            "Closed host dropdown"
+        });
+        cx.notify();
+    }
+
     fn dismiss_topmost_overlay(&mut self, cx: &mut Context<Self>) -> bool {
         if self.modal_open {
             self.modal_open = false;
@@ -592,17 +617,20 @@ impl DesignSystemGallery {
                         this.last_action = SharedString::from(format!("Selected tab: {title}"));
                         cx.notify();
                     }))
-                    .on_close(cx.listener(move |this, _e, _w, cx| {
+                    .on_close(cx.listener(move |this, _e, window, cx| {
                         if dirty {
-                            this.modal_open = true;
-                            this.last_action = SharedString::from(format!(
-                                "Close requested on dirty tab {title} — opened confirmation modal"
-                            ));
+                            this.open_modal(
+                                format!(
+                                    "Close requested on dirty tab {title} — opened confirmation modal"
+                                ),
+                                window,
+                                cx,
+                            );
                         } else {
                             this.last_action =
                                 SharedString::from(format!("Close clicked on tab: {title}"));
+                            cx.notify();
                         }
-                        cx.notify();
                     })),
             );
         }
@@ -776,7 +804,9 @@ impl DesignSystemGallery {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let input_focused = self.path_input_focus.is_focused(window);
+        let input_focused = !self.modal_open
+            && !self.host_dropdown_open
+            && self.path_input_focus.is_focused(window);
         let inputs_col = div()
             .flex()
             .flex_col()
@@ -794,6 +824,12 @@ impl DesignSystemGallery {
                     .cursor_byte(self.path_input.cursor_byte())
                     .focus_handle(&self.path_input_focus)
                     .on_click(cx.listener(|this, _e, window, cx| {
+                        if this.modal_open {
+                            return;
+                        }
+                        if this.host_dropdown_open {
+                            this.host_dropdown_open = false;
+                        }
                         window.focus(&this.path_input_focus, cx);
                         this.last_action = SharedString::new_static(
                             "Focused interactive ~/ input — type, paste, or press Escape",
@@ -802,11 +838,20 @@ impl DesignSystemGallery {
                     }))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
+                            if this.dismiss_topmost_overlay(cx) {
+                                window.focus(&this.focus_handle, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             window.focus(&this.focus_handle, cx);
                             this.last_action =
                                 SharedString::new_static("Blurred interactive ~/ input via Escape");
                             cx.stop_propagation();
                             cx.notify();
+                            return;
+                        }
+                        if this.modal_open {
+                            cx.stop_propagation();
                             return;
                         }
                         let has_platform_or_ctrl =
@@ -910,14 +955,8 @@ impl DesignSystemGallery {
                 } else {
                     SelectTriggerState::Closed
                 })
-                .on_click(cx.listener(|this, _e, _w, cx| {
-                    this.host_dropdown_open = !this.host_dropdown_open;
-                    this.last_action = SharedString::from(if this.host_dropdown_open {
-                        "Opened host dropdown"
-                    } else {
-                        "Closed host dropdown"
-                    });
-                    cx.notify();
+                .on_click(cx.listener(|this, _e, window, cx| {
+                    this.toggle_host_dropdown(window, cx);
                 })),
         );
 
@@ -1073,11 +1112,8 @@ impl DesignSystemGallery {
             .child(
                 Button::new("open-modal", "Open Confirmation Modal")
                     .tone(ButtonTone::Primary)
-                    .on_click(cx.listener(|this, _e, _w, cx| {
-                        this.modal_open = true;
-                        this.last_action =
-                            SharedString::new_static("Opened ConfirmationModal overlay");
-                        cx.notify();
+                    .on_click(cx.listener(|this, _e, window, cx| {
+                        this.open_modal("Opened ConfirmationModal overlay", window, cx);
                     })),
             );
 

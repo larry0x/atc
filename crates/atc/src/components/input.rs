@@ -371,16 +371,15 @@ impl RenderOnce for InputField {
             root = root.child(render_icon(icon, theme.color(ColorToken::InkMuted)));
         }
 
-        let mut text_row = div()
+        let mut home_path_row = div()
             .flex_1()
             .min_w(Space::Zero.px())
             .flex()
             .flex_row()
-            .items_center()
-            .overflow_hidden();
+            .items_center();
 
         if let Some(prefix) = self.prefix {
-            text_row = text_row.child(
+            home_path_row = home_path_row.child(
                 div()
                     .flex_shrink_0()
                     .text_color(theme.color(ColorToken::InkMuted))
@@ -388,11 +387,19 @@ impl RenderOnce for InputField {
             );
         }
 
+        let mut viewport = div()
+            .flex_1()
+            .min_w(Space::Zero.px())
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center();
+
         if let Some(custom_content) = self.content {
-            text_row = text_row.child(custom_content);
+            viewport = viewport.child(custom_content);
         } else if self.value.is_empty() {
             if style.show_caret {
-                text_row = text_row.child(
+                viewport = viewport.child(
                     div()
                         .w(LayoutMetric::CaretW.px())
                         .h(LayoutMetric::CaretH.px())
@@ -401,7 +408,7 @@ impl RenderOnce for InputField {
                 );
             }
             if let Some(placeholder) = self.placeholder {
-                text_row = text_row.child(
+                viewport = viewport.child(
                     div()
                         .text_color(theme.color(ColorToken::InkSubtle))
                         .truncate()
@@ -418,15 +425,24 @@ impl RenderOnce for InputField {
             let after = value_str.get(split..).unwrap_or("").to_owned();
 
             if !before.is_empty() {
-                text_row = text_row.child(
+                viewport = viewport.child(
                     div()
-                        .flex_shrink_0()
-                        .text_color(theme.color(ColorToken::Ink))
-                        .whitespace_nowrap()
-                        .child(before),
+                        .min_w(Space::Zero.px())
+                        .flex_shrink_1()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(theme.color(ColorToken::Ink))
+                                .child(before),
+                        ),
                 );
             }
-            text_row = text_row.child(
+            viewport = viewport.child(
                 div()
                     .w(LayoutMetric::CaretW.px())
                     .h(LayoutMetric::CaretH.px())
@@ -434,15 +450,25 @@ impl RenderOnce for InputField {
                     .bg(theme.color(ColorToken::Accent)),
             );
             if !after.is_empty() {
-                text_row = text_row.child(
+                viewport = viewport.child(
                     div()
-                        .text_color(theme.color(ColorToken::Ink))
-                        .truncate()
-                        .child(after),
+                        .min_w(Space::Zero.px())
+                        .flex_shrink_1()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .justify_start()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(theme.color(ColorToken::Ink))
+                                .child(after),
+                        ),
                 );
             }
         } else {
-            text_row = text_row.child(
+            viewport = viewport.child(
                 div()
                     .text_color(theme.color(ColorToken::Ink))
                     .truncate()
@@ -450,7 +476,7 @@ impl RenderOnce for InputField {
             );
         }
 
-        root = root.child(text_row);
+        root = root.child(home_path_row.child(viewport));
 
         if let Some(focus_handle) = self.focus_handle {
             root = root.track_focus(&focus_handle).cursor_text();
