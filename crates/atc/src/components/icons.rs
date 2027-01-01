@@ -1,5 +1,5 @@
 use {
-    crate::design::tokens::IconSize,
+    crate::components::tokens::IconSize,
     gpui::{AssetSource, Result, SharedString},
     std::borrow::Cow,
 };

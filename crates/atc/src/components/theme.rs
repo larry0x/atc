@@ -1,7 +1,7 @@
 use {
     crate::{
+        components::{tokens::Elevation, typography::Typography},
         config::{AppearanceConfig, ThemeName},
-        design::{tokens::Elevation, typography::Typography},
     },
     gpui::{BoxShadow, Global, Hsla, Rgba},
 };
@@ -17,14 +17,14 @@ pub const SCRIM_BACKDROP_ALPHA: f32 = 0.28;
 pub struct RgbaColor([u8; 4]);
 
 impl RgbaColor {
-    /// Constructs an opaque color from a `0xRRGGBB` literal (restricted to `crate::design`).
-    pub(super) const fn from_rgb(hex: u32) -> Self {
+    /// Constructs an opaque color from a `0xRRGGBB` literal (restricted to `theme.rs`).
+    const fn from_rgb(hex: u32) -> Self {
         let [_, r, g, b] = hex.to_be_bytes();
         Self([r, g, b, 0xff])
     }
 
-    /// Constructs a color with explicit alpha from a `0xRRGGBBAA` literal (restricted to `crate::design`).
-    pub(super) const fn from_rgba(hex: u32) -> Self {
+    /// Constructs a color with explicit alpha from a `0xRRGGBBAA` literal (restricted to `theme.rs`).
+    const fn from_rgba(hex: u32) -> Self {
         Self(hex.to_be_bytes())
     }
 
@@ -61,6 +61,16 @@ impl RgbaColor {
     /// Returns the packed `0xRRGGBBAA` representation.
     pub const fn to_rgba_hex(self) -> u32 {
         u32::from_be_bytes(self.0)
+    }
+
+    /// Formats this color as `#rrggbb` when opaque, or `#rrggbbaa` when translucent.
+    pub fn to_hex_string(self) -> String {
+        let [r, g, b, a] = self.0;
+        if a == 0xff {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        }
     }
 
     /// Converts this color to GPUI [`Rgba`].
@@ -150,6 +160,45 @@ impl ColorToken {
         Self::Shadow,
         Self::SidebarTagBg,
     ];
+
+    /// Returns the canonical token name matching `design/atc.fig`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Canvas => "Canvas",
+            Self::Chrome => "Chrome",
+            Self::Surface => "Surface",
+            Self::SurfaceRaised => "SurfaceRaised",
+            Self::Selection => "Selection",
+            Self::Border => "Border",
+            Self::Ink => "Ink",
+            Self::InkMuted => "InkMuted",
+            Self::InkSubtle => "InkSubtle",
+            Self::Accent => "Accent",
+            Self::AccentSoft => "AccentSoft",
+            Self::Success => "Success",
+            Self::SuccessSoft => "SuccessSoft",
+            Self::Warning => "Warning",
+            Self::WarningSoft => "WarningSoft",
+            Self::Danger => "Danger",
+            Self::DangerSoft => "DangerSoft",
+            Self::TrafficRed => "TrafficRed",
+            Self::TrafficYellow => "TrafficYellow",
+            Self::TrafficGreen => "TrafficGreen",
+            Self::SyntaxKeyword => "SyntaxKeyword",
+            Self::SyntaxString => "SyntaxString",
+            Self::SyntaxComment => "SyntaxComment",
+            Self::SyntaxAttr => "SyntaxAttr",
+            Self::Hover => "Hover",
+            Self::ControlHover => "ControlHover",
+            Self::CodeInlineBg => "CodeInlineBg",
+            Self::CodeInlineInk => "CodeInlineInk",
+            Self::CodeRowCursor => "CodeRowCursor",
+            Self::Scrim => "Scrim",
+            Self::ButtonInk => "ButtonInk",
+            Self::Shadow => "Shadow",
+            Self::SidebarTagBg => "SidebarTagBg",
+        }
+    }
 }
 
 /// Semantic UI palette containing all `33` color tokens for one ATC theme.
@@ -442,7 +491,8 @@ impl Theme {
         ]
     }
 
-    fn with_typography(name: ThemeName, typography: Typography) -> Self {
+    /// Constructs a theme for `name` with explicit [`Typography`].
+    pub fn with_typography(name: ThemeName, typography: Typography) -> Self {
         match name {
             ThemeName::Light => Self {
                 name,
@@ -466,6 +516,11 @@ impl Theme {
                 typography,
             },
         }
+    }
+
+    /// Returns a copy of this theme switched to `name` while preserving its [`Typography`].
+    pub fn with_name(&self, name: ThemeName) -> Self {
+        Self::with_typography(name, self.typography.clone())
     }
 
     /// Returns the configuration identifier for this theme (`light`, `dimmed`, or `dark`).
@@ -1330,5 +1385,42 @@ mod tests {
         }
         assert_eq!(AnsiColor::from_index(16), None);
         assert_eq!(AnsiColor::from_index(u8::MAX), None);
+    }
+
+    #[test]
+    fn with_name_preserves_typography_and_color_formatting_is_canonical()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use crate::config::{AppearanceConfig, FontFamilyName};
+
+        let appearance = AppearanceConfig {
+            theme: ThemeName::Light,
+            ui_font: Some(FontFamilyName::try_new("Inter")?),
+            mono_font: Some(FontFamilyName::try_new("JetBrains Mono")?),
+        };
+        let light = Theme::from_appearance(&appearance);
+        let dark = light.with_name(ThemeName::Dark);
+
+        assert_eq!(dark.name(), ThemeName::Dark);
+        assert_eq!(dark.typography(), light.typography());
+        assert_eq!(
+            dark.color_rgba(ColorToken::Canvas),
+            Theme::for_name(ThemeName::Dark).color_rgba(ColorToken::Canvas)
+        );
+
+        assert_eq!(
+            light.color_rgba(ColorToken::Canvas).to_hex_string(),
+            "#ffffff"
+        );
+        assert_eq!(
+            light.color_rgba(ColorToken::Shadow).to_hex_string(),
+            "#0000001f"
+        );
+
+        let mut names = HashSet::with_capacity(ColorToken::ALL.len());
+        for token in ColorToken::ALL {
+            assert!(!token.name().is_empty());
+            assert!(names.insert(token.name()), "duplicate ColorToken name");
+        }
+        Ok(())
     }
 }
