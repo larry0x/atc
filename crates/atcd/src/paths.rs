@@ -9,8 +9,9 @@ use {
     },
 };
 
-const APP_DIR_NAME: &str = "atc";
-const CONFIG_FILE_NAME: &str = "atcd.toml";
+const CONFIG_APP_DIR_NAME: &str = "atcd";
+const STATE_APP_DIR_NAME: &str = "atc";
+const CONFIG_FILE_NAME: &str = "config.toml";
 const DAEMON_SUBDIR: &str = "daemon";
 const SOCKET_FILE_NAME: &str = "atcd.sock";
 const DAEMON_LOCK_FILE_NAME: &str = "atcd.lock";
@@ -159,8 +160,8 @@ pub fn resolve_paths_from_vars(
 
     let paths = AtcdPaths::from_roots(
         home_dir,
-        config_base.join(APP_DIR_NAME),
-        state_base.join(APP_DIR_NAME),
+        config_base.join(CONFIG_APP_DIR_NAME),
+        state_base.join(STATE_APP_DIR_NAME),
     );
     paths.validate_non_overlapping_lexical()?;
     Ok(paths)
@@ -333,11 +334,11 @@ mod tests {
         assert_eq!(defaults.home_dir, PathBuf::from("/home/alice"));
         assert_eq!(
             defaults.config_dir,
-            PathBuf::from("/home/alice/.config/atc")
+            PathBuf::from("/home/alice/.config/atcd")
         );
         assert_eq!(
             defaults.config_file,
-            PathBuf::from("/home/alice/.config/atc/atcd.toml")
+            PathBuf::from("/home/alice/.config/atcd/config.toml")
         );
         assert_eq!(
             defaults.state_dir,
@@ -357,7 +358,11 @@ mod tests {
             Some(OsStr::new("/etc/xdg-alice")),
             Some(OsStr::new("/var/lib/alice-state")),
         )?;
-        assert_eq!(custom.config_dir, PathBuf::from("/etc/xdg-alice/atc"));
+        assert_eq!(custom.config_dir, PathBuf::from("/etc/xdg-alice/atcd"));
+        assert_eq!(
+            custom.config_file,
+            PathBuf::from("/etc/xdg-alice/atcd/config.toml")
+        );
         assert_eq!(custom.state_dir, PathBuf::from("/var/lib/alice-state/atc"));
 
         let tab_id = TabId::from_bytes([0xab; 16]);
@@ -387,7 +392,7 @@ mod tests {
         )?;
         assert_eq!(
             fallback.config_dir,
-            PathBuf::from("/home/alice/.config/atc")
+            PathBuf::from("/home/alice/.config/atcd")
         );
         assert_eq!(
             fallback.state_dir,
@@ -446,7 +451,7 @@ mod tests {
         let root = std::env::temp_dir().join(unique);
         fs::create_dir_all(&root)?;
 
-        let config_dir = root.join("config").join("atc");
+        let config_dir = root.join("config").join("atcd");
         let state_dir = root.join("state").join("atc");
         // Pre-create `state_dir` with overly permissive `0755` mode to verify tightening to `0700`.
         fs::create_dir_all(&state_dir)?;
@@ -457,7 +462,7 @@ mod tests {
 
         assert!(
             !config_dir.exists(),
-            "atcd must never create or write to $XDG_CONFIG_HOME/atc"
+            "atcd must never create or write to $XDG_CONFIG_HOME/atcd"
         );
         for dir in [
             &paths.state_dir,
@@ -486,30 +491,23 @@ mod tests {
     #[test]
     fn rejects_overlapping_config_and_state_trees_without_mutating_config()
     -> Result<(), Box<dyn core::error::Error>> {
-        // 1. Equal `XDG_CONFIG_HOME` and `XDG_STATE_HOME` (including dot-segment aliases).
-        assert!(matches!(
-            resolve_paths_from_vars(
-                Some(OsStr::new("/home/alice")),
-                Some(OsStr::new("/home/alice/shared")),
-                Some(OsStr::new("/home/alice/shared")),
-            ),
-            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
-        ));
-        assert!(matches!(
-            resolve_paths_from_vars(
-                Some(OsStr::new("/home/alice")),
-                Some(OsStr::new("/home/alice/shared")),
-                Some(OsStr::new("/home/alice/other/../shared/.")),
-            ),
-            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
-        ));
+        // 1. Equal `XDG_CONFIG_HOME` and `XDG_STATE_HOME` resolve to distinct sibling directories
+        //    (`.../atcd` vs `.../atc`) and do not overlap.
+        let shared = resolve_paths_from_vars(
+            Some(OsStr::new("/home/alice")),
+            Some(OsStr::new("/home/alice/shared")),
+            Some(OsStr::new("/home/alice/shared")),
+        )?;
+        assert_eq!(shared.config_dir, PathBuf::from("/home/alice/shared/atcd"));
+        assert_eq!(shared.state_dir, PathBuf::from("/home/alice/shared/atc"));
 
-        // 2. `state_dir` nested inside `config_dir`, or `config_dir` nested inside `state_dir`.
+        // 2. `state_dir` nested inside `config_dir`, or `config_dir` nested inside `state_dir`
+        //    (including dot-segment aliases).
         assert!(matches!(
             resolve_paths_from_vars(
                 Some(OsStr::new("/home/alice")),
                 Some(OsStr::new("/home/alice/.config")),
-                Some(OsStr::new("/home/alice/.config/atc")),
+                Some(OsStr::new("/home/alice/.config/atcd")),
             ),
             Err(DaemonError::OverlappingConfigAndStatePaths { .. })
         ));
@@ -521,6 +519,14 @@ mod tests {
             ),
             Err(DaemonError::OverlappingConfigAndStatePaths { .. })
         ));
+        assert!(matches!(
+            resolve_paths_from_vars(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new("/home/alice/.local/state/other/../atc/.")),
+                None,
+            ),
+            Err(DaemonError::OverlappingConfigAndStatePaths { .. })
+        ));
 
         // 3. Sibling directories sharing a string prefix (`/atc` vs `/atc-state`) do not overlap.
         let sibling = resolve_paths_from_vars(
@@ -528,7 +534,7 @@ mod tests {
             Some(OsStr::new("/home/alice/atc")),
             Some(OsStr::new("/home/alice/atc-state")),
         )?;
-        assert_eq!(sibling.config_dir, PathBuf::from("/home/alice/atc/atc"));
+        assert_eq!(sibling.config_dir, PathBuf::from("/home/alice/atc/atcd"));
         assert_eq!(
             sibling.state_dir,
             PathBuf::from("/home/alice/atc-state/atc")
@@ -545,7 +551,7 @@ mod tests {
         );
         let root = std::env::temp_dir().join(unique);
         let xdg_cfg_root = root.join("xdg-config");
-        let config_dir = xdg_cfg_root.join("atc");
+        let config_dir = xdg_cfg_root.join("atcd");
         fs::create_dir_all(&config_dir)?;
         fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755))?;
 
@@ -557,7 +563,7 @@ mod tests {
         ));
 
         let symlink_state_root = root.join("xdg-state-link");
-        std::os::unix::fs::symlink(&xdg_cfg_root, &symlink_state_root)?;
+        std::os::unix::fs::symlink(&config_dir, &symlink_state_root)?;
         let symlink_overlap = AtcdPaths::from_roots(
             root.clone(),
             config_dir.clone(),

@@ -140,7 +140,7 @@ impl DaemonServer {
                 Err(RpcError::new(
                     RpcErrorCode::HarnessNotConfigured,
                     &format!(
-                        "harness '{}' is not configured under [harnesses] in atcd.toml",
+                        "harness '{}' is not configured under [harnesses] in atcd config.toml",
                         harness.display_name()
                     ),
                 )),

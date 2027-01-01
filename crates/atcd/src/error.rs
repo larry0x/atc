@@ -282,7 +282,7 @@ mod tests {
 
         let toml_err = toml::from_str::<u32>("not = [valid").expect_err("invalid toml");
         let cfg_err = DaemonError::ConfigParse {
-            path: PathBuf::from("/tmp/atcd.toml"),
+            path: PathBuf::from("/tmp/atcd/config.toml"),
             source: toml_err,
         };
         assert!(cfg_err.source().is_some());

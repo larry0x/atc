@@ -145,7 +145,7 @@ pub fn classify_request(op: RequestOp, harnesses: &HarnessesConfig) -> RequestDi
                 RequestDispatch::ImmediateError(RpcError::new(
                     RpcErrorCode::HarnessNotConfigured,
                     &format!(
-                        "harness '{}' is not configured under [harnesses] in atcd.toml",
+                        "harness '{}' is not configured under [harnesses] in atcd config.toml",
                         harness.display_name()
                     ),
                 ))
