@@ -2138,6 +2138,13 @@ done
             other => panic!("unexpected frame during turn 2: {other:?}"),
         }
     }
+    // 2. Shut down server 1 (flushing any backoff-deferred dirty header to SQLite), verify SQLite
+    //    caught up to `prompt_count == 2`, then `SIGKILL` the holder and inject a transient SQLite
+    //    failure on `DELETE FROM tabs` during same-boot startup pruning: the dead tab MUST remain
+    //    tracked in `AgentTabPhase::AwaitingDbDelete` so `CloseAgentTab` succeeds once SQLite recovers!
+    drop(c1);
+    server1.shutdown().await?;
+
     let persisted_after_recovery = StateStore::open(&sandbox.paths.state_db_path)?
         .get_tab(tab_id)?
         .ok_or("expected persisted tab after recovery")?;
@@ -2146,12 +2153,6 @@ done
         TabDetails::Agent(ref meta)
             if meta.prompt_count == 2 && meta.status == ActivityStatus::Done
     ));
-
-    // 2. Shut down server 1, `SIGKILL` the holder, and inject a transient SQLite failure on
-    //    `DELETE FROM tabs` during same-boot startup pruning: the dead tab MUST remain tracked in
-    //    `AgentTabPhase::AwaitingDbDelete` so `CloseAgentTab` succeeds once SQLite recovers!
-    drop(c1);
-    server1.shutdown().await?;
 
     kill(holder_pid, Signal::SIGKILL)?;
     wait_for_pid_esrch(holder_pid, Duration::from_secs(5)).await?;

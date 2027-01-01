@@ -14,8 +14,9 @@ use {
         client_conn::ClientId,
         harnesses::resolve_executable_in_path,
         rpc_dispatch::{
-            commit_agent_update, commit_create_agent_tab, commit_reconcile_agent_tab,
-            commit_remove_agent_tab, flush_agent_tab_header_to_store, map_daemon_error_to_rpc,
+            AgentDbSyncPolicy, commit_agent_update, commit_create_agent_tab,
+            commit_reconcile_agent_tab, commit_remove_agent_tab, flush_agent_tab_header_to_store,
+            map_daemon_error_to_rpc,
         },
         store::{HolderPid, current_utc_timestamp, generate_tab_id},
     },
@@ -24,7 +25,7 @@ use {
         TabId, WorkspaceId,
     },
     core::time::Duration,
-    std::path::PathBuf,
+    std::{path::PathBuf, time::Instant},
     tokio::task::JoinSet,
 };
 
@@ -60,7 +61,7 @@ impl DaemonServer {
                         &mut self.sequenced_snapshot,
                         tab_id,
                         &hello,
-                        false,
+                        AgentDbSyncPolicy::PersistHeaderChanges,
                     ) {
                         Ok(commit) => commit.db_sync_dirty,
                         Err(err) => {
@@ -87,7 +88,9 @@ impl DaemonServer {
                         None,
                         sup_tx,
                     );
-                    active.set_db_sync_dirty(db_sync_dirty);
+                    if db_sync_dirty {
+                        active.record_db_sync_outcome(true, Instant::now());
+                    }
                     rt.agent_tabs
                         .insert(tab_id, AgentTabPhase::Active(Box::new(active)));
                 },
@@ -783,16 +786,19 @@ impl DaemonServer {
                     return;
                 };
                 let _effects = active.ingest_reconnected_hello(&hello);
-                let retry_dirty = active.is_db_sync_dirty();
+                let now = Instant::now();
+                let sync_policy = agent_db_sync_policy(active, now);
                 match commit_reconcile_agent_tab(
                     &mut self.store,
                     &mut self.sequenced_snapshot,
                     tab_id,
                     &hello,
-                    retry_dirty,
+                    sync_policy,
                 ) {
                     Ok(commit) => {
-                        active.set_db_sync_dirty(commit.db_sync_dirty);
+                        if commit.attempted_sqlite_write {
+                            active.record_db_sync_outcome(commit.db_sync_dirty, now);
+                        }
                         if let Some((seq, event)) = commit.broadcast {
                             self.broadcast_event(rt, seq, event);
                         }
@@ -811,17 +817,20 @@ impl DaemonServer {
                         updated_at_utc,
                         update,
                     } => {
-                        let retry_dirty = active.is_db_sync_dirty();
+                        let now = Instant::now();
+                        let sync_policy = agent_db_sync_policy(active, now);
                         match commit_agent_update(
                             &mut self.store,
                             &mut self.sequenced_snapshot,
                             tab_id,
                             updated_at_utc,
                             update,
-                            retry_dirty,
+                            sync_policy,
                         ) {
                             Ok(commit) => {
-                                active.set_db_sync_dirty(commit.db_sync_dirty);
+                                if commit.attempted_sqlite_write {
+                                    active.record_db_sync_outcome(commit.db_sync_dirty, now);
+                                }
                                 self.broadcast_event(rt, commit.seq, commit.event);
                             },
                             Err(err) => {
@@ -830,14 +839,14 @@ impl DaemonServer {
                         }
                     },
                     AcpHolderEvent::CommandResult { request_id, result } => {
-                        if active.is_db_sync_dirty()
-                            && flush_agent_tab_header_to_store(
+                        let now = Instant::now();
+                        if active.should_retry_db_sync(now) {
+                            let flushed = flush_agent_tab_header_to_store(
                                 &mut self.store,
                                 &self.sequenced_snapshot,
                                 tab_id,
-                            )
-                        {
-                            active.set_db_sync_dirty(false);
+                            );
+                            active.record_db_sync_outcome(!flushed, now);
                         }
                         if let Some(pending) = active.take_pending_request(request_id) {
                             let client_id = pending.client_id();
@@ -858,14 +867,14 @@ impl DaemonServer {
                         request_id,
                         snapshot,
                     } => {
-                        if active.is_db_sync_dirty()
-                            && flush_agent_tab_header_to_store(
+                        let now = Instant::now();
+                        if active.should_retry_db_sync(now) {
+                            let flushed = flush_agent_tab_header_to_store(
                                 &mut self.store,
                                 &self.sequenced_snapshot,
                                 tab_id,
-                            )
-                        {
-                            active.set_db_sync_dirty(false);
+                            );
+                            active.record_db_sync_outcome(!flushed, now);
                         }
                         if let Some(pending) = active.take_pending_request(request_id) {
                             let client_id = pending.client_id();
@@ -893,16 +902,19 @@ impl DaemonServer {
                     },
                     AcpHolderEvent::Hello(hello) => {
                         let _effects = active.ingest_reconnected_hello(&hello);
-                        let retry_dirty = active.is_db_sync_dirty();
+                        let now = Instant::now();
+                        let sync_policy = agent_db_sync_policy(active, now);
                         match commit_reconcile_agent_tab(
                             &mut self.store,
                             &mut self.sequenced_snapshot,
                             tab_id,
                             &hello,
-                            retry_dirty,
+                            sync_policy,
                         ) {
                             Ok(commit) => {
-                                active.set_db_sync_dirty(commit.db_sync_dirty);
+                                if commit.attempted_sqlite_write {
+                                    active.record_db_sync_outcome(commit.db_sync_dirty, now);
+                                }
                                 if let Some((seq, event)) = commit.broadcast {
                                     self.broadcast_event(rt, seq, event);
                                 }
@@ -976,11 +988,12 @@ impl DaemonServer {
                 _ => None,
             })
             .collect();
+        let now = Instant::now();
         for tab_id in dirty_tabs {
             if flush_agent_tab_header_to_store(&mut self.store, &self.sequenced_snapshot, tab_id)
                 && let Some(AgentTabPhase::Active(active)) = rt.agent_tabs.get_mut(&tab_id)
             {
-                active.set_db_sync_dirty(false);
+                active.record_db_sync_outcome(false, now);
             }
         }
 
@@ -1037,6 +1050,16 @@ impl DaemonServer {
             tracing::debug!("timed out draining in-flight CloseAgentTab tasks during shutdown");
         }
         rt.close_agent_tab_tasks.abort_all();
+    }
+}
+
+fn agent_db_sync_policy(active: &ActiveAgentTab, now: Instant) -> AgentDbSyncPolicy {
+    if !active.is_db_sync_dirty() {
+        AgentDbSyncPolicy::PersistHeaderChanges
+    } else if active.should_retry_db_sync(now) {
+        AgentDbSyncPolicy::RetryDirtyNow
+    } else {
+        AgentDbSyncPolicy::DeferDuringBackoff
     }
 }
 
