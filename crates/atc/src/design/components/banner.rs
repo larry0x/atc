@@ -39,7 +39,7 @@ impl BannerKind {
     }
 }
 
-/// Pure resolved semantic tokens for [`NotificationBanner`].
+/// Pure resolved semantic tokens for [`Banner`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BannerStyle {
     pub bg: ColorToken,
@@ -145,15 +145,15 @@ impl BannerSlot {
 
 /// Passive floating notification banner implementing `UI/Banner`.
 #[derive(IntoElement)]
-pub struct NotificationBanner {
+pub struct Banner {
     id: ElementId,
     kind: BannerKind,
     text: SharedString,
     on_dismiss: Option<ClickHandler>,
 }
 
-impl NotificationBanner {
-    /// Creates a [`NotificationBanner`] of `kind` displaying `text`.
+impl Banner {
+    /// Creates a [`Banner`] of `kind` displaying `text`.
     pub fn new(id: impl Into<ElementId>, kind: BannerKind, text: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),
@@ -163,7 +163,7 @@ impl NotificationBanner {
         }
     }
 
-    /// Creates a [`NotificationBanner`] directly from an active [`BannerMessage`].
+    /// Creates a [`Banner`] directly from an active [`BannerMessage`].
     pub fn from_message(id: impl Into<ElementId>, message: &BannerMessage) -> Self {
         Self::new(id, message.kind, message.text.clone())
     }
@@ -178,7 +178,7 @@ impl NotificationBanner {
     }
 }
 
-impl RenderOnce for NotificationBanner {
+impl RenderOnce for Banner {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = active_theme(cx);
         let style = resolve_banner_style(self.kind);

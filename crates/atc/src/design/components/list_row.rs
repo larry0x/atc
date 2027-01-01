@@ -594,7 +594,7 @@ impl RenderOnce for TabCloseButton {
     }
 }
 
-/// Pure resolved semantic styling for [`TabItem`].
+/// Pure resolved semantic styling for [`Tab`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TabStyle {
     pub bg: Option<ColorToken>,
@@ -630,7 +630,7 @@ pub const fn resolve_tab_style(selected: bool) -> TabStyle {
 
 /// Tab strip item implementing `UI/Tab` (`28px` height, icon, label, and close/dirty slot).
 #[derive(IntoElement)]
-pub struct TabItem {
+pub struct Tab {
     id_prefix: SharedString,
     kind: TabKind,
     title: SharedString,
@@ -641,8 +641,8 @@ pub struct TabItem {
     on_close: Option<ClickHandler>,
 }
 
-impl TabItem {
-    /// Creates a [`TabItem`] of `kind` titled `title`.
+impl Tab {
+    /// Creates a [`Tab`] of `kind` titled `title`.
     pub fn new(
         id_prefix: impl Into<SharedString>,
         kind: TabKind,
@@ -697,7 +697,7 @@ impl TabItem {
     }
 }
 
-impl RenderOnce for TabItem {
+impl RenderOnce for Tab {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = active_theme(cx);
         let style = resolve_tab_style(self.selected);

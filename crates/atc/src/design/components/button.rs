@@ -360,7 +360,7 @@ impl RenderOnce for IconButton {
 
 /// Manual window tab-strip layout mode controlled by `UI/SidebarTopBar`'s split toggle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SplitStripMode {
+pub enum SplitMode {
     /// Separate left session tab strip and right file/diff tab strip.
     #[default]
     Split,
@@ -368,7 +368,7 @@ pub enum SplitStripMode {
     Merged,
 }
 
-impl SplitStripMode {
+impl SplitMode {
     /// Toggles between [`Self::Split`] and [`Self::Merged`].
     pub const fn toggle(self) -> Self {
         match self {
@@ -400,14 +400,14 @@ pub struct SplitToggleStyle {
 }
 
 /// Resolves semantic tokens for the split/merged tab-strip toggle button.
-pub const fn resolve_split_toggle_style(mode: SplitStripMode) -> SplitToggleStyle {
+pub const fn resolve_split_toggle_style(mode: SplitMode) -> SplitToggleStyle {
     match mode {
-        SplitStripMode::Split => SplitToggleStyle {
+        SplitMode::Split => SplitToggleStyle {
             bg: Some(ColorToken::ControlHover),
             hover_bg: ColorToken::Hover,
             icon: ColorToken::Ink,
         },
-        SplitStripMode::Merged => SplitToggleStyle {
+        SplitMode::Merged => SplitToggleStyle {
             bg: None,
             hover_bg: ColorToken::Hover,
             icon: ColorToken::InkMuted,
@@ -419,13 +419,13 @@ pub const fn resolve_split_toggle_style(mode: SplitStripMode) -> SplitToggleStyl
 #[derive(IntoElement)]
 pub struct SplitToggle {
     id: ElementId,
-    mode: SplitStripMode,
+    mode: SplitMode,
     on_toggle: Option<ClickHandler>,
 }
 
 impl SplitToggle {
     /// Creates a [`SplitToggle`] reflecting `mode`.
-    pub fn new(id: impl Into<ElementId>, mode: SplitStripMode) -> Self {
+    pub fn new(id: impl Into<ElementId>, mode: SplitMode) -> Self {
         Self {
             id: id.into(),
             mode,
@@ -433,7 +433,7 @@ impl SplitToggle {
         }
     }
 
-    /// Registers a click handler invoked to flip [`SplitStripMode`].
+    /// Registers a click handler invoked to flip [`SplitMode`].
     pub fn on_toggle(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -866,14 +866,14 @@ mod tests {
 
     #[test]
     fn split_mode_and_sort_orders_cycle_cleanly() {
-        assert_eq!(SplitStripMode::default(), SplitStripMode::Split);
-        assert!(SplitStripMode::Split.is_split());
-        assert_eq!(SplitStripMode::Split.toggle(), SplitStripMode::Merged);
-        assert!(!SplitStripMode::Merged.is_split());
-        assert_eq!(SplitStripMode::Merged.toggle(), SplitStripMode::Split);
+        assert_eq!(SplitMode::default(), SplitMode::Split);
+        assert!(SplitMode::Split.is_split());
+        assert_eq!(SplitMode::Split.toggle(), SplitMode::Merged);
+        assert!(!SplitMode::Merged.is_split());
+        assert_eq!(SplitMode::Merged.toggle(), SplitMode::Split);
 
-        let split_style = resolve_split_toggle_style(SplitStripMode::Split);
-        let merged_style = resolve_split_toggle_style(SplitStripMode::Merged);
+        let split_style = resolve_split_toggle_style(SplitMode::Split);
+        let merged_style = resolve_split_toggle_style(SplitMode::Merged);
         assert_eq!(split_style.bg, Some(ColorToken::ControlHover));
         assert_eq!(merged_style.bg, None);
 

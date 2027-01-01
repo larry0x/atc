@@ -17,13 +17,13 @@ use {
             AtcAssetSource, ColorToken, FontRole, IconName, LayoutMetric, Radius, Space, Stroke,
             Theme, TypeScale, TypeWeight,
             components::{
-                ActivityStatusIndicator, AgentRow, AgentSortOrder, BannerKind, BannerSlot, Button,
-                ButtonTone, CodeTag, ConfirmationModal, DirectoryMode, DropdownMenu, HostOptionRow,
-                HostOptionState, IconButton, InputField, InputFieldState, ModalTone, ModeToggler,
-                NotificationBanner, PathSuggestionKind, PathSuggestionRow, Pill, RadioCard,
-                SelectTrigger, SelectTriggerState, SortButton, SplitStripMode, SplitToggle,
-                TabItem, TabKind, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow,
-                WorkspaceRowState, WorkspaceSortOrder, render_icon,
+                ActivityStatusIndicator, AgentRow, AgentSortOrder, Banner, BannerKind, BannerSlot,
+                Button, ButtonTone, CodeTag, ConfirmationModal, DirectoryMode, DropdownMenu,
+                HostOptionRow, HostOptionState, IconButton, InputField, InputFieldState, ModalTone,
+                ModeToggler, PathSuggestionKind, PathSuggestionRow, Pill, RadioCard, SelectTrigger,
+                SelectTriggerState, SortButton, SplitMode, SplitToggle, Tab, TabKind,
+                WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
+                WorkspaceSortOrder, render_icon,
             },
         },
     },
@@ -64,7 +64,7 @@ struct DesignSystemGallery {
     focus_handle: FocusHandle,
     theme_name: ThemeName,
     directory_mode: DirectoryMode,
-    split_mode: SplitStripMode,
+    split_mode: SplitMode,
     workspace_sort: WorkspaceSortOrder,
     agent_sort: AgentSortOrder,
     selected_tab: usize,
@@ -85,7 +85,7 @@ impl DesignSystemGallery {
             focus_handle: cx.focus_handle(),
             theme_name: ThemeName::Light,
             directory_mode: DirectoryMode::Code,
-            split_mode: SplitStripMode::Split,
+            split_mode: SplitMode::Split,
             workspace_sort: WorkspaceSortOrder::Alphabetical,
             agent_sort: AgentSortOrder::CreationTime,
             selected_tab: 1,
@@ -596,7 +596,7 @@ impl DesignSystemGallery {
 
         for (idx, (kind, title, dirty, close_hovered)) in tabs.into_iter().enumerate() {
             strip = strip.child(
-                TabItem::new(SharedString::from(format!("tab-{idx}")), kind, title)
+                Tab::new(SharedString::from(format!("tab-{idx}")), kind, title)
                     .selected(self.selected_tab == idx)
                     .dirty(dirty)
                     .close_hovered(close_hovered)
@@ -980,12 +980,12 @@ impl DesignSystemGallery {
             .flex_wrap()
             .items_center()
             .gap(Space::Space3.px())
-            .child(NotificationBanner::new(
+            .child(Banner::new(
                 "static-info-banner",
                 BannerKind::Info,
                 "Copied to clipboard",
             ))
-            .child(NotificationBanner::new(
+            .child(Banner::new(
                 "static-error-banner",
                 BannerKind::Error,
                 "Save conflict: file modified on disk",
@@ -1086,7 +1086,7 @@ impl Render for DesignSystemGallery {
             .child(body);
 
         if let Some(active_banner) = self.banner_slot.active() {
-            let banner = NotificationBanner::from_message("live-banner", active_banner).on_dismiss(
+            let banner = Banner::from_message("live-banner", active_banner).on_dismiss(
                 cx.listener(|this, _e, _w, cx| {
                     this.banner_slot.dismiss();
                     this.last_action = SharedString::new_static("Dismissed active banner");
