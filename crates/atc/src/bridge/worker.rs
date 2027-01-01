@@ -23,12 +23,12 @@ use {
     atc_protocol::{
         ActivityStatus, AgentListItem, AgentsSortOrder, ClientFrame, DaemonEvent, DaemonSnapshot,
         FrameDecoder, MachineName, RequestId, RequestOp, ResponseBody, RpcError, SeqNo,
-        SequencedSnapshot, ServerControl, ServerFrame, SpacesSortOrder, TabDetails, TabId,
-        WorkspaceId, WorkspaceListItem, sort_agents, sort_workspaces,
+        SequencedSnapshot, ServerFrame, SpacesSortOrder, TabDetails, TabId, WorkspaceId,
+        WorkspaceListItem, sort_agents, sort_workspaces,
     },
     core::{fmt, time::Duration},
     std::{
-        collections::{BTreeMap, HashMap, VecDeque},
+        collections::{BTreeMap, HashMap, HashSet, VecDeque},
         net::SocketAddr,
         sync::Arc,
         time::Instant,
@@ -37,7 +37,7 @@ use {
     tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
         net::{TcpStream, UnixStream},
-        sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+        sync::{mpsc, oneshot, watch},
         task::JoinSet,
     },
 };
@@ -48,8 +48,10 @@ const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_UPDATE_CHANNEL_CAPACITY: usize = 1_024;
 const DEFAULT_CONTROL_OUTBOUND_CAPACITY: usize = 256;
 const DEFAULT_TERMINAL_INPUT_OUTBOUND_CAPACITY: usize = 64;
+const DEFAULT_MAX_OUTSTANDING_SEND_REQUESTS: usize = 64;
+const DEFAULT_MAX_PENDING_TERMINAL_UPDATES_PER_MACHINE: usize = 512;
+const DEFAULT_MAX_PENDING_TERMINAL_BYTES_PER_MACHINE: usize = 4 * 1_024 * 1_024;
 const INTERNAL_TRANSPORT_EVENT_CAPACITY: usize = 1_024;
-const PER_MACHINE_TERMINAL_TRANSPORT_CAPACITY: usize = 128;
 const READER_SCRATCH_BUFFER_LEN: usize = 32 * 1_024;
 
 /// Configuration for spawning the asynchronous multi-machine bridge worker.
@@ -69,6 +71,15 @@ pub struct BridgeWorkerConfig {
     pub control_outbound_capacity: usize,
     /// Per-connection bounded queue capacity for `0x03` terminal-input frames.
     pub terminal_input_outbound_capacity: usize,
+    /// Maximum total combined count of in-flight [`BridgeHandle::send_request`] calls and
+    /// buffered `RpcResponse`/`RpcFailed` updates awaiting delivery to a slow update receiver.
+    pub max_outstanding_send_requests: usize,
+    /// Maximum count of buffered `TerminalOutput` frames per machine while the update channel is
+    /// full before disconnecting only the offending machine.
+    pub max_pending_terminal_updates_per_machine: usize,
+    /// Maximum total payload bytes of buffered `TerminalOutput` frames per machine while the
+    /// update channel is full before disconnecting only the offending machine.
+    pub max_pending_terminal_bytes_per_machine: usize,
     /// Optional lightweight wakeup callback invoked whenever a [`BridgeUpdate`] is enqueued,
     /// allowing GPUI or another frontend to wake its UI thread without coupling this module to
     /// `gpui`.
@@ -84,6 +95,10 @@ impl Default for BridgeWorkerConfig {
             update_channel_capacity: DEFAULT_UPDATE_CHANNEL_CAPACITY,
             control_outbound_capacity: DEFAULT_CONTROL_OUTBOUND_CAPACITY,
             terminal_input_outbound_capacity: DEFAULT_TERMINAL_INPUT_OUTBOUND_CAPACITY,
+            max_outstanding_send_requests: DEFAULT_MAX_OUTSTANDING_SEND_REQUESTS,
+            max_pending_terminal_updates_per_machine:
+                DEFAULT_MAX_PENDING_TERMINAL_UPDATES_PER_MACHINE,
+            max_pending_terminal_bytes_per_machine: DEFAULT_MAX_PENDING_TERMINAL_BYTES_PER_MACHINE,
             on_update: None,
         }
     }
@@ -101,6 +116,18 @@ impl fmt::Debug for BridgeWorkerConfig {
                 "terminal_input_outbound_capacity",
                 &self.terminal_input_outbound_capacity,
             )
+            .field(
+                "max_outstanding_send_requests",
+                &self.max_outstanding_send_requests,
+            )
+            .field(
+                "max_pending_terminal_updates_per_machine",
+                &self.max_pending_terminal_updates_per_machine,
+            )
+            .field(
+                "max_pending_terminal_bytes_per_machine",
+                &self.max_pending_terminal_bytes_per_machine,
+            )
             .field("on_update", &self.on_update.as_ref().map(|_| "<callback>"))
             .finish()
     }
@@ -116,6 +143,12 @@ pub enum BridgeCallError {
     /// Client-side bridge precondition failed (unknown machine, offline machine, invalid tab, etc.).
     #[error(transparent)]
     Bridge(#[from] BridgeError),
+
+    /// Outstanding [`BridgeHandle::send_request`] plus unread reply queue reached
+    /// [`BridgeWorkerConfig::max_outstanding_send_requests`]; drain the update channel or use
+    /// [`BridgeHandle::call`].
+    #[error("outstanding send_request reply queue is full")]
+    SendRequestQueueFull,
 
     /// Per-connection outbound `0x03` terminal input queue is saturated; the daemon connection
     /// remains online so callers can retry or apply local backpressure without disrupting RPCs.
@@ -641,16 +674,16 @@ enum ConnectedStream {
     Tcp(TcpStream),
 }
 
-enum ControlTransportEvent {
+enum TransportEvent {
     Connected {
         machine: MachineName,
         conn_id: u64,
         stream: ConnectedStream,
     },
-    ControlFrame {
+    Frame {
         machine: MachineName,
         conn_id: u64,
-        control: ServerControl,
+        frame: ServerFrame,
     },
     Disconnected {
         machine: MachineName,
@@ -659,13 +692,10 @@ enum ControlTransportEvent {
     },
 }
 
-struct TerminalTransportEvent {
-    machine: MachineName,
-    conn_id: u64,
-    tab_id: TabId,
-    stream_offset: u64,
-    data: Vec<u8>,
-    _permit: OwnedSemaphorePermit,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TerminalBufferUsage {
+    frames: usize,
+    bytes: usize,
 }
 
 enum ActiveTransport {
@@ -730,18 +760,20 @@ struct WorkerActor {
     update_tx: mpsc::Sender<BridgeUpdate>,
     pending_rpc_updates: VecDeque<BridgeUpdate>,
     pending_terminal_updates: VecDeque<BridgeUpdate>,
-    terminal_pending_capacity: usize,
+    pending_terminal_usage: BTreeMap<MachineName, TerminalBufferUsage>,
+    max_outstanding_send_requests: usize,
+    max_pending_terminal_updates_per_machine: usize,
+    max_pending_terminal_bytes_per_machine: usize,
     dropped_updates: u64,
     shutdown_rx: watch::Receiver<bool>,
-    control_transport_tx: mpsc::Sender<ControlTransportEvent>,
-    control_transport_rx: mpsc::Receiver<ControlTransportEvent>,
-    terminal_transport_tx: mpsc::Sender<TerminalTransportEvent>,
-    terminal_transport_rx: mpsc::Receiver<TerminalTransportEvent>,
+    transport_tx: mpsc::Sender<TransportEvent>,
+    transport_rx: mpsc::Receiver<TransportEvent>,
     transport_tasks: JoinSet<()>,
     active_transports: BTreeMap<MachineName, ActiveTransport>,
     next_conn_id: u64,
     in_flight_calls:
         HashMap<(MachineName, RequestId), oneshot::Sender<Result<ResponseBody, BridgeCallError>>>,
+    in_flight_send_requests: HashSet<(MachineName, RequestId)>,
 }
 
 impl WorkerActor {
@@ -752,13 +784,13 @@ impl WorkerActor {
         update_tx: mpsc::Sender<BridgeUpdate>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Self {
-        let terminal_pending_capacity = config.update_channel_capacity.max(1);
-        let terminal_transport_capacity =
-            state.machines().len().max(1) * PER_MACHINE_TERMINAL_TRANSPORT_CAPACITY;
-        let (control_transport_tx, control_transport_rx) =
-            mpsc::channel::<ControlTransportEvent>(INTERNAL_TRANSPORT_EVENT_CAPACITY);
-        let (terminal_transport_tx, terminal_transport_rx) =
-            mpsc::channel::<TerminalTransportEvent>(terminal_transport_capacity);
+        let max_outstanding_send_requests = config.max_outstanding_send_requests.max(1);
+        let max_pending_terminal_updates_per_machine =
+            config.max_pending_terminal_updates_per_machine.max(1);
+        let max_pending_terminal_bytes_per_machine =
+            config.max_pending_terminal_bytes_per_machine.max(1);
+        let (transport_tx, transport_rx) =
+            mpsc::channel::<TransportEvent>(INTERNAL_TRANSPORT_EVENT_CAPACITY);
         Self {
             state,
             config,
@@ -766,17 +798,19 @@ impl WorkerActor {
             update_tx,
             pending_rpc_updates: VecDeque::new(),
             pending_terminal_updates: VecDeque::new(),
-            terminal_pending_capacity,
+            pending_terminal_usage: BTreeMap::new(),
+            max_outstanding_send_requests,
+            max_pending_terminal_updates_per_machine,
+            max_pending_terminal_bytes_per_machine,
             dropped_updates: 0,
             shutdown_rx,
-            control_transport_tx,
-            control_transport_rx,
-            terminal_transport_tx,
-            terminal_transport_rx,
+            transport_tx,
+            transport_rx,
             transport_tasks: JoinSet::new(),
             active_transports: BTreeMap::new(),
             next_conn_id: 1,
             in_flight_calls: HashMap::new(),
+            in_flight_send_requests: HashSet::new(),
         }
     }
 
@@ -796,8 +830,6 @@ impl WorkerActor {
             let has_pending_delivery = !self.pending_rpc_updates.is_empty()
                 || !self.pending_terminal_updates.is_empty()
                 || self.dropped_updates > 0;
-            let can_accept_terminal =
-                self.pending_terminal_updates.len() < self.terminal_pending_capacity;
 
             tokio::select! {
                 biased;
@@ -814,7 +846,7 @@ impl WorkerActor {
                             if let Some(next) = self.pending_rpc_updates.pop_front() {
                                 drop(permit.send(next));
                                 self.notify_on_update();
-                            } else if let Some(next) = self.pending_terminal_updates.pop_front() {
+                            } else if let Some(next) = self.pop_pending_terminal_update() {
                                 drop(permit.send(next));
                                 self.notify_on_update();
                             } else if self.dropped_updates > 0 {
@@ -824,9 +856,7 @@ impl WorkerActor {
                             }
                         },
                         Err(_) => {
-                            self.pending_rpc_updates.clear();
-                            self.pending_terminal_updates.clear();
-                            self.dropped_updates = 0;
+                            self.clear_pending_updates();
                         },
                     }
                 }
@@ -837,8 +867,8 @@ impl WorkerActor {
                         tracing::warn!(%err, "bridge transport task terminated abnormally");
                     }
                 }
-                Some(ctrl_evt) = self.control_transport_rx.recv() => {
-                    self.handle_control_transport_event(ctrl_evt);
+                Some(transport_evt) = self.transport_rx.recv() => {
+                    self.handle_transport_event(transport_evt);
                 }
                 maybe_cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = maybe_cmd else {
@@ -847,9 +877,6 @@ impl WorkerActor {
                     };
                     self.handle_command(cmd);
                 }
-                Some(term_evt) = self.terminal_transport_rx.recv(), if can_accept_terminal => {
-                    self.handle_terminal_transport_event(term_evt);
-                }
             }
         }
 
@@ -857,9 +884,8 @@ impl WorkerActor {
     }
 
     async fn shutdown_cleanup(mut self) {
-        self.pending_rpc_updates.clear();
-        self.pending_terminal_updates.clear();
-        self.dropped_updates = 0;
+        self.clear_pending_updates();
+        self.in_flight_send_requests.clear();
 
         for (_, transport) in core::mem::take(&mut self.active_transports) {
             transport.cancel();
@@ -982,17 +1008,29 @@ impl WorkerActor {
                 machine,
                 op,
                 reply_tx,
-            } => match self.state.send_request(&machine, op) {
-                Ok((request_id, action)) => {
-                    let outcome = match self.dispatch_action_checked(action) {
-                        Ok(()) => Ok(request_id),
-                        Err(err) => Err(BridgeCallError::from(err)),
-                    };
-                    send_reply(reply_tx, outcome);
-                },
-                Err(err) => {
-                    send_reply(reply_tx, Err(BridgeCallError::Bridge(err)));
-                },
+            } => {
+                let _ = self.flush_pending_updates();
+                if self.in_flight_send_requests.len() + self.pending_rpc_updates.len()
+                    >= self.max_outstanding_send_requests
+                {
+                    send_reply(reply_tx, Err(BridgeCallError::SendRequestQueueFull));
+                    return;
+                }
+                match self.state.send_request(&machine, op) {
+                    Ok((request_id, action)) => {
+                        let outcome = match self.dispatch_action_checked(action) {
+                            Ok(()) => {
+                                self.in_flight_send_requests.insert((machine, request_id));
+                                Ok(request_id)
+                            },
+                            Err(err) => Err(BridgeCallError::from(err)),
+                        };
+                        send_reply(reply_tx, outcome);
+                    },
+                    Err(err) => {
+                        send_reply(reply_tx, Err(BridgeCallError::Bridge(err)));
+                    },
+                }
             },
             WorkerCommand::RequestResync { machine, reply_tx } => {
                 match self.state.request_resync(&machine) {
@@ -1060,9 +1098,9 @@ impl WorkerActor {
         }
     }
 
-    fn handle_control_transport_event(&mut self, event: ControlTransportEvent) {
+    fn handle_transport_event(&mut self, event: TransportEvent) {
         match event {
-            ControlTransportEvent::Connected {
+            TransportEvent::Connected {
                 machine,
                 conn_id,
                 stream,
@@ -1101,37 +1139,27 @@ impl WorkerActor {
                     },
                 }
             },
-            ControlTransportEvent::ControlFrame {
+            TransportEvent::Frame {
                 machine,
                 conn_id,
-                control,
+                frame,
             } => {
                 if !self.is_current_connection(&machine, conn_id) {
                     return;
                 }
-                if matches!(control, ServerControl::Event {
-                    event: DaemonEvent::TabRemoved { .. } | DaemonEvent::WorkspaceRemoved { .. },
-                    ..
-                }) {
-                    self.drain_ready_terminal_events();
-                }
-                match self.state.on_server_frame(
-                    &machine,
-                    ServerFrame::Control(control),
-                    Instant::now(),
-                ) {
+                match self.state.on_server_frame(&machine, frame, Instant::now()) {
                     Ok(transition) => self.apply_transition(transition),
                     Err(err) => {
                         tracing::warn!(
                             machine = machine.as_str(),
                             conn_id,
                             %err,
-                            "bridge state rejected inbound server control frame"
+                            "bridge state rejected inbound server frame"
                         );
                     },
                 }
             },
-            ControlTransportEvent::Disconnected {
+            TransportEvent::Disconnected {
                 machine,
                 conn_id,
                 reason,
@@ -1144,7 +1172,6 @@ impl WorkerActor {
                     );
                     return;
                 }
-                self.drain_ready_terminal_events();
                 self.teardown_transport(&machine);
                 if let Ok(transition) =
                     self.state
@@ -1153,48 +1180,6 @@ impl WorkerActor {
                     self.apply_transition(transition);
                 }
             },
-        }
-    }
-
-    fn handle_terminal_transport_event(&mut self, event: TerminalTransportEvent) {
-        let TerminalTransportEvent {
-            machine,
-            conn_id,
-            tab_id,
-            stream_offset,
-            data,
-            _permit,
-        } = event;
-        if !self.is_current_connection(&machine, conn_id) {
-            return;
-        }
-        match self.state.on_server_frame(
-            &machine,
-            ServerFrame::TerminalOutput {
-                tab_id,
-                stream_offset,
-                data,
-            },
-            Instant::now(),
-        ) {
-            Ok(transition) => self.apply_transition(transition),
-            Err(err) => {
-                tracing::warn!(
-                    machine = machine.as_str(),
-                    conn_id,
-                    %err,
-                    "bridge state rejected inbound terminal output frame"
-                );
-            },
-        }
-    }
-
-    fn drain_ready_terminal_events(&mut self) {
-        while self.pending_terminal_updates.len() < self.terminal_pending_capacity {
-            match self.terminal_transport_rx.try_recv() {
-                Ok(event) => self.handle_terminal_transport_event(event),
-                Err(_) => break,
-            }
         }
     }
 
@@ -1209,7 +1194,6 @@ impl WorkerActor {
         let (control_tx, control_rx) = mpsc::channel::<Vec<u8>>(control_cap);
         let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(input_cap);
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let terminal_permits = Arc::new(Semaphore::new(PER_MACHINE_TERMINAL_TRANSPORT_CAPACITY));
 
         match stream {
             ConnectedStream::Unix(unix) => {
@@ -1221,7 +1205,6 @@ impl WorkerActor {
                     writer,
                     control_rx,
                     input_rx,
-                    terminal_permits,
                     cancel_rx,
                 );
             },
@@ -1234,7 +1217,6 @@ impl WorkerActor {
                     writer,
                     control_rx,
                     input_rx,
-                    terminal_permits,
                     cancel_rx,
                 );
             },
@@ -1263,7 +1245,6 @@ impl WorkerActor {
         writer: W,
         control_rx: mpsc::Receiver<Vec<u8>>,
         input_rx: mpsc::Receiver<Vec<u8>>,
-        terminal_permits: Arc<Semaphore>,
         cancel_rx: watch::Receiver<bool>,
     ) where
         R: AsyncRead + Unpin + Send + 'static,
@@ -1273,9 +1254,7 @@ impl WorkerActor {
             machine.clone(),
             conn_id,
             reader,
-            self.control_transport_tx.clone(),
-            self.terminal_transport_tx.clone(),
-            terminal_permits,
+            self.transport_tx.clone(),
             cancel_rx.clone(),
         ));
         self.transport_tasks.spawn(run_transport_writer(
@@ -1284,7 +1263,7 @@ impl WorkerActor {
             writer,
             control_rx,
             input_rx,
-            self.control_transport_tx.clone(),
+            self.transport_tx.clone(),
             cancel_rx,
         ));
     }
@@ -1397,7 +1376,10 @@ impl WorkerActor {
                 if let Some(reply_tx) = self.in_flight_calls.remove(&(machine.clone(), request_id))
                 {
                     send_reply(reply_tx, result.map_err(BridgeCallError::Rpc));
-                } else {
+                } else if self
+                    .in_flight_send_requests
+                    .remove(&(machine.clone(), request_id))
+                {
                     self.emit_update(BridgeUpdate::RpcResponse {
                         machine,
                         request_id,
@@ -1410,7 +1392,10 @@ impl WorkerActor {
                 {
                     let BridgeRpcError::Disconnected { reason } = error;
                     send_reply(reply_tx, Err(BridgeCallError::Disconnected { reason }));
-                } else {
+                } else if self
+                    .in_flight_send_requests
+                    .remove(&(machine.clone(), request_id))
+                {
                     self.emit_update(BridgeUpdate::RpcFailed {
                         machine,
                         request_id,
@@ -1487,7 +1472,7 @@ impl WorkerActor {
                     conn_id,
                     endpoint,
                     self.config.dial_timeout,
-                    self.control_transport_tx.clone(),
+                    self.transport_tx.clone(),
                     cancel_rx,
                 ));
                 Ok(())
@@ -1588,6 +1573,94 @@ impl WorkerActor {
         }
     }
 
+    fn clear_pending_updates(&mut self) {
+        self.pending_rpc_updates.clear();
+        self.pending_terminal_updates.clear();
+        self.pending_terminal_usage.clear();
+        self.dropped_updates = 0;
+    }
+
+    fn increment_terminal_usage(&mut self, update: &BridgeUpdate) {
+        if let BridgeUpdate::TerminalOutput { machine, data, .. } = update {
+            let usage = self
+                .pending_terminal_usage
+                .entry(machine.clone())
+                .or_default();
+            usage.frames = usage.frames.saturating_add(1);
+            usage.bytes = usage.bytes.saturating_add(data.len());
+        }
+    }
+
+    fn decrement_terminal_usage(&mut self, update: &BridgeUpdate) {
+        if let BridgeUpdate::TerminalOutput { machine, data, .. } = update
+            && let Some(usage) = self.pending_terminal_usage.get_mut(machine)
+        {
+            usage.frames = usage.frames.saturating_sub(1);
+            usage.bytes = usage.bytes.saturating_sub(data.len());
+            if usage.frames == 0 {
+                self.pending_terminal_usage.remove(machine);
+            }
+        }
+    }
+
+    fn pop_pending_terminal_update(&mut self) -> Option<BridgeUpdate> {
+        let item = self.pending_terminal_updates.pop_front()?;
+        self.decrement_terminal_usage(&item);
+        Some(item)
+    }
+
+    fn push_front_pending_terminal_update(&mut self, update: BridgeUpdate) {
+        self.increment_terminal_usage(&update);
+        self.pending_terminal_updates.push_front(update);
+    }
+
+    fn push_pending_terminal_update(&mut self, update: BridgeUpdate) {
+        let BridgeUpdate::TerminalOutput {
+            ref machine,
+            ref data,
+            ..
+        } = update
+        else {
+            return;
+        };
+        let current = self
+            .pending_terminal_usage
+            .get(machine)
+            .copied()
+            .unwrap_or_default();
+        let next_frames = current.frames.saturating_add(1);
+        let next_bytes = current.bytes.saturating_add(data.len());
+
+        if next_frames > self.max_pending_terminal_updates_per_machine
+            || next_bytes > self.max_pending_terminal_bytes_per_machine
+        {
+            let offending_machine = machine.clone();
+            let reason = format!(
+                "pending terminal output buffer exceeded per-machine limit ({next_frames} frames / {next_bytes} bytes > {} frames / {} bytes)",
+                self.max_pending_terminal_updates_per_machine,
+                self.max_pending_terminal_bytes_per_machine
+            );
+            tracing::warn!(
+                machine = offending_machine.as_str(),
+                next_frames,
+                next_bytes,
+                max_frames = self.max_pending_terminal_updates_per_machine,
+                max_bytes = self.max_pending_terminal_bytes_per_machine,
+                "disconnecting machine after runaway terminal output exceeded per-machine buffer budget"
+            );
+            self.disconnect_after_send_error(&offending_machine, &reason);
+            return;
+        }
+
+        self.pending_terminal_usage
+            .insert(machine.clone(), TerminalBufferUsage {
+                frames: next_frames,
+                bytes: next_bytes,
+            });
+        self.pending_terminal_updates.push_back(update);
+        self.notify_on_update();
+    }
+
     fn flush_pending_updates(&mut self) -> bool {
         while let Some(front) = self.pending_rpc_updates.pop_front() {
             match self.update_tx.try_send(front) {
@@ -1599,27 +1672,23 @@ impl WorkerActor {
                     return false;
                 },
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.pending_rpc_updates.clear();
-                    self.pending_terminal_updates.clear();
-                    self.dropped_updates = 0;
+                    self.clear_pending_updates();
                     return false;
                 },
             }
         }
 
-        while let Some(front) = self.pending_terminal_updates.pop_front() {
+        while let Some(front) = self.pop_pending_terminal_update() {
             match self.update_tx.try_send(front) {
                 Ok(()) => {
                     self.notify_on_update();
                 },
                 Err(mpsc::error::TrySendError::Full(item)) => {
-                    self.pending_terminal_updates.push_front(item);
+                    self.push_front_pending_terminal_update(item);
                     return false;
                 },
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.pending_rpc_updates.clear();
-                    self.pending_terminal_updates.clear();
-                    self.dropped_updates = 0;
+                    self.clear_pending_updates();
                     return false;
                 },
             }
@@ -1637,9 +1706,7 @@ impl WorkerActor {
                     return false;
                 },
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.pending_rpc_updates.clear();
-                    self.pending_terminal_updates.clear();
-                    self.dropped_updates = 0;
+                    self.clear_pending_updates();
                     return false;
                 },
             }
@@ -1655,8 +1722,7 @@ impl WorkerActor {
                 self.notify_on_update();
             },
             UpdateDeliveryClass::TerminalReliable => {
-                self.pending_terminal_updates.push_back(update);
-                self.notify_on_update();
+                self.push_pending_terminal_update(update);
             },
             UpdateDeliveryClass::SnapshotRestorable => {
                 self.record_dropped_update();
@@ -1692,7 +1758,7 @@ async fn run_dial_task(
     conn_id: u64,
     endpoint: MachineEndpoint,
     dial_timeout: Duration,
-    control_transport_tx: mpsc::Sender<ControlTransportEvent>,
+    transport_tx: mpsc::Sender<TransportEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     if *cancel_rx.borrow() {
@@ -1706,18 +1772,18 @@ async fn run_dial_task(
     };
 
     let event = match dial_result {
-        Ok(stream) => ControlTransportEvent::Connected {
+        Ok(stream) => TransportEvent::Connected {
             machine,
             conn_id,
             stream,
         },
-        Err(reason) => ControlTransportEvent::Disconnected {
+        Err(reason) => TransportEvent::Disconnected {
             machine,
             conn_id,
             reason,
         },
     };
-    let _ = send_transport_or_cancel(&control_transport_tx, &mut cancel_rx, event).await;
+    let _ = send_transport_or_cancel(&transport_tx, &mut cancel_rx, event).await;
 }
 
 async fn dial_endpoint(
@@ -1770,9 +1836,7 @@ async fn run_transport_reader<R>(
     machine: MachineName,
     conn_id: u64,
     mut reader: R,
-    control_transport_tx: mpsc::Sender<ControlTransportEvent>,
-    terminal_transport_tx: mpsc::Sender<TerminalTransportEvent>,
-    terminal_permits: Arc<Semaphore>,
+    transport_tx: mpsc::Sender<TransportEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) where
     R: AsyncRead + Unpin,
@@ -1802,9 +1866,9 @@ async fn run_transport_reader<R>(
                     "peer closed connection (EOF)".to_owned()
                 };
                 let _ = send_transport_or_cancel(
-                    &control_transport_tx,
+                    &transport_tx,
                     &mut cancel_rx,
-                    ControlTransportEvent::Disconnected {
+                    TransportEvent::Disconnected {
                         machine,
                         conn_id,
                         reason,
@@ -1817,44 +1881,14 @@ async fn run_transport_reader<R>(
                 decoder.extend_from_slice(&scratch[..n]);
                 loop {
                     match decoder.decode_server_frame() {
-                        Ok(Some(ServerFrame::Control(control))) => {
+                        Ok(Some(frame)) => {
                             let sent = send_transport_or_cancel(
-                                &control_transport_tx,
+                                &transport_tx,
                                 &mut cancel_rx,
-                                ControlTransportEvent::ControlFrame {
+                                TransportEvent::Frame {
                                     machine: machine.clone(),
                                     conn_id,
-                                    control,
-                                },
-                            )
-                            .await;
-                            if !sent {
-                                return;
-                            }
-                        },
-                        Ok(Some(ServerFrame::TerminalOutput {
-                            tab_id,
-                            stream_offset,
-                            data,
-                        })) => {
-                            let permit = tokio::select! {
-                                biased;
-                                () = wait_cancelled(&mut cancel_rx) => return,
-                                res = Arc::clone(&terminal_permits).acquire_owned() => match res {
-                                    Ok(permit) => permit,
-                                    Err(_) => return,
-                                },
-                            };
-                            let sent = send_transport_or_cancel(
-                                &terminal_transport_tx,
-                                &mut cancel_rx,
-                                TerminalTransportEvent {
-                                    machine: machine.clone(),
-                                    conn_id,
-                                    tab_id,
-                                    stream_offset,
-                                    data,
-                                    _permit: permit,
+                                    frame,
                                 },
                             )
                             .await;
@@ -1865,9 +1899,9 @@ async fn run_transport_reader<R>(
                         Ok(None) => break,
                         Err(err) => {
                             let _ = send_transport_or_cancel(
-                                &control_transport_tx,
+                                &transport_tx,
                                 &mut cancel_rx,
-                                ControlTransportEvent::Disconnected {
+                                TransportEvent::Disconnected {
                                     machine,
                                     conn_id,
                                     reason: format!("protocol frame error: {err}"),
@@ -1881,9 +1915,9 @@ async fn run_transport_reader<R>(
             },
             Err(err) => {
                 let _ = send_transport_or_cancel(
-                    &control_transport_tx,
+                    &transport_tx,
                     &mut cancel_rx,
-                    ControlTransportEvent::Disconnected {
+                    TransportEvent::Disconnected {
                         machine,
                         conn_id,
                         reason: format!("socket read error: {err}"),
@@ -1902,7 +1936,7 @@ async fn run_transport_writer<W>(
     mut writer: W,
     mut control_rx: mpsc::Receiver<Vec<u8>>,
     mut input_rx: mpsc::Receiver<Vec<u8>>,
-    control_transport_tx: mpsc::Sender<ControlTransportEvent>,
+    transport_tx: mpsc::Sender<TransportEvent>,
     mut cancel_rx: watch::Receiver<bool>,
 ) where
     W: AsyncWrite + Unpin,
@@ -1941,9 +1975,9 @@ async fn run_transport_writer<W>(
         };
         if let Err(err) = write_res {
             let _ = send_transport_or_cancel(
-                &control_transport_tx,
+                &transport_tx,
                 &mut cancel_rx,
-                ControlTransportEvent::Disconnected {
+                TransportEvent::Disconnected {
                     machine,
                     conn_id,
                     reason: format!("socket write error: {err}"),
@@ -3414,7 +3448,381 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runaway_terminal_flood_on_machine_a_cannot_block_machine_b_or_shutdown()
+    async fn queued_terminal_output_survives_tab_removed_and_disconnect_while_update_channel_full()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let ts = atc_protocol::UtcTimestamp::from_unix_millis(1_798_600_000_000)?;
+        let ws = atc_protocol::WorkspaceRecord {
+            workspace_id: WorkspaceId::from_bytes([0x91; 16]),
+            sub_path: atc_protocol::HomeSubPath::try_new("eof-term-ws")?,
+            git_summary: None,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts.clone(),
+        };
+        let tab = atc_protocol::TabRecord {
+            tab_id: TabId::from_bytes([0x92; 16]),
+            workspace_id: ws.workspace_id,
+            title: "Terminal".to_owned(),
+            details: TabDetails::Terminal,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts,
+        };
+        let tab_id = tab.tab_id;
+        let chunk_count: usize = 5;
+
+        let peer_task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("eof-term-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-eof-term") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let snap = DaemonSnapshot {
+                                configured_harnesses: Vec::new(),
+                                workspaces: vec![ws.clone()],
+                                tabs: vec![tab.clone()],
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: snap,
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::AttachTerminalTab { .. },
+                        }) => {
+                            let Ok(resp) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::TerminalAttached { ring_offset: 0 }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&resp).await.is_err() {
+                                return;
+                            }
+                            // Send 5 TerminalOutput chunks followed immediately by TabRemoved and EOF!
+                            let mut offset = 0_u64;
+                            for i in 0..chunk_count {
+                                let payload = format!("tail-{i}|").into_bytes();
+                                let Ok(out) = ServerFrame::TerminalOutput {
+                                    tab_id,
+                                    stream_offset: offset,
+                                    data: payload.clone(),
+                                }
+                                .encode_to_vec() else {
+                                    return;
+                                };
+                                offset += payload.len() as u64;
+                                if stream.write_all(&out).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let Ok(rm) = ServerFrame::Control(ServerControl::Event {
+                                seq: SeqNo::new(1),
+                                event: DaemonEvent::TabRemoved { tab_id },
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            let _ = stream.write_all(&rm).await;
+                            // Close socket immediately (EOF) right after TabRemoved.
+                            return;
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let machine = MachineName::try_new("eof-term-box")?;
+        let (handle, mut updates) = spawn_bridge_worker(
+            &[MachineConfig {
+                name: machine.clone(),
+                endpoint: MachineEndpoint::parse(&format!("tcp://{addr}"))?,
+            }],
+            BridgeWorkerConfig {
+                update_channel_capacity: 1,
+                ..BridgeWorkerConfig::default()
+            },
+        )?;
+
+        // Wait for Online without draining `updates` (`update_tx` stays full with `BecameOnline`).
+        let online_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if handle.snapshot_view().await?.is_machine_online(&machine) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < online_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let attached = handle
+            .call(&machine, RequestOp::AttachTerminalTab { tab_id })
+            .await?;
+        assert_eq!(attached, ResponseBody::TerminalAttached { ring_offset: 0 });
+
+        // Wait until BOTH TabRemoved and EOF have been processed (machine is now Offline)
+        // while `updates` is STILL unread!
+        let offline_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let view = handle.snapshot_view().await?;
+            if matches!(
+                view.machine(&machine).map(|m| &m.phase),
+                Some(MachinePhase::Offline { .. })
+            ) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < offline_deadline,
+                "timed out waiting for machine to process EOF and transition Offline"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Now drain `updates` and confirm ALL 5 TerminalOutput chunks survived TabRemoved + EOF
+        // in exact FIFO order!
+        let mut expected = Vec::new();
+        for i in 0..chunk_count {
+            expected.extend_from_slice(format!("tail-{i}|").as_bytes());
+        }
+        let mut received = Vec::new();
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received.len() < expected.len() {
+            let update = tokio::time::timeout_at(drain_deadline, updates.recv())
+                .await?
+                .expect("update channel must remain open");
+            if let BridgeUpdate::TerminalOutput {
+                tab_id: t,
+                data,
+                gap_detected,
+                ..
+            } = update
+            {
+                assert_eq!(t, tab_id);
+                assert!(!gap_detected);
+                received.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(received, expected);
+
+        handle.shutdown().await;
+        let _ = peer_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_request_bound_prevents_unbounded_reply_buffering_while_direct_call_keeps_moving()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let peer_task = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0_u8; 4_096];
+            loop {
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                dec.extend_from_slice(&buf[..n]);
+                while let Ok(Some(frame)) = dec.decode_client_frame() {
+                    match frame {
+                        ClientFrame::Control(ClientControl::Hello { .. }) => {
+                            let Ok(machine_name) = MachineName::try_new("sr-bound-peer") else {
+                                return;
+                            };
+                            let Ok(boot_id) = BootId::try_new("boot-sr-bound") else {
+                                return;
+                            };
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                machine_name,
+                                boot_id,
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::GetSnapshot,
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Snapshot {
+                                    seq: SeqNo::ZERO,
+                                    snapshot: DaemonSnapshot::default(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        ClientFrame::Control(ClientControl::Request {
+                            id,
+                            op: RequestOp::ListHarnesses,
+                        }) => {
+                            let Ok(wire) = ServerFrame::Control(ServerControl::Response {
+                                id,
+                                result: Ok(ResponseBody::Harnesses {
+                                    harnesses: Vec::new(),
+                                }),
+                            })
+                            .encode_to_vec() else {
+                                return;
+                            };
+                            if stream.write_all(&wire).await.is_err() {
+                                return;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        });
+
+        let machine = MachineName::try_new("sr-bound-box")?;
+        let (handle, mut updates) = spawn_bridge_worker(
+            &[MachineConfig {
+                name: machine.clone(),
+                endpoint: MachineEndpoint::parse(&format!("tcp://{addr}"))?,
+            }],
+            BridgeWorkerConfig {
+                update_channel_capacity: 1,
+                max_outstanding_send_requests: 2,
+                ..BridgeWorkerConfig::default()
+            },
+        )?;
+
+        // Wait for Online without draining `updates` (`update_tx` stays full with `BecameOnline`).
+        let online_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if handle.snapshot_view().await?.is_machine_online(&machine) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < online_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // First 2 `send_request` calls succeed; 3rd immediately fails with `SendRequestQueueFull`.
+        let req1 = handle
+            .send_request(&machine, RequestOp::ListHarnesses)
+            .await?;
+        let req2 = handle
+            .send_request(&machine, RequestOp::ListHarnesses)
+            .await?;
+        let req3_err = handle
+            .send_request(&machine, RequestOp::ListHarnesses)
+            .await
+            .unwrap_err();
+        assert_eq!(req3_err, BridgeCallError::SendRequestQueueFull);
+
+        // Direct `handle.call()` MUST still succeed immediately while `updates` is unread!
+        let harnesses = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle.call(&machine, RequestOp::ListHarnesses),
+        )
+        .await??;
+        assert_eq!(harnesses, ResponseBody::Harnesses {
+            harnesses: Vec::new(),
+        });
+
+        // Drain `updates` -> both `send_request` replies arrive, freeing capacity for a 3rd.
+        let mut seen_ids = Vec::new();
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while seen_ids.len() < 2 {
+            let update = tokio::time::timeout_at(drain_deadline, updates.recv())
+                .await?
+                .expect("update channel must remain open");
+            if let BridgeUpdate::RpcResponse {
+                request_id,
+                result: Ok(ResponseBody::Harnesses { .. }),
+                ..
+            } = update
+            {
+                seen_ids.push(request_id);
+            }
+        }
+        assert_eq!(seen_ids, vec![req1, req2]);
+
+        // Capacity is now open again for a subsequent `send_request`.
+        let req4 = handle
+            .send_request(&machine, RequestOp::ListHarnesses)
+            .await?;
+        let resp4 = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await?
+            .expect("req4 reply");
+        assert!(matches!(
+            resp4,
+            BridgeUpdate::RpcResponse {
+                request_id,
+                result: Ok(ResponseBody::Harnesses { .. }),
+                ..
+            } if request_id == req4
+        ));
+
+        handle.shutdown().await;
+        let _ = peer_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runaway_terminal_flood_disconnects_only_offending_machine_and_keeps_sibling_online()
     -> Result<(), Box<dyn core::error::Error>> {
         let listener_a = TcpListener::bind("127.0.0.1:0").await?;
         let addr_a = listener_a.local_addr()?;
@@ -3438,17 +3846,16 @@ mod tests {
             updated_at_utc: ts,
         };
         let tab_a_id = tab_a.tab_id;
-        let (flood_sent_tx, flood_sent_rx) = oneshot::channel::<()>();
+        let max_buffered_frames: usize = 8;
 
-        // Machine A floods 200 (> PER_MACHINE_TERMINAL_TRANSPORT_CAPACITY = 128) TerminalOutput
-        // frames immediately upon AttachTerminalTab, exhausting Machine A's entire permit budget.
+        // Machine A floods 32 (> max_buffered_frames = 8) TerminalOutput frames immediately upon
+        // AttachTerminalTab while ignoring `0x04` flow control.
         let peer_a = tokio::spawn(async move {
             let Ok((mut stream, _)) = listener_a.accept().await else {
                 return;
             };
             let mut dec = FrameDecoder::new();
             let mut buf = [0_u8; 4_096];
-            let mut sent_notify = Some(flood_sent_tx);
             loop {
                 let Ok(n) = stream.read(&mut buf).await else {
                     return;
@@ -3516,8 +3923,8 @@ mod tests {
                                 return;
                             }
                             let mut offset = 0_u64;
-                            for i in 0_usize..200 {
-                                let payload = format!("flood-{i:03}|").into_bytes();
+                            for i in 0_usize..32 {
+                                let payload = format!("flood-{i:02}|").into_bytes();
                                 let Ok(out) = ServerFrame::TerminalOutput {
                                     tab_id: tab_a_id,
                                     stream_offset: offset,
@@ -3530,9 +3937,6 @@ mod tests {
                                 if stream.write_all(&out).await.is_err() {
                                     return;
                                 }
-                            }
-                            if let Some(tx) = sent_notify.take() {
-                                let _ = tx.send(());
                             }
                         },
                         _ => {},
@@ -3619,7 +4023,7 @@ mod tests {
 
         let machine_a = MachineName::try_new("flood-a")?;
         let machine_b = MachineName::try_new("healthy-b")?;
-        let (handle, _unread_updates) = spawn_bridge_worker(
+        let (handle, mut updates) = spawn_bridge_worker(
             &[
                 MachineConfig {
                     name: machine_a.clone(),
@@ -3632,11 +4036,12 @@ mod tests {
             ],
             BridgeWorkerConfig {
                 update_channel_capacity: 1,
+                max_pending_terminal_updates_per_machine: max_buffered_frames,
                 ..BridgeWorkerConfig::default()
             },
         )?;
 
-        // Wait for both machines to come online without draining `_unread_updates`.
+        // Wait for both machines to come online without draining `updates`.
         let online_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             let view = handle.snapshot_view().await?;
@@ -3650,7 +4055,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        // Trigger the 200-frame flood on Machine A while `_unread_updates` is never drained.
+        // Trigger the 32-frame flood on Machine A while `updates` is unread.
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
             handle.call(&machine_a, RequestOp::AttachTerminalTab {
@@ -3658,11 +4063,30 @@ mod tests {
             }),
         )
         .await??;
-        tokio::time::timeout(Duration::from_secs(3), flood_sent_rx).await??;
-        tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Machine B MUST still complete RPCs promptly while Machine A's reader is suspended on its
-        // per-machine 128-permit semaphore!
+        // Machine A must trip its per-machine terminal buffer budget and disconnect cleanly
+        // while Machine B stays online.
+        let disconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let view = handle.snapshot_view().await?;
+            if matches!(
+                view.machine(&machine_a).map(|m| &m.phase),
+                Some(MachinePhase::Offline { .. })
+            ) {
+                assert!(
+                    view.is_machine_online(&machine_b),
+                    "disconnecting offending Machine A must not affect sibling Machine B"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < disconnect_deadline,
+                "timed out waiting for runaway Machine A to be disconnected"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Machine B MUST still complete RPCs immediately BEFORE `updates` is drained!
         for _ in 0..3 {
             let harnesses = tokio::time::timeout(
                 Duration::from_secs(3),
@@ -3674,7 +4098,35 @@ mod tests {
             });
         }
 
-        // Shutdown MUST return promptly even while Machine A's reader is suspended awaiting a permit.
+        // Draining `updates` must still deliver Machine A's 8 already-accepted TerminalOutput
+        // chunks in exact FIFO order.
+        let mut expected = Vec::new();
+        for i in 0..max_buffered_frames {
+            expected.extend_from_slice(format!("flood-{i:02}|").as_bytes());
+        }
+        let mut received = Vec::new();
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received.len() < expected.len() {
+            let update = tokio::time::timeout_at(drain_deadline, updates.recv())
+                .await?
+                .expect("update channel must stay open");
+            if let BridgeUpdate::TerminalOutput {
+                machine: m,
+                tab_id: t,
+                data,
+                gap_detected,
+                ..
+            } = update
+                && m == machine_a
+            {
+                assert_eq!(t, tab_a_id);
+                assert!(!gap_detected);
+                received.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(received, expected);
+
+        // Shutdown MUST complete promptly.
         tokio::time::timeout(Duration::from_secs(2), handle.shutdown()).await?;
         let _ = peer_a.await;
         let _ = peer_b.await;
