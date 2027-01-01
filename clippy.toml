@@ -5,13 +5,13 @@ enum-variant-size-threshold  = 256
 too-many-arguments-threshold = 999
 type-complexity-threshold    = 999
 
-# Design system enforcement: feature modules outside `crates/atc/src/design/`
+# Design system enforcement: feature modules outside `crates/atc/src/components/`
 # must consume sealed tokens instead of constructing raw GPUI pixel values or
-# colors directly. Modules inside `crates/atc/src/design/` explicitly allow
-# `clippy::disallowed_methods`.
+# colors directly. Only `tokens.rs` and `theme.rs` inside `crates/atc/src/components/`
+# explicitly allow `clippy::disallowed_methods`.
 disallowed-methods = [
-  { path = "gpui::px", reason = "use sealed spacing, radius, and typography tokens from `crate::design`" },
-  { path = "gpui::rgb", reason = "use semantic theme color tokens from `crate::design`" },
-  { path = "gpui::rgba", reason = "use semantic theme color tokens from `crate::design`" },
-  { path = "gpui::hsla", reason = "use semantic theme color tokens from `crate::design`" },
+  { path = "gpui::px", reason = "use sealed spacing, radius, and typography tokens from `crate::components`" },
+  { path = "gpui::rgb", reason = "use semantic theme color tokens from `crate::components`" },
+  { path = "gpui::rgba", reason = "use semantic theme color tokens from `crate::components`" },
+  { path = "gpui::hsla", reason = "use semantic theme color tokens from `crate::components`" },
 ]

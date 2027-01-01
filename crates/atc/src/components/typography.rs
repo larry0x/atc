@@ -1,5 +1,5 @@
 use {
-    crate::{config::AppearanceConfig, design::tokens::sealed_px},
+    crate::{components::tokens::sealed_px, config::AppearanceConfig},
     gpui::{Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Pixels, SharedString},
 };
 

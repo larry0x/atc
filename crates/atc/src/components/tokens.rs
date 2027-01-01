@@ -1,11 +1,11 @@
 use {
-    crate::design::theme::{ColorToken, Theme},
+    crate::components::theme::{ColorToken, Theme},
     gpui::{BoxShadow, Pixels, point},
 };
 
-/// Sealed pixel constructor accessible strictly within `crate::design`.
+/// Sealed pixel constructor accessible strictly within `crate::components`.
 ///
-/// Feature modules outside `crate::design` are blocked from invoking `gpui::px`
+/// Feature modules outside `crate::components` are blocked from invoking `gpui::px`
 /// directly via `clippy.toml`'s `disallowed-methods` list and must instead use
 /// the closed token types defined in this module.
 #[allow(clippy::disallowed_methods)]

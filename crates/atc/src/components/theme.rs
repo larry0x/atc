@@ -1,7 +1,7 @@
 use {
     crate::{
+        components::{tokens::Elevation, typography::Typography},
         config::{AppearanceConfig, ThemeName},
-        design::{tokens::Elevation, typography::Typography},
     },
     gpui::{BoxShadow, Global, Hsla, Rgba},
 };
@@ -17,14 +17,14 @@ pub const SCRIM_BACKDROP_ALPHA: f32 = 0.28;
 pub struct RgbaColor([u8; 4]);
 
 impl RgbaColor {
-    /// Constructs an opaque color from a `0xRRGGBB` literal (restricted to `crate::design`).
-    pub(super) const fn from_rgb(hex: u32) -> Self {
+    /// Constructs an opaque color from a `0xRRGGBB` literal (restricted to `theme.rs`).
+    const fn from_rgb(hex: u32) -> Self {
         let [_, r, g, b] = hex.to_be_bytes();
         Self([r, g, b, 0xff])
     }
 
-    /// Constructs a color with explicit alpha from a `0xRRGGBBAA` literal (restricted to `crate::design`).
-    pub(super) const fn from_rgba(hex: u32) -> Self {
+    /// Constructs a color with explicit alpha from a `0xRRGGBBAA` literal (restricted to `theme.rs`).
+    const fn from_rgba(hex: u32) -> Self {
         Self(hex.to_be_bytes())
     }
 

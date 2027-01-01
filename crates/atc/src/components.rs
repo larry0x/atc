@@ -1,9 +1,14 @@
-//! Reusable GPUI primitive UI components implementing `Page 1 · Design System`
-//! and `Page 2 · Window States & Dialogs` of `design/atc.fig`.
+//! Compile-time-enforced design system tokens, Ghostty-aligned themes,
+//! typography scale, embedded SVG icon assets, and reusable GPUI primitive UI
+//! components implementing `Page 1 · Design System` and `Page 2 · Window States
+//! & Dialogs` of `design/atc.fig`.
 //!
-//! Every component strictly consumes the sealed token types from
-//! `crate::design::{tokens, theme, typography, icons}` and never calls raw
-//! `gpui::px`, `gpui::rgb`, `gpui::rgba`, or `gpui::hsla` constructors.
+//! Feature modules outside `crate::components` cannot construct arbitrary pixel
+//! dimensions, font sizes, or hexadecimal colors: `clippy.toml` disallows
+//! `gpui::px`, `gpui::rgb`, `gpui::rgba`, and `gpui::hsla` globally, and every
+//! token type exported here is a closed enum or sealed value struct. Inside
+//! `crate::components`, `#[allow(clippy::disallowed_methods)]` is strictly
+//! confined to [`tokens`] and [`theme`].
 //!
 //! # `design/atc.fig` → Rust Component Lookup
 //!
@@ -32,20 +37,16 @@
 pub mod badge;
 pub mod banner;
 pub mod button;
+pub mod icons;
 pub mod input;
 pub mod list_row;
 pub mod menu;
 pub mod modal;
+pub mod theme;
+pub mod tokens;
+pub mod typography;
 
-use {
-    crate::design::{
-        icons::IconName,
-        theme::Theme,
-        tokens::IconSize,
-        typography::{FontRole, TypeScale, TypeWeight},
-    },
-    gpui::{App, ClickEvent, Hsla, Styled, Svg, Window, svg},
-};
+use gpui::{App, ClickEvent, Hsla, Styled, Svg, Window, svg};
 pub use {
     badge::{
         ActivityStatusIndicator, ActivityStatusVisual, CodeTag, CodeTagStyle, CodeTagTone, Pill,
@@ -62,6 +63,7 @@ pub use {
         SplitToggleStyle, WorkspaceSortOrder, format_diff_segment_label, resolve_button_style,
         resolve_mode_segment_style, resolve_split_toggle_style,
     },
+    icons::{AtcAssetSource, IconName},
     input::{
         InputField, InputFieldState, InputFieldStyle, RadioCard, RadioCardStyle, SelectTrigger,
         SelectTriggerState, SelectTriggerStyle, resolve_input_field_style,
@@ -78,6 +80,14 @@ pub use {
         WorkspaceContextMenu, resolve_host_option_style, resolve_path_suggestion_style,
     },
     modal::{ConfirmationModal, ModalTone},
+    theme::{
+        AnsiColor, ColorToken, RgbaColor, SCRIM_BACKDROP_ALPHA, TerminalPalette, Theme, UiPalette,
+    },
+    tokens::{Elevation, IconSize, LayoutMetric, Radius, Space, Stroke},
+    typography::{
+        DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontRole, TypeScale, TypeWeight,
+        Typography,
+    },
 };
 
 /// Shared boxed click handler signature used across interactive primitive components.
@@ -85,7 +95,7 @@ pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static
 
 /// Resolves the active [`Theme`] from GPUI globals, falling back to [`Theme::default`]
 /// if no global theme has been installed yet.
-pub(super) fn active_theme(cx: &App) -> Theme {
+fn active_theme(cx: &App) -> Theme {
     cx.try_global::<Theme>().cloned().unwrap_or_default()
 }
 
@@ -107,7 +117,7 @@ pub fn render_icon_sized(icon: IconName, size: IconSize, color: Hsla) -> Svg {
 
 /// Applies ATC's sealed typography role, size, compact line height, and weight
 /// to any GPUI [`Styled`] container.
-pub(super) fn apply_text_style<E: Styled>(
+fn apply_text_style<E: Styled>(
     element: E,
     theme: &Theme,
     role: FontRole,
@@ -119,4 +129,45 @@ pub(super) fn apply_text_style<E: Styled>(
         .text_size(scale.font_size())
         .line_height(scale.line_height())
         .font_weight(weight.font_weight())
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::config::{AppearanceConfig, FontFamilyName, ThemeName},
+    };
+
+    #[test]
+    fn theme_elevation_and_typography_integrate_cleanly_across_submodules()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let appearance = AppearanceConfig {
+            theme: ThemeName::Dimmed,
+            ui_font: Some(FontFamilyName::try_new("Inter")?),
+            mono_font: Some(FontFamilyName::try_new("JetBrains Mono")?),
+        };
+        let theme = Theme::from_appearance(&appearance);
+
+        assert_eq!(theme.name(), ThemeName::Dimmed);
+        assert_eq!(theme.typography().ui_family().as_ref(), "Inter");
+        assert_eq!(theme.typography().mono_family().as_ref(), "JetBrains Mono");
+
+        assert!(theme.elevation(Elevation::None).is_empty());
+        let floating = theme.elevation(Elevation::Floating);
+        assert_eq!(floating.len(), 1);
+        let shadow = &floating[0];
+        assert_eq!(shadow.color, theme.color(ColorToken::Shadow));
+        assert_eq!(shadow.offset.x, Space::Zero.px());
+        assert_eq!(shadow.offset.y, LayoutMetric::ShadowY.px());
+        assert_eq!(shadow.blur_radius, LayoutMetric::ShadowBlur.px());
+        assert_eq!(shadow.spread_radius, Space::Zero.px());
+        assert!(!shadow.inset);
+
+        for preset in Theme::all_presets() {
+            let shadows = Elevation::Floating.box_shadows(&preset);
+            assert_eq!(shadows.len(), 1);
+            assert_eq!(shadows[0].color, preset.color(ColorToken::Shadow));
+        }
+        Ok(())
+    }
 }

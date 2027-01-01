@@ -1,11 +1,9 @@
 use {
-    crate::design::{
-        components::{
-            ClickHandler, active_theme, apply_text_style,
-            badge::{ActivityStatusIndicator, CodeTag},
-            render_icon,
-        },
+    crate::components::{
+        ClickHandler, active_theme, apply_text_style,
+        badge::{ActivityStatusIndicator, CodeTag},
         icons::IconName,
+        render_icon,
         theme::ColorToken,
         tokens::{LayoutMetric, Radius, Space, Stroke},
         typography::{FontRole, TypeScale, TypeWeight},

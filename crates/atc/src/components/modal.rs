@@ -1,9 +1,7 @@
 use {
-    crate::design::{
-        components::{
-            ClickHandler, active_theme, apply_text_style,
-            button::{Button, ButtonTone, IconButton},
-        },
+    crate::components::{
+        ClickHandler, active_theme, apply_text_style,
+        button::{Button, ButtonTone, IconButton},
         theme::ColorToken,
         tokens::{Elevation, LayoutMetric, Radius, Space, Stroke},
         typography::{FontRole, TypeScale, TypeWeight},

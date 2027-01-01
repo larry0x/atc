@@ -12,20 +12,17 @@
 
 use {
     atc::{
-        config::ThemeName,
-        design::{
-            AtcAssetSource, ColorToken, FontRole, IconName, LayoutMetric, Radius, Space, Stroke,
-            Theme, TypeScale, TypeWeight,
-            components::{
-                ActivityStatusIndicator, AgentRow, AgentSortOrder, Banner, BannerKind, BannerSlot,
-                Button, ButtonTone, CodeTag, ConfirmationModal, DirectoryMode, DropdownMenu,
-                HostOptionRow, HostOptionState, IconButton, InputField, InputFieldState, ModalTone,
-                ModeToggler, PathSuggestionKind, PathSuggestionRow, Pill, RadioCard, SelectTrigger,
-                SelectTriggerState, SortButton, SplitMode, SplitToggle, Tab, TabKind,
-                WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
-                WorkspaceSortOrder, render_icon,
-            },
+        components::{
+            ActivityStatusIndicator, AgentRow, AgentSortOrder, AtcAssetSource, Banner, BannerKind,
+            BannerSlot, Button, ButtonTone, CodeTag, ColorToken, ConfirmationModal, DirectoryMode,
+            DropdownMenu, FontRole, HostOptionRow, HostOptionState, IconButton, IconName,
+            InputField, InputFieldState, LayoutMetric, ModalTone, ModeToggler, PathSuggestionKind,
+            PathSuggestionRow, Pill, RadioCard, Radius, SelectTrigger, SelectTriggerState,
+            SortButton, Space, SplitMode, SplitToggle, Stroke, Tab, TabKind, Theme, TypeScale,
+            TypeWeight, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
+            WorkspaceSortOrder, render_icon,
         },
+        config::ThemeName,
     },
     atc_protocol::{ActivityStatus, HarnessKind},
     gpui::{
