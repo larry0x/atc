@@ -5,6 +5,7 @@ use {
         state::{ClientEntry, CoordinatorEvent, CoordinatorRuntime, CreateTabSpawnResult},
     },
     crate::{
+        acp::reattach_persisted_agent_tabs_in_parallel,
         client_conn::{ClientId, TerminalReserveError},
         error::DaemonError,
         rpc_dispatch::{
@@ -46,19 +47,27 @@ impl DaemonServer {
         &mut self,
         rt: &mut CoordinatorRuntime,
     ) -> Result<(), DaemonError> {
-        let persisted_terminal_tabs: Vec<_> = self
-            .store
-            .list_tabs()?
-            .into_iter()
-            .filter(|tab| matches!(tab.record.details, TabDetails::Terminal))
-            .collect();
+        let mut persisted_terminal_tabs = Vec::new();
+        let mut persisted_agent_tabs = Vec::new();
+        for tab in self.store.list_tabs()? {
+            match tab.record.details {
+                TabDetails::Terminal => persisted_terminal_tabs.push(tab),
+                TabDetails::Agent(_) => persisted_agent_tabs.push(tab),
+            }
+        }
 
-        let outcomes = reattach_persisted_tabs_in_parallel(
-            &self.paths,
-            persisted_terminal_tabs,
-            self.options.startup_reattach_timeout,
-        )
-        .await;
+        let (outcomes, agent_outcomes) = tokio::join!(
+            reattach_persisted_tabs_in_parallel(
+                &self.paths,
+                persisted_terminal_tabs,
+                self.options.startup_reattach_timeout,
+            ),
+            reattach_persisted_agent_tabs_in_parallel(
+                &self.paths,
+                persisted_agent_tabs,
+                self.options.startup_reattach_timeout,
+            ),
+        );
 
         for outcome in outcomes {
             match outcome {
@@ -158,6 +167,8 @@ impl DaemonServer {
                 },
             }
         }
+
+        self.apply_agent_startup_reattach_outcomes(agent_outcomes, rt);
 
         let known_tabs: HashSet<TabId> = self
             .store

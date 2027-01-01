@@ -1,4 +1,5 @@
 mod accept;
+mod agent;
 mod state;
 mod terminal;
 mod watch;
@@ -7,10 +8,15 @@ mod workspace_rpc;
 use {
     self::{
         accept::{BoundUnixSocketGuard, run_tcp_accept_loop, run_unix_accept_loop},
+        agent::earliest_agent_db_sync_deadline,
         state::{AcceptedPeer, ClientEntry, ClientPhase, CoordinatorEvent, CoordinatorRuntime},
         terminal::{earliest_spill_backoff_deadline, pump_tab_by_id},
     },
     crate::{
+        acp::{
+            AcpSupervisorEvent, AgentTabPhase, DEFAULT_ACP_HANDSHAKE_TIMEOUT,
+            DEFAULT_ACP_HOLDER_READINESS_TIMEOUT, DEFAULT_ACP_SHUTDOWN_GRACE_TIMEOUT,
+        },
         boot_id::read_current_boot_id,
         client_conn::{ClientConnEvent, ClientId, ControlSendError, spawn_client_io_tasks},
         config::{AtcdConfig, load_atcd_config},
@@ -78,6 +84,9 @@ pub struct ServeOptions {
     pub terminal_readiness_timeout: Duration,
     pub terminal_max_segment_payload_len: usize,
     pub terminal_attach_config: TerminalAttachConfig,
+    pub acp_handshake_timeout: Duration,
+    pub acp_readiness_timeout: Duration,
+    pub acp_shutdown_grace: Duration,
     pub startup_reattach_timeout: Duration,
     pub git_env: GitEnv,
     pub git_command_timeout: Duration,
@@ -97,6 +106,9 @@ impl Default for ServeOptions {
             terminal_readiness_timeout: DEFAULT_HOLDER_READINESS_TIMEOUT,
             terminal_max_segment_payload_len: MAX_SEGMENT_PAYLOAD_LEN,
             terminal_attach_config: TerminalAttachConfig::default(),
+            acp_handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
+            acp_readiness_timeout: DEFAULT_ACP_HOLDER_READINESS_TIMEOUT,
+            acp_shutdown_grace: DEFAULT_ACP_SHUTDOWN_GRACE_TIMEOUT,
             startup_reattach_timeout: STARTUP_REATTACH_DEADLINE,
             git_env: GitEnv::default(),
             git_command_timeout: DEFAULT_GIT_COMMAND_TIMEOUT,
@@ -267,12 +279,20 @@ impl DaemonServer {
             mpsc::channel::<ClientConnEvent>(COORDINATOR_CHANNEL_CAPACITY);
         let (tab_evt_tx, mut tab_evt_rx) =
             mpsc::channel::<HolderSupervisorEvent>(TAB_SUPERVISOR_CHANNEL_CAPACITY);
+        let (agent_evt_tx, mut agent_evt_rx) =
+            mpsc::channel::<AcpSupervisorEvent>(TAB_SUPERVISOR_CHANNEL_CAPACITY);
         let (watch_tx, mut watch_rx) =
             mpsc::channel::<WorkspaceWatchSignal>(WATCH_EVENT_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
 
-        let mut rt =
-            CoordinatorRuntime::new(coord_tx, client_evt_tx, tab_evt_tx, watch_tx, shutdown_rx);
+        let mut rt = CoordinatorRuntime::new(
+            coord_tx,
+            client_evt_tx,
+            tab_evt_tx,
+            agent_evt_tx,
+            watch_tx,
+            shutdown_rx,
+        );
 
         tokio::pin!(shutdown);
 
@@ -310,8 +330,11 @@ impl DaemonServer {
 
             loop {
                 let next_timer = earliest_optional_instant(
-                    earliest_spill_backoff_deadline(&rt.tabs),
-                    rt.watch_state.earliest_flush_deadline(),
+                    earliest_optional_instant(
+                        earliest_spill_backoff_deadline(&rt.tabs),
+                        rt.watch_state.earliest_flush_deadline(),
+                    ),
+                    earliest_agent_db_sync_deadline(&rt.agent_tabs),
                 );
 
                 tokio::select! {
@@ -321,6 +344,7 @@ impl DaemonServer {
                     () = sleep_until_optional_instant(next_timer) => {
                         self.pump_due_spill_refills(&mut rt);
                         self.pump_due_watch_flushes(&mut rt);
+                        self.pump_due_agent_db_sync_flushes(&mut rt);
                     }
                     Some(join_res) = rt.client_tasks.join_next(), if !rt.client_tasks.is_empty() => {
                         if let Err(err) = join_res {
@@ -335,6 +359,11 @@ impl DaemonServer {
                     Some(join_res) = rt.tab_supervisor_tasks.join_next(), if !rt.tab_supervisor_tasks.is_empty() => {
                         if let Err(err) = join_res {
                             tracing::debug!(%err, "holder supervisor task terminated abnormally");
+                        }
+                    }
+                    Some(join_res) = rt.agent_supervisor_tasks.join_next(), if !rt.agent_supervisor_tasks.is_empty() => {
+                        if let Err(err) = join_res {
+                            tracing::debug!(%err, "ACP holder supervisor task terminated abnormally");
                         }
                     }
                     Some(join_res) = rt.ring_refill_tasks.join_next(), if !rt.ring_refill_tasks.is_empty() => {
@@ -390,8 +419,31 @@ impl DaemonServer {
                             },
                         }
                     }
+                    Some(join_res) = rt.create_agent_tab_tasks.join_next(), if !rt.create_agent_tab_tasks.is_empty() => {
+                        match join_res {
+                            Ok(result) => {
+                                self.handle_create_agent_tab_completed(result, &mut rt);
+                            },
+                            Err(err) => {
+                                tracing::debug!(%err, "CreateAgentTab spawn task failed");
+                            },
+                        }
+                    }
+                    Some(join_res) = rt.close_agent_tab_tasks.join_next(), if !rt.close_agent_tab_tasks.is_empty() => {
+                        match join_res {
+                            Ok(tab_id) => {
+                                self.handle_close_agent_tab_completed(tab_id, &mut rt);
+                            },
+                            Err(err) => {
+                                tracing::debug!(%err, "CloseAgentTab teardown task failed");
+                            },
+                        }
+                    }
                     Some(sup_evt) = tab_evt_rx.recv() => {
                         self.handle_supervisor_event(sup_evt, &mut rt);
+                    }
+                    Some(agent_evt) = agent_evt_rx.recv() => {
+                        self.handle_agent_supervisor_event(agent_evt, &mut rt);
                     }
                     Some(client_evt) = client_evt_rx.recv() => {
                         self.handle_coordinator_event(
@@ -413,10 +465,15 @@ impl DaemonServer {
         for (_, entry) in rt.clients.drain() {
             entry.channel.abort();
         }
-        // 3. Disconnect all active tab supervisors WITHOUT sending `HolderCommand::Shutdown` so
-        //    surviving `pty-holder` sessions continue uninterrupted across same-boot restart.
+        // 3. Disconnect all active tab supervisors WITHOUT sending `Shutdown` so surviving
+        //    `pty-holder` and `acp-holder` sessions continue uninterrupted across same-boot restart.
         for phase in rt.tabs.values() {
             if let TerminalTabPhase::Active(tab) = phase {
+                tab.disconnect_for_restart();
+            }
+        }
+        for phase in rt.agent_tabs.values() {
+            if let AgentTabPhase::Active(tab) = phase {
                 tab.disconnect_for_restart();
             }
         }
@@ -426,8 +483,9 @@ impl DaemonServer {
         rt.rpc_tasks.abort_all();
         rt.ring_refill_tasks.abort_all();
 
-        // 5-6. Drain in-flight CreateTerminalTab / CloseTerminalTab tasks cleanly.
+        // 5-6. Drain in-flight create/close tasks for Terminal and Agent tabs cleanly.
         self.drain_terminal_tabs_on_shutdown(&mut rt).await;
+        self.drain_agent_tabs_on_shutdown(&mut rt).await;
 
         // 7. Drain remaining JoinSets within a bounded deadline, aborting stragglers if needed.
         drain_join_set(&mut rt.git_refresh_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
@@ -438,6 +496,7 @@ impl DaemonServer {
         )
         .await;
         drain_join_set(&mut rt.tab_supervisor_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
+        drain_join_set(&mut rt.agent_supervisor_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut rt.rpc_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut rt.ring_refill_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
         drain_join_set(&mut rt.listener_tasks, SHUTDOWN_TASK_DRAIN_TIMEOUT).await;
@@ -695,6 +754,24 @@ impl DaemonServer {
             RequestDispatch::AsyncCloseTerminalTab { tab_id } => {
                 self.dispatch_close_terminal_tab(client_id, request_id, tab_id, rt);
             },
+            RequestDispatch::AsyncCreateAgentTab {
+                workspace_id,
+                harness,
+            } => {
+                self.dispatch_create_agent_tab(client_id, request_id, workspace_id, harness, rt);
+            },
+            RequestDispatch::GetAgentTabState { tab_id } => {
+                self.dispatch_get_agent_tab_state(client_id, request_id, tab_id, rt);
+            },
+            RequestDispatch::SendAgentPrompt { tab_id, blocks } => {
+                self.dispatch_send_agent_prompt(client_id, request_id, tab_id, blocks, rt);
+            },
+            RequestDispatch::CancelAgentTurn { tab_id } => {
+                self.dispatch_cancel_agent_turn(client_id, request_id, tab_id, rt);
+            },
+            RequestDispatch::AsyncCloseAgentTab { tab_id } => {
+                self.dispatch_close_agent_tab(client_id, request_id, tab_id, rt);
+            },
             RequestDispatch::AsyncReadWorkspaceTree { workspace_id } => {
                 self.dispatch_read_workspace_tree(client_id, request_id, workspace_id, rt);
             },
@@ -891,6 +968,11 @@ fn disconnect_client(rt: &mut CoordinatorRuntime, client_id: ClientId) {
                 tab.detach_client(client_id);
             }
         }
+        for phase in rt.agent_tabs.values_mut() {
+            if let AgentTabPhase::Active(tab) = phase {
+                tab.cancel_client_requests(client_id);
+            }
+        }
     }
 }
 
@@ -964,12 +1046,14 @@ mod tests {
         let (coord_tx, _coord_rx) = mpsc::channel(16);
         let (client_evt_tx, _client_evt_rx) = mpsc::channel(16);
         let (tab_evt_tx, _tab_evt_rx) = mpsc::channel(16);
+        let (agent_evt_tx, _agent_evt_rx) = mpsc::channel(16);
         let (watch_tx, _watch_rx) = mpsc::channel(32);
         let (_shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
         let rt = CoordinatorRuntime::new(
             coord_tx,
             client_evt_tx,
             tab_evt_tx,
+            agent_evt_tx,
             watch_tx.clone(),
             shutdown_rx,
         );

@@ -25,6 +25,7 @@ use {
     std::{
         collections::{HashMap, VecDeque},
         path::{Path, PathBuf},
+        time::Instant,
     },
     tokio::{
         process::Child,
@@ -50,6 +51,13 @@ pub const MAX_PENDING_AGENT_REQUESTS: usize = 64;
 /// Maximum cumulative text bytes across queued in-flight `SendPrompt` requests per open Agent tab
 /// so a paused or slow `acp-holder` cannot cause unbounded daemon memory growth.
 pub const MAX_PENDING_AGENT_PROMPT_BYTES: usize = 1_048_576;
+
+/// Initial backoff before retrying a failed SQLite header write for an Agent tab so a held SQLite
+/// write lock does not pause the coordinator on every subsequent streamed token delta.
+pub const AGENT_DB_SYNC_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Maximum backoff between repeated SQLite header write retries for a dirty Agent tab.
+pub const AGENT_DB_SYNC_MAX_BACKOFF: Duration = Duration::from_secs(15);
 
 const HOLDER_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 const HOLDER_SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -200,6 +208,9 @@ pub struct ActiveAgentTab {
     next_request_id: AcpHolderRequestId,
     pending_requests: HashMap<AcpHolderRequestId, (PendingAgentRequest, usize)>,
     pending_prompt_bytes: usize,
+    db_sync_dirty: bool,
+    next_db_sync_retry_at: Option<Instant>,
+    db_sync_backoff: Duration,
 }
 
 impl ActiveAgentTab {
@@ -231,6 +242,9 @@ impl ActiveAgentTab {
             next_request_id: AcpHolderRequestId::new(1),
             pending_requests: HashMap::new(),
             pending_prompt_bytes: 0,
+            db_sync_dirty: false,
+            next_db_sync_retry_at: None,
+            db_sync_backoff: AGENT_DB_SYNC_INITIAL_BACKOFF,
         }
     }
 
@@ -260,6 +274,9 @@ impl ActiveAgentTab {
             next_request_id: AcpHolderRequestId::new(1),
             pending_requests: HashMap::new(),
             pending_prompt_bytes: 0,
+            db_sync_dirty: false,
+            next_db_sync_retry_at: None,
+            db_sync_backoff: AGENT_DB_SYNC_INITIAL_BACKOFF,
         }
     }
 
@@ -285,6 +302,49 @@ impl ActiveAgentTab {
 
     pub const fn harness_pid(&self) -> Option<u32> {
         self.harness_pid
+    }
+
+    pub const fn is_db_sync_dirty(&self) -> bool {
+        self.db_sync_dirty
+    }
+
+    /// Returns the earliest [`Instant`] at which a deferred dirty SQLite header write should be
+    /// retried, or `None` when the tab's header is already synchronized with SQLite.
+    pub const fn next_db_sync_retry_at(&self) -> Option<Instant> {
+        if self.db_sync_dirty {
+            self.next_db_sync_retry_at
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when this tab has an unpersisted header change AND the retry backoff
+    /// window has elapsed as of `now`.
+    pub fn should_retry_db_sync(&self, now: Instant) -> bool {
+        self.db_sync_dirty
+            && self
+                .next_db_sync_retry_at
+                .is_none_or(|deadline| now >= deadline)
+    }
+
+    /// Records the outcome of an attempted SQLite header write for this Agent tab.
+    ///
+    /// On failure (`dirty == true`), arms or doubles the retry backoff (capped at
+    /// [`AGENT_DB_SYNC_MAX_BACKOFF`]) so subsequent streamed token deltas skip SQLite until the
+    /// cooldown elapses. On success (`dirty == false`), clears the dirty flag and resets backoff.
+    pub fn record_db_sync_outcome(&mut self, dirty: bool, now: Instant) {
+        if dirty {
+            self.db_sync_dirty = true;
+            self.next_db_sync_retry_at = Some(now + self.db_sync_backoff);
+            self.db_sync_backoff = self
+                .db_sync_backoff
+                .saturating_mul(2)
+                .min(AGENT_DB_SYNC_MAX_BACKOFF);
+        } else {
+            self.db_sync_dirty = false;
+            self.next_db_sync_retry_at = None;
+            self.db_sync_backoff = AGENT_DB_SYNC_INITIAL_BACKOFF;
+        }
     }
 
     pub fn acp_session_id(&self) -> Option<&str> {
@@ -1968,5 +2028,60 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn active_agent_tab_db_sync_retry_backoff_spaces_retries_and_resets_on_success() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut tab = ActiveAgentTab::new_disconnected(
+            TabId::from_bytes([0x93; 16]),
+            WorkspaceId::from_bytes([0x94; 16]),
+            HarnessKind::Agy,
+            PathBuf::from("/tmp/dummy.sock"),
+            None,
+            None,
+            tx,
+        );
+        let t0 = Instant::now();
+        assert!(!tab.is_db_sync_dirty());
+        assert!(!tab.should_retry_db_sync(t0));
+
+        // 1st failure -> 1s backoff.
+        tab.record_db_sync_outcome(true, t0);
+        assert!(tab.is_db_sync_dirty());
+        assert!(!tab.should_retry_db_sync(t0 + Duration::from_millis(999)));
+        assert!(tab.should_retry_db_sync(t0 + Duration::from_secs(1)));
+
+        // 2nd failure -> 2s backoff.
+        let t1 = t0 + Duration::from_secs(1);
+        tab.record_db_sync_outcome(true, t1);
+        assert!(!tab.should_retry_db_sync(t1 + Duration::from_millis(1_999)));
+        assert!(tab.should_retry_db_sync(t1 + Duration::from_secs(2)));
+
+        // 3rd, 4th, 5th failures -> 4s, 8s, 15s (capped).
+        let t2 = t1 + Duration::from_secs(2);
+        tab.record_db_sync_outcome(true, t2);
+        assert!(!tab.should_retry_db_sync(t2 + Duration::from_millis(3_999)));
+        assert!(tab.should_retry_db_sync(t2 + Duration::from_secs(4)));
+
+        let t3 = t2 + Duration::from_secs(4);
+        tab.record_db_sync_outcome(true, t3);
+        assert!(!tab.should_retry_db_sync(t3 + Duration::from_millis(7_999)));
+        assert!(tab.should_retry_db_sync(t3 + Duration::from_secs(8)));
+
+        let t4 = t3 + Duration::from_secs(8);
+        tab.record_db_sync_outcome(true, t4);
+        assert!(!tab.should_retry_db_sync(t4 + Duration::from_millis(14_999)));
+        assert!(tab.should_retry_db_sync(t4 + Duration::from_secs(15)));
+
+        // Recovery clears dirty state and resets backoff back to 1s.
+        let t5 = t4 + Duration::from_secs(15);
+        tab.record_db_sync_outcome(false, t5);
+        assert!(!tab.is_db_sync_dirty());
+        assert!(!tab.should_retry_db_sync(t5));
+
+        tab.record_db_sync_outcome(true, t5);
+        assert!(!tab.should_retry_db_sync(t5 + Duration::from_millis(999)));
+        assert!(tab.should_retry_db_sync(t5 + Duration::from_secs(1)));
     }
 }
