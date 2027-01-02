@@ -264,6 +264,20 @@ impl MultiLineTextState {
         self.cursor_byte != old_cursor || self.selection_anchor != old_anchor
     }
 
+    /// Moves the cursor directly to `byte_offset` (clamped safely to a valid UTF-8 character
+    /// boundary in `0..=text.len()`). When `extend_selection` is `true`, preserves or initializes
+    /// the selection anchor so drag-selection and `Shift+Click` extend cleanly; when `false`,
+    /// clears any active selection. Returns `true` if cursor or selection changed.
+    pub fn set_cursor_byte(&mut self, byte_offset: usize, extend_selection: bool) -> bool {
+        let old_cursor = self.cursor_byte;
+        let old_anchor = self.selection_anchor;
+        let clamped = clamp_to_char_boundary(&self.text, byte_offset);
+        self.prepare_selection(extend_selection);
+        self.cursor_byte = clamped;
+        self.normalize_selection();
+        self.cursor_byte != old_cursor || self.selection_anchor != old_anchor
+    }
+
     /// Selects the entire buffer when non-empty (leaving selection empty when buffer is empty).
     pub fn select_all(&mut self) {
         if self.text.is_empty() {
@@ -451,6 +465,14 @@ fn byte_offset_for_char_col(line: &str, col_chars: usize) -> usize {
     line.char_indices()
         .nth(col_chars)
         .map_or(line.len(), |(idx, _)| idx)
+}
+
+fn clamp_to_char_boundary(text: &str, byte_offset: usize) -> usize {
+    let mut index = byte_offset.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 #[cfg(test)]
@@ -648,6 +670,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn set_cursor_byte_clamps_utf8_extends_reverses_and_collapses_selection() {
+        let mut state = MultiLineTextState::new("hi 🦀\n日本語");
+        assert_invariants(&state);
+
+        // Interior byte inside 4-byte emoji '🦀' (bytes 3..7) clamps safely to byte 3.
+        assert!(state.set_cursor_byte(5, false));
+        assert_eq!(state.cursor_byte(), 3);
+        assert_eq!(state.selection_range(), None);
+        assert_invariants(&state);
+
+        // Setting identical offset without selection is a no-op returning false.
+        assert!(!state.set_cursor_byte(3, false));
+
+        // Extend forward across newline into '日' (interior byte 10 clamps to byte 8).
+        assert!(state.set_cursor_byte(10, true));
+        assert_eq!(state.cursor_byte(), 8);
+        assert_eq!(state.selected_text(), Some("🦀\n"));
+        assert_invariants(&state);
+
+        // Reverse drag backward past anchor (3) to byte 0 selects "hi ".
+        assert!(state.set_cursor_byte(0, true));
+        assert_eq!(state.cursor_byte(), 0);
+        assert_eq!(state.selected_text(), Some("hi "));
+        assert_invariants(&state);
+
+        // Dragging back onto anchor collapses selection cleanly to None.
+        assert!(state.set_cursor_byte(3, true));
+        assert_eq!(state.cursor_byte(), 3);
+        assert_eq!(state.selection_range(), None);
+        assert_invariants(&state);
+
+        // Extend to past-EOF clamps to text.len(), then plain click clears selection.
+        assert!(state.set_cursor_byte(999, true));
+        assert_eq!(state.cursor_byte(), state.text().len());
+        assert_eq!(state.selected_text(), Some("🦀\n日本語"));
+        assert!(state.set_cursor_byte(state.text().len(), false));
+        assert_eq!(state.selection_range(), None);
+        assert_invariants(&state);
+    }
+
     #[derive(Clone, Debug)]
     enum EditOp {
         Insert(String),
@@ -660,6 +723,7 @@ mod tests {
         Down(bool),
         Home(bool),
         End(bool),
+        SetCursor(usize, bool),
         SelectAll,
         ClearSelection,
         Cut,
@@ -678,6 +742,7 @@ mod tests {
             any::<bool>().prop_map(EditOp::Down),
             any::<bool>().prop_map(EditOp::Home),
             any::<bool>().prop_map(EditOp::End),
+            (0usize..48, any::<bool>()).prop_map(|(pos, ext)| EditOp::SetCursor(pos, ext)),
             Just(EditOp::SelectAll),
             Just(EditOp::ClearSelection),
             Just(EditOp::Cut),
@@ -706,6 +771,7 @@ mod tests {
                     EditOp::Down(ext) => { let _ = state.move_down(ext); },
                     EditOp::Home(ext) => { let _ = state.move_line_start(ext); },
                     EditOp::End(ext) => { let _ = state.move_line_end(ext); },
+                    EditOp::SetCursor(pos, ext) => { let _ = state.set_cursor_byte(pos, ext); },
                     EditOp::SelectAll => state.select_all(),
                     EditOp::ClearSelection => state.clear_selection(),
                     EditOp::Cut => {

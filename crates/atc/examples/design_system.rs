@@ -12,19 +12,20 @@
 
 use {
     atc::{
+        app::MultiLineTextState,
         components::{
             ActivityStatusIndicator, AgentRow, AgentSortOrder, AtcAssetSource, Banner, BannerKind,
-            BannerSlot, Button, ButtonTone, CodeTag, ColorToken, ConfirmationModal, DirectoryMode,
-            DropdownMenu, FontRole, HostOptionRow, HostOptionState, IconButton, IconName,
-            InputField, InputFieldState, LayoutMetric, ModalTone, ModeToggler, PathSuggestionKind,
-            PathSuggestionRow, Pill, RadioCard, Radius, SelectTrigger, SelectTriggerState,
-            SortButton, Space, SplitMode, SplitToggle, Stroke, Tab, TabKind, TextInputState, Theme,
-            TypeScale, TypeWeight, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow,
-            WorkspaceRowState, WorkspaceSortOrder, render_icon,
+            BannerSlot, Button, ButtonTone, ChatComposer, CodeTag, ColorToken, ConfirmationModal,
+            DirectoryMode, DropdownMenu, FontRole, HostOptionRow, HostOptionState, IconButton,
+            IconName, InputField, InputFieldState, LayoutMetric, ModalTone, ModeToggler,
+            PathSuggestionKind, PathSuggestionRow, Pill, RadioCard, Radius, SelectTrigger,
+            SelectTriggerState, SortButton, Space, SplitMode, SplitToggle, Stroke, Tab, TabKind,
+            TextInputState, Theme, ToolCallRow, TypeScale, TypeWeight, WorkspaceCloseState,
+            WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState, WorkspaceSortOrder, render_icon,
         },
         config::ThemeName,
     },
-    atc_protocol::{ActivityStatus, HarnessKind},
+    atc_protocol::{ActivityStatus, HarnessKind, ToolCallStatus},
     gpui::{
         App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
         KeyDownEvent, MouseDownEvent, ParentElement, Render, SharedString,
@@ -64,6 +65,7 @@ struct DesignSystemGallery {
     highlighted_path: usize,
     banner_slot: BannerSlot,
     modal_open: bool,
+    tool_call_expanded: bool,
     last_action: SharedString,
 }
 
@@ -89,6 +91,7 @@ impl DesignSystemGallery {
             highlighted_path: 0,
             banner_slot: BannerSlot::new(),
             modal_open: false,
+            tool_call_expanded: true,
             last_action: SharedString::new_static("Ready — click any control to test interaction"),
         }
     }
@@ -1173,6 +1176,88 @@ impl DesignSystemGallery {
         .child(static_previews)
         .child(triggers)
     }
+
+    fn render_agent_components(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty_draft = MultiLineTextState::default();
+        let ready_draft = MultiLineTextState::new(
+            "Inspect `crates/atc/src/agent/markdown.rs`\nand verify GFM table alignment.",
+        );
+
+        let tool_rows = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(Space::Space2.px())
+            .child(
+                ToolCallRow::new(
+                    "gallery-tool-read",
+                    "Read crates/atc/src/agent/markdown.rs",
+                    ToolCallStatus::Completed,
+                )
+                .detail(Some(
+                    "pub fn parse_markdown(input: &str) -> MarkdownDocument {\n    ...\n}\n",
+                ))
+                .expanded(self.tool_call_expanded)
+                .on_toggle(cx.listener(|this, _e, _w, cx| {
+                    this.tool_call_expanded = !this.tool_call_expanded;
+                    this.last_action = SharedString::new_static("Toggled ToolCallRow expansion");
+                    cx.notify();
+                })),
+            )
+            .child(ToolCallRow::new(
+                "gallery-tool-running",
+                "Run cargo test -p atc",
+                ToolCallStatus::InProgress,
+            ))
+            .child(ToolCallRow::new(
+                "gallery-tool-failed",
+                "Edit crates/atc/src/missing.rs",
+                ToolCallStatus::Failed,
+            ));
+
+        let composers = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(Space::Space3.px())
+            .child(ChatComposer::new(
+                "gallery-composer-idle-empty",
+                HarnessKind::Agy,
+                ActivityStatus::Idle,
+                &empty_draft,
+            ))
+            .child(
+                ChatComposer::new(
+                    "gallery-composer-idle-ready",
+                    HarnessKind::Opencode,
+                    ActivityStatus::Done,
+                    &ready_draft,
+                )
+                .focused(true)
+                .on_send(cx.listener(|this, _e, _w, cx| {
+                    this.push_banner(BannerKind::Info, "Send clicked in gallery preview", cx);
+                })),
+            )
+            .child(
+                ChatComposer::new(
+                    "gallery-composer-working",
+                    HarnessKind::Agy,
+                    ActivityStatus::Working,
+                    &empty_draft,
+                )
+                .on_cancel(cx.listener(|this, _e, _w, cx| {
+                    this.push_banner(BannerKind::Info, "Stop clicked in gallery preview", cx);
+                })),
+            );
+
+        Self::section_card(
+            theme,
+            "8. Agent Timeline Primitives (ToolCallRow & ChatComposer)",
+            "UI/ToolCallRow (Completed, InProgress, Failed + expandable numbered output) and UI/ChatComposer (IdleEmpty, IdleReady, Working)",
+        )
+        .child(tool_rows)
+        .child(composers)
+    }
 }
 
 impl Render for DesignSystemGallery {
@@ -1201,7 +1286,8 @@ impl Render for DesignSystemGallery {
                     .child(self.render_tabs(&theme, cx))
                     .child(self.render_sidebar_rows(&theme, cx))
                     .child(self.render_inputs_and_menus(window, &theme, cx))
-                    .child(self.render_banners_and_modal(&theme, cx)),
+                    .child(self.render_banners_and_modal(&theme, cx))
+                    .child(self.render_agent_components(&theme, cx)),
             );
 
         let mut root = div()

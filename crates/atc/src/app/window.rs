@@ -3,16 +3,18 @@
 //! structural Phase 7 Code & Diff placeholders, workspace context menu, and single-slot passive
 //! notification banner.
 
+mod agent;
 mod modals;
 mod terminal;
 
 use {
     crate::{
+        agent::AgentTabStore,
         app::{AppState, AppUpdateEffects, OverlayState, TabKey, WorkspaceKey},
-        bridge::{BridgeCallError, BridgeChannels, BridgeHandle},
+        bridge::{BridgeCallError, BridgeChannels, BridgeHandle, BridgeUpdate},
         components::{
-            AgentRow, Banner, BannerKind, ColorToken, DROPDOWN_OVERLAY_PRIORITY, DirectoryMode,
-            FontRole, IconButton, LayoutMetric, ModeToggler, Pill, Radius, SidebarTopBar,
+            AgentRow, Banner, BannerKind, ColorToken, ComposerHitMap, DROPDOWN_OVERLAY_PRIORITY,
+            DirectoryMode, FontRole, IconButton, LayoutMetric, ModeToggler, SidebarTopBar,
             SortButton, Space, SplitMode, Stroke, Tab, TabKind, TabStripOverflowFade, Theme,
             TypeScale, TypeWeight, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow,
             WorkspaceRowState, clamp_popover_origin, client_window_resize_handles,
@@ -25,16 +27,30 @@ use {
         },
     },
     atc_protocol::{
-        ActivityStatus, MachineName, RequestOp, TabDetails, TabRecord, WorkspaceGitSummary,
+        ActivityStatus, DaemonEvent, MachineName, RequestOp, TabDetails, TabRecord,
+        WorkspaceGitSummary,
     },
     gpui::{
         Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
         MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString,
         StatefulInteractiveElement, Styled, Task, Window, WindowControlArea, deferred, div,
     },
-    std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Instant},
+    std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+        rc::Rc,
+        time::Instant,
+    },
 };
 pub use {
+    agent::{
+        AgentTextSelection, BlockHitTarget, OrderedBlockSelection, RenderedTextBlock,
+        TextBlockRect, TextBlockSpan, build_plain_text_runs, build_styled_runs_from_markdown_spans,
+        compute_block_highlight_ranges, extract_selected_blocks_text, extract_selected_slice,
+        format_fresh_agent_placeholder, format_thought_preview, hit_test_blocks_for_point,
+        is_agent_copy_shortcut, resolve_empty_timeline_placeholder,
+        resolve_ordered_block_selection, resolve_sticky_bottom_after_scroll,
+    },
     modals::{
         DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, HostDropdownKeyOutcome, PendingSelection,
         advance_machine_session_epochs, apply_match_response_if_current,
@@ -134,28 +150,38 @@ pub(super) fn styled_text<E: Styled>(
         .font_weight(weight.font_weight())
 }
 
+/// Active session tab kind used to coordinate deferred focus handoffs across asynchronous state
+/// updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveSessionTab {
+    Terminal(TabKey),
+    Agent(TabKey),
+}
+
 /// Deferred focus target applied on the next render frame when an asynchronous bridge update
 /// changes the active tab without direct `&mut Window` access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingWindowFocus {
     Terminal,
+    AgentComposer,
     Root,
 }
 
-/// Determines whether an asynchronous state update that changed the active Terminal tab should
-/// schedule a deferred focus handoff to the terminal surface or back to the window root.
+/// Determines whether an asynchronous state update that changed the active session tab should
+/// schedule a deferred focus handoff to the terminal surface, the Agent chat composer, or back
+/// to the window root.
 pub fn resolve_focus_transition_after_state_update(
-    prev_active_terminal: Option<&TabKey>,
-    next_active_terminal: Option<&TabKey>,
+    prev_active: Option<&ActiveSessionTab>,
+    next_active: Option<&ActiveSessionTab>,
     has_overlay: bool,
 ) -> Option<PendingWindowFocus> {
-    if has_overlay || prev_active_terminal == next_active_terminal {
+    if has_overlay || prev_active == next_active {
         return None;
     }
-    Some(if next_active_terminal.is_some() {
-        PendingWindowFocus::Terminal
-    } else {
-        PendingWindowFocus::Root
+    Some(match next_active {
+        Some(ActiveSessionTab::Terminal(_)) => PendingWindowFocus::Terminal,
+        Some(ActiveSessionTab::Agent(_)) => PendingWindowFocus::AgentComposer,
+        None => PendingWindowFocus::Root,
     })
 }
 
@@ -166,7 +192,9 @@ pub struct AtcWindow {
     focus_handle: FocusHandle,
     path_input_focus: FocusHandle,
     terminal_focus: FocusHandle,
+    composer_focus: FocusHandle,
     path_list_scroll: ScrollHandle,
+    agent_timeline_scroll: ScrollHandle,
     directory_mode: DirectoryMode,
     overlay_generation: u64,
     match_debounce_task: Option<Task<()>>,
@@ -182,6 +210,13 @@ pub struct AtcWindow {
     terminal_scroll: TerminalScrollAccumulator,
     pending_terminal_inputs: BTreeMap<TabKey, TerminalInputQueue>,
     terminal_input_tasks: BTreeMap<TabKey, Task<()>>,
+    agents: AgentTabStore,
+    last_active_agent_tab: Option<TabKey>,
+    agent_text_blocks: Rc<RefCell<Vec<RenderedTextBlock>>>,
+    agent_selection: Option<AgentTextSelection>,
+    agent_selecting: bool,
+    composer_hit_map: ComposerHitMap,
+    composer_selecting: Option<TabKey>,
     _bridge_updates_task: Task<()>,
     _terminal_output_task: Task<()>,
 }
@@ -200,6 +235,7 @@ impl AtcWindow {
         let focus_handle = cx.focus_handle();
         let path_input_focus = cx.focus_handle();
         let terminal_focus = cx.focus_handle();
+        let composer_focus = cx.focus_handle();
 
         let bridge_for_updates = bridge.clone();
         let bridge_updates_task = cx.spawn(async move |this, cx| {
@@ -208,14 +244,34 @@ impl AtcWindow {
                 let needs_resync = match this.update(cx, |window_state, cx| {
                     let had_overlay = window_state.state.overlay().is_some();
                     let prev_modal_host = window_state.new_workspace_modal_host();
-                    let prev_active_terminal = window_state.active_terminal_tab_key();
+                    let prev_active_session = window_state.active_session_tab();
+                    let is_fresh_envelope = envelope.seq > window_state.state.applied_update_seq();
                     let effects = window_state
                         .state
                         .apply_bridge_update(&envelope, Instant::now());
+                    if is_fresh_envelope {
+                        match &envelope.update {
+                            BridgeUpdate::SnapshotResynced { machine, .. } => {
+                                window_state.agents.invalidate_machine(machine);
+                            },
+                            BridgeUpdate::DaemonEventApplied {
+                                machine,
+                                seq,
+                                event: DaemonEvent::AgentUpdated { tab_id, update, .. },
+                            } if !effects.needs_snapshot_resync => {
+                                let tab_key = TabKey {
+                                    machine: machine.clone(),
+                                    tab_id: *tab_id,
+                                };
+                                window_state.handle_agent_updated_event(&tab_key, *seq, update);
+                            },
+                            _ => {},
+                        }
+                    }
                     window_state.handle_state_effects(
                         had_overlay,
                         prev_modal_host,
-                        prev_active_terminal,
+                        prev_active_session,
                         &effects,
                         cx,
                     );
@@ -233,13 +289,12 @@ impl AtcWindow {
                                 match this.update(cx, |window_state, cx| {
                                     let had_overlay = window_state.state.overlay().is_some();
                                     let prev_modal_host = window_state.new_workspace_modal_host();
-                                    let prev_active_terminal =
-                                        window_state.active_terminal_tab_key();
+                                    let prev_active_session = window_state.active_session_tab();
                                     let effects = window_state.state.apply_view_snapshot(&view);
                                     window_state.handle_state_effects(
                                         had_overlay,
                                         prev_modal_host,
-                                        prev_active_terminal,
+                                        prev_active_session,
                                         &effects,
                                         cx,
                                     );
@@ -342,7 +397,9 @@ impl AtcWindow {
             focus_handle,
             path_input_focus,
             terminal_focus,
+            composer_focus,
             path_list_scroll: ScrollHandle::new(),
+            agent_timeline_scroll: ScrollHandle::new(),
             directory_mode: DirectoryMode::Code,
             overlay_generation: 0,
             match_debounce_task: None,
@@ -358,6 +415,13 @@ impl AtcWindow {
             terminal_scroll: TerminalScrollAccumulator::new(),
             pending_terminal_inputs: BTreeMap::new(),
             terminal_input_tasks: BTreeMap::new(),
+            agents: AgentTabStore::new(),
+            last_active_agent_tab: None,
+            agent_text_blocks: Rc::new(RefCell::new(Vec::new())),
+            agent_selection: None,
+            agent_selecting: false,
+            composer_hit_map: ComposerHitMap::new(),
+            composer_selecting: None,
             _bridge_updates_task: bridge_updates_task,
             _terminal_output_task: terminal_output_task,
         }
@@ -385,18 +449,27 @@ impl AtcWindow {
         &mut self,
         had_overlay: bool,
         prev_modal_host: Option<MachineName>,
-        prev_active_terminal: Option<TabKey>,
+        prev_active_session: Option<ActiveSessionTab>,
         effects: &AppUpdateEffects,
         cx: &mut Context<Self>,
     ) {
         advance_machine_session_epochs(&mut self.machine_session_epochs, effects);
         self.terminals.reconcile_effects(effects, &self.state);
+        self.agents.reconcile_effects(effects, &self.state);
         self.purge_terminal_inputs(effects);
         let _ = self
             .pending_selection
             .reconcile_after_effects(&mut self.state, effects);
 
-        let next_active_terminal = self.active_terminal_tab_key();
+        let prev_active_terminal = match &prev_active_session {
+            Some(ActiveSessionTab::Terminal(key)) => Some(key.clone()),
+            _ => None,
+        };
+        let next_active_session = self.active_session_tab();
+        let next_active_terminal = match &next_active_session {
+            Some(ActiveSessionTab::Terminal(key)) => Some(key.clone()),
+            _ => None,
+        };
         if self.terminal_selecting != next_active_terminal {
             self.terminal_selecting = None;
         }
@@ -405,10 +478,12 @@ impl AtcWindow {
                 .retain(|(key, _)| Some(key) == next_active_terminal.as_ref());
             self.terminal_scroll.reset();
         }
+        self.sync_active_agent_view_state();
         self.ensure_active_terminal_attached(false, cx);
+        self.ensure_active_agent_loaded(false, cx);
         if let Some(target) = resolve_focus_transition_after_state_update(
-            prev_active_terminal.as_ref(),
-            next_active_terminal.as_ref(),
+            prev_active_session.as_ref(),
+            next_active_session.as_ref(),
             self.state.overlay().is_some(),
         ) {
             self.pending_focus = Some(target);
@@ -896,88 +971,14 @@ impl AtcWindow {
                 .into_any_element();
         };
 
-        if matches!(active_tab.details, TabDetails::Terminal) {
-            return self
+        match &active_tab.details {
+            TabDetails::Terminal => self
                 .render_terminal_surface(theme, selected_ws, active_tab, window, cx)
-                .into_any_element();
+                .into_any_element(),
+            TabDetails::Agent(_) => self
+                .render_agent_surface(theme, selected_ws, active_tab, window, cx)
+                .into_any_element(),
         }
-
-        let workspace_label = self
-            .state
-            .machine(&selected_ws.machine)
-            .and_then(|replica| replica.snapshot())
-            .and_then(|snapshot| {
-                snapshot
-                    .workspaces
-                    .iter()
-                    .find(|ws| ws.workspace_id == selected_ws.workspace_id)
-            })
-            .map_or_else(|| "~".to_owned(), |ws| ws.sub_path.to_tilde_string());
-
-        // TODO(PR 6.7): Replace this Agent session placeholder with the live ACP chat timeline view.
-        let harness_pill = match &active_tab.details {
-            TabDetails::Agent(meta) => Some(Pill::harness(meta.harness)),
-            TabDetails::Terminal => None,
-        };
-        let kind_label = "Agent";
-        let detail_note = "ACP chat timeline — coming in PR 6.7";
-
-        let mut header_badges = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(Space::Space2.px())
-            .child(Pill::machine(selected_ws.machine.as_str()))
-            .child(Pill::workspace(&workspace_label));
-        if let Some(pill) = harness_pill {
-            header_badges = header_badges.child(pill);
-        }
-
-        div()
-            .flex_1()
-            .w_full()
-            .min_h(Space::Zero.px())
-            .bg(theme.color(ColorToken::Canvas))
-            .p(Space::Space6.px())
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .p(Space::Space4.px())
-                    .gap(Space::Space2.px())
-                    .rounded(Radius::Default.px())
-                    .border(Stroke::Thin.px())
-                    .border_color(theme.color(ColorToken::Border))
-                    .bg(theme.color(ColorToken::Surface))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(header_badges)
-                    .child(
-                        styled_text(
-                            div(),
-                            theme,
-                            FontRole::Ui,
-                            TypeScale::Lg,
-                            TypeWeight::Medium,
-                        )
-                        .text_color(theme.color(ColorToken::Ink))
-                        .child(format!("{kind_label}: {}", active_tab.title)),
-                    )
-                    .child(
-                        styled_text(
-                            div(),
-                            theme,
-                            FontRole::Ui,
-                            TypeScale::Sm,
-                            TypeWeight::Regular,
-                        )
-                        .text_color(theme.color(ColorToken::InkSubtle))
-                        .child(detail_note),
-                    ),
-            )
-            .into_any_element()
     }
 
     fn render_main_area(
@@ -1220,7 +1221,10 @@ impl Render for AtcWindow {
                 PendingWindowFocus::Terminal if self.active_terminal_tab_key().is_some() => {
                     window.focus(&self.terminal_focus, cx);
                 },
-                PendingWindowFocus::Root if self.active_terminal_tab_key().is_none() => {
+                PendingWindowFocus::AgentComposer if self.active_agent_tab_key().is_some() => {
+                    window.focus(&self.composer_focus, cx);
+                },
+                PendingWindowFocus::Root if self.active_session_tab().is_none() => {
                     window.focus(&self.focus_handle, cx);
                 },
                 _ => {},
@@ -1234,7 +1238,10 @@ impl Render for AtcWindow {
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.handle_window_modal_key_down(event, window, cx) {
+                if this.handle_window_modal_key_down(event, window, cx)
+                    || (this.state.overlay().is_none()
+                        && this.handle_agent_root_copy_shortcut(event, cx))
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -1456,39 +1463,71 @@ mod tests {
     }
 
     #[test]
-    fn focus_transition_after_state_update_handles_startup_switches_leave_unchanged_and_overlays()
+    fn focus_transition_after_state_update_handles_terminal_agent_root_unchanged_and_overlays()
     -> Result<(), atc_protocol::ProtocolError> {
         let host = MachineName::try_new("host-a")?;
-        let tab_a = TabKey {
+        let term_a = ActiveSessionTab::Terminal(TabKey {
             machine: host.clone(),
             tab_id: TabId::from_bytes([1; 16]),
-        };
-        let tab_b = TabKey {
-            machine: host,
+        });
+        let term_b = ActiveSessionTab::Terminal(TabKey {
+            machine: host.clone(),
             tab_id: TabId::from_bytes([2; 16]),
-        };
+        });
+        let agent_a = ActiveSessionTab::Agent(TabKey {
+            machine: host.clone(),
+            tab_id: TabId::from_bytes([3; 16]),
+        });
+        let agent_b = ActiveSessionTab::Agent(TabKey {
+            machine: host,
+            tab_id: TabId::from_bytes([4; 16]),
+        });
 
-        // Startup / initial online snapshot selecting a Terminal tab moves focus to Terminal.
+        // Startup / initial online snapshot selecting a Terminal or Agent tab.
         assert_eq!(
-            resolve_focus_transition_after_state_update(None, Some(&tab_a), false),
+            resolve_focus_transition_after_state_update(None, Some(&term_a), false),
+            Some(PendingWindowFocus::Terminal)
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(None, Some(&agent_a), false),
+            Some(PendingWindowFocus::AgentComposer)
+        );
+
+        // Switching across tabs of the same or different kinds.
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&term_a), Some(&term_b), false),
+            Some(PendingWindowFocus::Terminal)
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&term_a), Some(&agent_a), false),
+            Some(PendingWindowFocus::AgentComposer)
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&agent_a), Some(&agent_b), false),
+            Some(PendingWindowFocus::AgentComposer)
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&agent_a), Some(&term_a), false),
             Some(PendingWindowFocus::Terminal)
         );
 
-        // Switching to a different Terminal tab ensures Terminal focus.
+        // Leaving an active tab for an empty workspace restores Root focus.
         assert_eq!(
-            resolve_focus_transition_after_state_update(Some(&tab_a), Some(&tab_b), false),
-            Some(PendingWindowFocus::Terminal)
+            resolve_focus_transition_after_state_update(Some(&term_a), None, false),
+            Some(PendingWindowFocus::Root)
         );
-
-        // Leaving a Terminal tab (e.g. closed or switched to Agent/empty) restores Root focus.
         assert_eq!(
-            resolve_focus_transition_after_state_update(Some(&tab_a), None, false),
+            resolve_focus_transition_after_state_update(Some(&agent_a), None, false),
             Some(PendingWindowFocus::Root)
         );
 
-        // Unchanged active terminal state does not schedule redundant focus changes.
+        // Unchanged active session state does not schedule redundant focus changes.
         assert_eq!(
-            resolve_focus_transition_after_state_update(Some(&tab_a), Some(&tab_a), false),
+            resolve_focus_transition_after_state_update(Some(&term_a), Some(&term_a), false),
+            None
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&agent_a), Some(&agent_a), false),
             None
         );
         assert_eq!(
@@ -1498,15 +1537,19 @@ mod tests {
 
         // Open overlays suppress focus hijacking for all transitions.
         assert_eq!(
-            resolve_focus_transition_after_state_update(None, Some(&tab_a), true),
+            resolve_focus_transition_after_state_update(None, Some(&term_a), true),
             None
         );
         assert_eq!(
-            resolve_focus_transition_after_state_update(Some(&tab_a), Some(&tab_b), true),
+            resolve_focus_transition_after_state_update(None, Some(&agent_a), true),
             None
         );
         assert_eq!(
-            resolve_focus_transition_after_state_update(Some(&tab_a), None, true),
+            resolve_focus_transition_after_state_update(Some(&term_a), Some(&agent_a), true),
+            None
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&agent_a), None, true),
             None
         );
         Ok(())
