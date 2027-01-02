@@ -3,17 +3,24 @@
 //! structural Phase 7 Code & Diff placeholders, workspace context menu, and single-slot passive
 //! notification banner.
 
+mod modals;
+
+pub use modals::{
+    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, PendingSelection, cycle_new_tab_option,
+    format_workspace_path_error, new_tab_option_visual, purge_terminal_generations,
+    resolve_host_trigger_state, resolve_new_workspace_input_state,
+};
 use {
     crate::{
-        app::{AppState, OverlayState, WorkspaceKey},
-        bridge::{BridgeCallError, BridgeChannels, BridgeHandle},
+        app::{AppState, AppUpdateEffects, OverlayState, TabKey, WorkspaceKey},
+        bridge::{BridgeCallError, BridgeChannels, BridgeHandle, TerminalAttachmentGeneration},
         components::{
-            AgentRow, Banner, BannerKind, Button, ButtonTone, ColorToken,
-            DROPDOWN_OVERLAY_PRIORITY, DirectoryMode, Elevation, FontRole, IconButton,
-            LayoutMetric, ModeToggler, Pill, Radius, SidebarTopBar, SortButton, Space, SplitMode,
-            Stroke, Tab, TabKind, TabStripOverflowFade, Theme, TypeScale, TypeWeight,
-            WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
-            clamp_popover_origin, client_window_resize_handles, handle_titlebar_mouse_down,
+            AgentRow, Banner, BannerKind, ColorToken, DROPDOWN_OVERLAY_PRIORITY, DirectoryMode,
+            FontRole, IconButton, LayoutMetric, ModeToggler, Pill, Radius, SidebarTopBar,
+            SortButton, Space, SplitMode, Stroke, Tab, TabKind, TabStripOverflowFade, Theme,
+            TypeScale, TypeWeight, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow,
+            WorkspaceRowState, clamp_popover_origin, client_window_resize_handles,
+            handle_titlebar_mouse_down,
         },
         config::MachineConfig,
     },
@@ -25,17 +32,17 @@ use {
         MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
         Task, Window, WindowControlArea, deferred, div,
     },
-    std::time::Instant,
+    std::{collections::BTreeMap, time::Instant},
 };
 
 /// Maximum consecutive inline snapshot-resync attempts for a single lag/mismatch trigger.
 const MAX_INLINE_RESYNC_ATTEMPTS: usize = 3;
 
-/// GPUI deferred overlay priority for the floating passive notification [`Banner`].
-const BANNER_OVERLAY_PRIORITY: usize = 2;
-
 /// GPUI deferred overlay priority for modal dialogs over the backdrop scrim.
-const MODAL_OVERLAY_PRIORITY: usize = 3;
+const MODAL_OVERLAY_PRIORITY: usize = 1;
+
+/// GPUI deferred overlay priority for the floating passive notification [`Banner`].
+const BANNER_OVERLAY_PRIORITY: usize = 3;
 
 /// Resolves the Git branch subtitle rendered on [`WorkspaceRow`].
 ///
@@ -100,7 +107,7 @@ pub fn format_rpc_error_banner(action: &str, err: &BridgeCallError) -> String {
 }
 
 /// Applies ATC's sealed typography role, scale, and weight to a GPUI [`Styled`] container.
-fn styled_text<E: Styled>(
+pub(super) fn styled_text<E: Styled>(
     element: E,
     theme: &Theme,
     role: FontRole,
@@ -119,7 +126,12 @@ pub struct AtcWindow {
     state: AppState,
     bridge: BridgeHandle,
     focus_handle: FocusHandle,
+    path_input_focus: FocusHandle,
     directory_mode: DirectoryMode,
+    match_debounce_task: Option<Task<()>>,
+    suppress_next_scrim_click: bool,
+    pending_selection: PendingSelection,
+    attached_terminal_generations: BTreeMap<TabKey, TerminalAttachmentGeneration>,
     _bridge_updates_task: Task<()>,
     // TODO(PR 6.5): Replace this drain task with live `alacritty_terminal` GPU cell feeding.
     _terminal_output_drain_task: Task<()>,
@@ -137,15 +149,18 @@ impl AtcWindow {
     ) -> Self {
         let state = AppState::from_machines(machines);
         let focus_handle = cx.focus_handle();
+        let path_input_focus = cx.focus_handle();
 
         let bridge_for_updates = bridge.clone();
         let bridge_updates_task = cx.spawn(async move |this, cx| {
             let mut updates_rx = channels.updates;
             while let Some(envelope) = updates_rx.recv().await {
                 let needs_resync = match this.update(cx, |window_state, cx| {
+                    let prev_modal_host = window_state.new_workspace_modal_host();
                     let effects = window_state
                         .state
                         .apply_bridge_update(&envelope, Instant::now());
+                    window_state.handle_state_effects(prev_modal_host, &effects, cx);
                     cx.notify();
                     effects.needs_snapshot_resync
                 }) {
@@ -158,7 +173,13 @@ impl AtcWindow {
                         match bridge_for_updates.snapshot_view().await {
                             Ok(view) => {
                                 match this.update(cx, |window_state, cx| {
+                                    let prev_modal_host = window_state.new_workspace_modal_host();
                                     let effects = window_state.state.apply_view_snapshot(&view);
+                                    window_state.handle_state_effects(
+                                        prev_modal_host,
+                                        &effects,
+                                        cx,
+                                    );
                                     cx.notify();
                                     effects.needs_snapshot_resync
                                 }) {
@@ -203,9 +224,48 @@ impl AtcWindow {
             state,
             bridge,
             focus_handle,
+            path_input_focus,
             directory_mode: DirectoryMode::Code,
+            match_debounce_task: None,
+            suppress_next_scrim_click: false,
+            pending_selection: PendingSelection::None,
+            attached_terminal_generations: BTreeMap::new(),
             _bridge_updates_task: bridge_updates_task,
             _terminal_output_drain_task: terminal_output_drain_task,
+        }
+    }
+
+    fn new_workspace_modal_host(&self) -> Option<MachineName> {
+        match self.state.overlay() {
+            Some(OverlayState::NewWorkspace(modal)) => modal.selected_host().cloned(),
+            _ => None,
+        }
+    }
+
+    fn handle_state_effects(
+        &mut self,
+        prev_modal_host: Option<MachineName>,
+        effects: &AppUpdateEffects,
+        cx: &mut Context<Self>,
+    ) {
+        purge_terminal_generations(
+            &mut self.attached_terminal_generations,
+            &self.state,
+            effects,
+            &self.pending_selection,
+        );
+        let _ = self
+            .pending_selection
+            .reconcile_after_effects(&mut self.state, effects);
+
+        let next_modal_host = self.new_workspace_modal_host();
+        if next_modal_host.is_some() && next_modal_host != prev_modal_host {
+            self.match_debounce_task = None;
+            self.dispatch_match_workspace_paths(cx);
+        }
+        if self.state.overlay().is_none() {
+            self.match_debounce_task = None;
+            self.suppress_next_scrim_click = false;
         }
     }
 
@@ -335,9 +395,8 @@ impl AtcWindow {
                     )
                     .child(
                         IconButton::plus("spaces-new-workspace").on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.state.open_new_workspace_modal();
-                                cx.notify();
+                            |this, _event, window, cx| {
+                                this.open_new_workspace_modal(window, cx);
                             },
                         )),
                     ),
@@ -382,6 +441,7 @@ impl AtcWindow {
                     WorkspaceRowState::Default
                 })
                 .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.pending_selection.clear();
                     this.state.select_workspace(ws_for_click.clone());
                     cx.notify();
                 }))
@@ -501,6 +561,7 @@ impl AtcWindow {
                     .status(meta.status)
                     .selected(selected)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.pending_selection.clear();
                         this.state.focus_agent(&machine_for_click, tab_id);
                         cx.notify();
                     })),
@@ -566,6 +627,7 @@ impl AtcWindow {
             let tab_el = Tab::new(id_prefix, kind, tab.title.clone())
                 .selected(is_selected)
                 .on_select(cx.listener(move |this, _event, _window, cx| {
+                    this.pending_selection.clear();
                     this.state.select_tab(ws_for_select.clone(), tab_id);
                     cx.notify();
                 }))
@@ -602,9 +664,8 @@ impl AtcWindow {
                 cx.stop_propagation();
             })
             .child(IconButton::plus("tab-strip-new-tab").on_click(cx.listener(
-                move |this, _event, _window, cx| {
-                    this.state.open_new_tab_modal(ws_for_new_tab.clone());
-                    cx.notify();
+                move |this, _event, window, cx| {
+                    this.open_new_tab_modal(ws_for_new_tab.clone(), window, cx);
                 },
             )));
 
@@ -955,98 +1016,6 @@ impl AtcWindow {
             },
         }
     }
-
-    fn render_placeholder_modal(
-        &self,
-        theme: &Theme,
-        id_prefix: &'static str,
-        title: &'static str,
-        body: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let header = div()
-            .w_full()
-            .h(LayoutMetric::ControlH.px())
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                styled_text(
-                    div(),
-                    theme,
-                    FontRole::Ui,
-                    TypeScale::Lg,
-                    TypeWeight::Medium,
-                )
-                .text_color(theme.color(ColorToken::Ink))
-                .child(title),
-            )
-            .child(
-                IconButton::close(SharedString::from(format!("{id_prefix}-close"))).on_click(
-                    cx.listener(|this, _event, _window, cx| {
-                        this.state.close_overlay();
-                        cx.notify();
-                    }),
-                ),
-            );
-
-        let card = div()
-            .id(SharedString::from(format!("{id_prefix}-card")))
-            .w(LayoutMetric::ConfirmModalW.px())
-            .p(Space::Space4.px())
-            .gap(Space::Space4.px())
-            .rounded(Radius::Default.px())
-            .border(Stroke::Thin.px())
-            .border_color(theme.color(ColorToken::Border))
-            .bg(theme.color(ColorToken::SurfaceRaised))
-            .shadow(theme.elevation(Elevation::Floating))
-            .flex()
-            .flex_col()
-            .on_click(|_event, _window, cx| {
-                cx.stop_propagation();
-            })
-            .child(header)
-            .child(
-                styled_text(
-                    div(),
-                    theme,
-                    FontRole::Ui,
-                    TypeScale::Md,
-                    TypeWeight::Regular,
-                )
-                .line_height(TypeScale::Md.relaxed_line_height())
-                .text_color(theme.color(ColorToken::InkMuted))
-                .child(body),
-            )
-            .child(
-                div().w_full().flex().flex_row().justify_end().child(
-                    Button::new(SharedString::from(format!("{id_prefix}-dismiss")), "Close")
-                        .tone(ButtonTone::Secondary)
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.state.close_overlay();
-                            cx.notify();
-                        })),
-                ),
-            );
-
-        let scrim = div()
-            .id(SharedString::from(format!("{id_prefix}-scrim")))
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(theme.scrim_backdrop())
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.state.close_overlay();
-                cx.notify();
-            }))
-            .child(card);
-
-        deferred(scrim).with_priority(MODAL_OVERLAY_PRIORITY)
-    }
 }
 
 impl Render for AtcWindow {
@@ -1058,10 +1027,9 @@ impl Render for AtcWindow {
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if event.keystroke.key == "escape" && this.state.dismiss_topmost_overlay() {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_window_modal_key_down(event, window, cx) {
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .bg(theme.color(ColorToken::Canvas))
@@ -1110,25 +1078,11 @@ impl Render for AtcWindow {
 
                 root = root.child(deferred(popover).with_priority(DROPDOWN_OVERLAY_PRIORITY));
             },
-            // TODO(PR 6.3): Wire the full interactive New Workspace modal (host picker + ~/ wildcard completion).
             Some(OverlayState::NewWorkspace(_)) => {
-                root = root.child(self.render_placeholder_modal(
-                    &theme,
-                    "new-workspace-placeholder",
-                    "New Workspace",
-                    "Interactive New Workspace modal with host selector and ~/ wildcard folder completion lands in PR 6.3.",
-                    cx,
-                ));
+                root = root.child(self.render_new_workspace_modal(&theme, window, cx));
             },
-            // TODO(PR 6.3): Wire the full interactive New Tab modal (Terminal + configured ACP harnesses).
             Some(OverlayState::NewTab(_)) => {
-                root = root.child(self.render_placeholder_modal(
-                    &theme,
-                    "new-tab-placeholder",
-                    "New Tab",
-                    "Interactive New Tab modal for Terminal and configured ACP harnesses lands in PR 6.3.",
-                    cx,
-                ));
+                root = root.child(self.render_new_tab_modal(&theme, cx));
             },
             None => {},
         }
@@ -1255,6 +1209,15 @@ mod tests {
         });
         assert_eq!(tab_kind_for_record(&agent), TabKind::Agent);
         Ok(())
+    }
+
+    #[test]
+    fn deferred_overlay_priorities_enforce_strict_z_order() {
+        const {
+            assert!(MODAL_OVERLAY_PRIORITY > 0);
+            assert!(MODAL_OVERLAY_PRIORITY < DROPDOWN_OVERLAY_PRIORITY);
+            assert!(DROPDOWN_OVERLAY_PRIORITY < BANNER_OVERLAY_PRIORITY);
+        };
     }
 
     #[test]
