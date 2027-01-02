@@ -19,7 +19,10 @@ use {
             handle_titlebar_mouse_down,
         },
         config::MachineConfig,
-        terminal::{OutputIngestOutcome, TerminalSessionStore, TerminalViewportMetrics},
+        terminal::{
+            OutputIngestOutcome, TerminalMouseButton, TerminalScrollAccumulator,
+            TerminalSessionStore, TerminalViewportMetrics,
+        },
     },
     atc_protocol::{
         ActivityStatus, MachineName, RequestOp, TabDetails, TabRecord, WorkspaceGitSummary,
@@ -131,6 +134,14 @@ pub(super) fn styled_text<E: Styled>(
         .font_weight(weight.font_weight())
 }
 
+/// Deferred focus target applied on the next render frame when an asynchronous bridge update
+/// changes the active tab without direct `&mut Window` access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingWindowFocus {
+    Terminal,
+    Root,
+}
+
 /// Root GPUI desktop window entity for `atc`.
 pub struct AtcWindow {
     state: AppState,
@@ -144,12 +155,14 @@ pub struct AtcWindow {
     match_debounce_task: Option<Task<()>>,
     suppress_next_scrim_mouse_down: bool,
     pending_selection: PendingSelection,
-    pending_terminal_focus: bool,
+    pending_focus: Option<PendingWindowFocus>,
     machine_session_epochs: BTreeMap<MachineName, u64>,
     in_flight_terminal_creates: BTreeMap<WorkspaceKey, usize>,
     terminals: TerminalSessionStore,
     terminal_metrics: Rc<Cell<Option<TerminalViewportMetrics>>>,
     terminal_selecting: Option<TabKey>,
+    terminal_reported_buttons: Vec<(TabKey, TerminalMouseButton)>,
+    terminal_scroll: TerminalScrollAccumulator,
     _bridge_updates_task: Task<()>,
     _terminal_output_task: Task<()>,
 }
@@ -310,12 +323,14 @@ impl AtcWindow {
             match_debounce_task: None,
             suppress_next_scrim_mouse_down: false,
             pending_selection: PendingSelection::None,
-            pending_terminal_focus: false,
+            pending_focus: None,
             machine_session_epochs: BTreeMap::new(),
             in_flight_terminal_creates: BTreeMap::new(),
             terminals: TerminalSessionStore::new(),
             terminal_metrics: Rc::new(Cell::new(None)),
             terminal_selecting: None,
+            terminal_reported_buttons: Vec::new(),
+            terminal_scroll: TerminalScrollAccumulator::new(),
             _bridge_updates_task: bridge_updates_task,
             _terminal_output_task: terminal_output_task,
         }
@@ -357,12 +372,18 @@ impl AtcWindow {
         if self.terminal_selecting != next_active_terminal {
             self.terminal_selecting = None;
         }
+        if next_active_terminal != prev_active_terminal {
+            self.terminal_reported_buttons
+                .retain(|(key, _)| Some(key) == next_active_terminal.as_ref());
+            self.terminal_scroll.reset();
+        }
         self.ensure_active_terminal_attached(false, cx);
-        if next_active_terminal.is_some()
-            && next_active_terminal != prev_active_terminal
-            && self.state.overlay().is_none()
-        {
-            self.pending_terminal_focus = true;
+        if next_active_terminal != prev_active_terminal && self.state.overlay().is_none() {
+            self.pending_focus = Some(if next_active_terminal.is_some() {
+                PendingWindowFocus::Terminal
+            } else {
+                PendingWindowFocus::Root
+            });
         }
 
         let next_modal_host = self.new_workspace_modal_host();
@@ -1164,10 +1185,17 @@ impl AtcWindow {
 
 impl Render for AtcWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_terminal_focus {
-            self.pending_terminal_focus = false;
-            if self.state.overlay().is_none() && self.active_terminal_tab_key().is_some() {
-                window.focus(&self.terminal_focus, cx);
+        if let Some(target) = self.pending_focus.take()
+            && self.state.overlay().is_none()
+        {
+            match target {
+                PendingWindowFocus::Terminal if self.active_terminal_tab_key().is_some() => {
+                    window.focus(&self.terminal_focus, cx);
+                },
+                PendingWindowFocus::Root if self.active_terminal_tab_key().is_none() => {
+                    window.focus(&self.focus_handle, cx);
+                },
+                _ => {},
             }
         }
         let theme = cx.try_global::<Theme>().cloned().unwrap_or_default();

@@ -8,7 +8,8 @@ use {
         app::{
             MachineReplica, TabKey, WorkspaceKey,
             window::{
-                AtcWindow, format_rpc_error_banner, should_record_terminal_generation, styled_text,
+                AtcWindow, PendingWindowFocus, format_rpc_error_banner,
+                should_record_terminal_generation, styled_text,
             },
         },
         bridge::{BridgeCallError, TerminalAttachmentGeneration},
@@ -22,7 +23,7 @@ use {
             TerminalMouseEventKind, TerminalMouseModifiers, TerminalMouseReporting,
             TerminalPlatform, TerminalRenderSnapshot, TerminalSelectionKind, TerminalSelectionSide,
             TerminalViewportMetrics, encode_bracketed_paste, encode_key_input, encode_mouse_event,
-            scroll_delta_to_lines, viewport_point_to_cell,
+            viewport_point_to_cell,
         },
     },
     atc_protocol::{RequestOp, TabDetails, TabRecord},
@@ -119,7 +120,7 @@ impl AtcWindow {
     /// Restores keyboard focus to the active terminal surface when a Terminal tab is visible with
     /// no open overlay, or back to the window root otherwise.
     pub(super) fn restore_default_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_terminal_focus = false;
+        self.pending_focus = None;
         if self.state.overlay().is_none() && self.active_terminal_tab_key().is_some() {
             window.focus(&self.terminal_focus, cx);
         } else {
@@ -127,8 +128,8 @@ impl AtcWindow {
         }
     }
 
-    /// Reconciles active-tab transitions (lazy Policy 4A attach, selection cancellation, and
-    /// terminal focus handoff when no overlay is open).
+    /// Reconciles active-tab transitions (lazy Policy 4A attach, selection/mouse-button/scroll
+    /// reset, and terminal/root focus handoff when no overlay is open).
     pub(super) fn on_active_tab_changed(
         &mut self,
         window: Option<&mut Window>,
@@ -139,14 +140,24 @@ impl AtcWindow {
         if self.terminal_selecting != active_terminal {
             self.terminal_selecting = None;
         }
+        self.terminal_reported_buttons
+            .retain(|(key, _)| Some(key) == active_terminal.as_ref());
+        self.terminal_scroll.reset();
         self.ensure_active_terminal_attached(allow_retry_failed, cx);
 
-        if self.state.overlay().is_none() && active_terminal.is_some() {
-            if let Some(window) = window {
-                window.focus(&self.terminal_focus, cx);
-                self.pending_terminal_focus = false;
+        if self.state.overlay().is_none() {
+            if active_terminal.is_some() {
+                if let Some(window) = window {
+                    window.focus(&self.terminal_focus, cx);
+                    self.pending_focus = None;
+                } else {
+                    self.pending_focus = Some(PendingWindowFocus::Terminal);
+                }
+            } else if let Some(window) = window {
+                self.pending_focus = None;
+                window.focus(&self.focus_handle, cx);
             } else {
-                self.pending_terminal_focus = true;
+                self.pending_focus = Some(PendingWindowFocus::Root);
             }
         }
     }
@@ -573,6 +584,14 @@ impl AtcWindow {
                     modes,
                 )
             {
+                if !self
+                    .terminal_reported_buttons
+                    .iter()
+                    .any(|(key, reported)| key == tab_key && *reported == button)
+                {
+                    self.terminal_reported_buttons
+                        .push((tab_key.clone(), button));
+                }
                 self.send_terminal_pty_bytes(tab_key, bytes, cx);
             }
             return;
@@ -613,9 +632,15 @@ impl AtcWindow {
             .map_or_else(TerminalModeSnapshot::default, |session| {
                 session.engine().mode_flags()
             });
-        if modes.mouse_mode != TerminalMouseReporting::None && !event.modifiers.shift {
-            let button = event.pressed_button.and_then(gpui_mouse_button);
-            if let Some(bytes) = encode_mouse_event(
+        let button = event.pressed_button.and_then(gpui_mouse_button);
+        let button_reported = button.is_some_and(|btn| {
+            self.terminal_reported_buttons
+                .iter()
+                .any(|(key, reported)| key == tab_key && *reported == btn)
+        });
+        if modes.mouse_mode != TerminalMouseReporting::None
+            && (button_reported || !event.modifiers.shift)
+            && let Some(bytes) = encode_mouse_event(
                 TerminalMouseEvent {
                     col,
                     row,
@@ -623,9 +648,9 @@ impl AtcWindow {
                     modifiers: gpui_mouse_modifiers(event.modifiers),
                 },
                 modes,
-            ) {
-                self.send_terminal_pty_bytes(tab_key, bytes, cx);
-            }
+            )
+        {
+            self.send_terminal_pty_bytes(tab_key, bytes, cx);
         }
     }
 
@@ -643,6 +668,20 @@ impl AtcWindow {
             return;
         }
 
+        let Some(button) = gpui_mouse_button(event.button) else {
+            return;
+        };
+        let was_reported = if let Some(pos) = self
+            .terminal_reported_buttons
+            .iter()
+            .position(|(key, reported)| key == tab_key && *reported == button)
+        {
+            let _ = self.terminal_reported_buttons.swap_remove(pos);
+            true
+        } else {
+            false
+        };
+
         let modes = self
             .terminals
             .session(tab_key)
@@ -650,8 +689,7 @@ impl AtcWindow {
                 session.engine().mode_flags()
             });
         if modes.mouse_mode != TerminalMouseReporting::None
-            && !event.modifiers.shift
-            && let Some(button) = gpui_mouse_button(event.button)
+            && (was_reported || !event.modifiers.shift)
             && let Some((row, col, _)) = self.terminal_cell_from_window_point(event.position)
             && let Some(bytes) = encode_mouse_event(
                 TerminalMouseEvent {
@@ -681,7 +719,9 @@ impl AtcWindow {
             ScrollDelta::Lines(delta) => (delta.y, true),
             ScrollDelta::Pixels(delta) => (f32::from(delta.y), false),
         };
-        let lines = scroll_delta_to_lines(delta_y, f32::from(metrics.cell_h), is_lines);
+        let lines = self
+            .terminal_scroll
+            .accumulate(delta_y, f32::from(metrics.cell_h), is_lines);
         if lines == 0 {
             return;
         }
@@ -796,7 +836,9 @@ impl AtcWindow {
         let key_for_left_up = tab_key.clone();
         let key_for_left_up_out = tab_key.clone();
         let key_for_middle_up = tab_key.clone();
+        let key_for_middle_up_out = tab_key.clone();
         let key_for_right_up = tab_key.clone();
+        let key_for_right_up_out = tab_key.clone();
         let key_for_scroll = tab_key;
 
         let mut surface = div()
@@ -851,10 +893,22 @@ impl AtcWindow {
                     this.handle_terminal_mouse_up(&key_for_middle_up, event, window, cx);
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    this.handle_terminal_mouse_up(&key_for_middle_up_out, event, window, cx);
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseUpEvent, window, cx| {
                     this.handle_terminal_mouse_up(&key_for_right_up, event, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    this.handle_terminal_mouse_up(&key_for_right_up_out, event, window, cx);
                 }),
             )
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {

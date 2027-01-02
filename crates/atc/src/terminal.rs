@@ -28,9 +28,9 @@ pub use {
     },
     store::{
         MAX_EARLY_BYTES_PER_GENERATION, MAX_EARLY_CHUNKS_PER_GENERATION,
-        MAX_SCROLL_LINES_PER_EVENT, OutputIngestOutcome, TerminalFeedSummary, TerminalSessionStore,
-        TerminalTabSession, calculate_terminal_pixel_size, scroll_delta_to_lines,
-        viewport_point_to_cell,
+        MAX_SCROLL_LINES_PER_EVENT, OutputIngestOutcome, TerminalFeedSummary,
+        TerminalScrollAccumulator, TerminalSessionStore, TerminalTabSession,
+        calculate_terminal_pixel_size, scroll_delta_to_lines, viewport_point_to_cell,
     },
     view::{TerminalCanvasElement, TerminalCanvasPrepaint, TerminalViewportMetrics},
 };

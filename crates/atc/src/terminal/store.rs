@@ -35,6 +35,75 @@ const MAX_EARLY_GENERATIONS_PER_TAB: usize = 4;
 /// Upper magnitude bound on signed scroll lines emitted from a single scroll event.
 pub const MAX_SCROLL_LINES_PER_EVENT: i32 = 10_000;
 
+/// Stateful fractional-line scroll accumulator for smooth trackpad pixel scrolling and discrete
+/// wheel scrolling.
+///
+/// Trackpads on 120Hz macOS and Wayland displays commonly emit sub-line `1px`–`2px` pixel deltas;
+/// accumulating fractional lines across events emits one terminal scroll line per `cell_h_px` of
+/// travel instead of over-scrolling on every tick, while discrete wheel notches (`is_lines == true`)
+/// still emit immediately. Reversing scroll direction discards any opposite-sign fractional
+/// remainder for immediate responsiveness.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TerminalScrollAccumulator {
+    remainder_lines: f32,
+}
+
+impl TerminalScrollAccumulator {
+    /// Creates a fresh [`TerminalScrollAccumulator`] with zero remainder.
+    pub const fn new() -> Self {
+        Self {
+            remainder_lines: 0.0,
+        }
+    }
+
+    /// Clears any accumulated fractional scroll remainder (for example when switching active tabs).
+    pub const fn reset(&mut self) {
+        self.remainder_lines = 0.0;
+    }
+
+    /// Accumulates one vertical scroll delta (`is_lines == true` for discrete wheel steps,
+    /// `false` for pixel trackpad deltas) and returns the signed whole line count to scroll.
+    ///
+    /// Positive return values scroll up into scrollback history; negative values scroll down toward
+    /// the live bottom.
+    pub fn accumulate(&mut self, delta_y: f32, cell_h_px: f32, is_lines: bool) -> i32 {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return 0;
+        }
+
+        let delta_lines = if is_lines {
+            delta_y
+        } else {
+            if !cell_h_px.is_finite() || cell_h_px <= 0.0 {
+                return 0;
+            }
+            delta_y / cell_h_px
+        };
+        if !delta_lines.is_finite() || delta_lines == 0.0 {
+            return 0;
+        }
+
+        if self.remainder_lines != 0.0 && self.remainder_lines.signum() != delta_lines.signum() {
+            self.remainder_lines = 0.0;
+        }
+
+        let max = MAX_SCROLL_LINES_PER_EVENT as f32;
+        self.remainder_lines += delta_lines;
+        if !self.remainder_lines.is_finite() {
+            self.remainder_lines = 0.0;
+            return delta_lines.clamp(-max, max) as i32;
+        }
+
+        let whole = self.remainder_lines.trunc();
+        self.remainder_lines -= whole;
+        if !self.remainder_lines.is_finite() {
+            self.remainder_lines = 0.0;
+        }
+
+        whole.clamp(-max, max) as i32
+    }
+}
+
 /// Live emulation, attachment, title, and flow-control state for one Terminal tab.
 pub struct TerminalTabSession {
     engine: TerminalEngine,
@@ -1239,6 +1308,63 @@ mod tests {
             scroll_delta_to_lines(-1e20, 16.0, true),
             -MAX_SCROLL_LINES_PER_EVENT
         );
+    }
+
+    #[test]
+    fn terminal_scroll_accumulator_handles_trackpad_streams_reversals_wheel_notches_and_extremes() {
+        let mut acc = TerminalScrollAccumulator::new();
+
+        // 1px trackpad stream at cell_h = 18.0: first 17 ticks emit 0, 18th tick emits 1.
+        let mut emitted = 0;
+        for tick in 0..17 {
+            let lines = acc.accumulate(1.0, 18.0, false);
+            assert_eq!(lines, 0, "sub-line tick {tick} must not over-scroll");
+            emitted += lines;
+        }
+        assert_eq!(emitted, 0);
+        assert_eq!(acc.accumulate(1.0, 18.0, false), 1);
+
+        // 180 ticks of 1px at cell_h = 18.0 emit 10 lines total (not 180).
+        acc.reset();
+        let total: i32 = (0..180).map(|_| acc.accumulate(1.0, 18.0, false)).sum();
+        assert_eq!(total, 10);
+
+        // Direction reversal clears opposite-sign remainder immediately for crisp response.
+        acc.reset();
+        assert_eq!(acc.accumulate(12.0, 16.0, false), 0); // +0.75 remainder
+        assert_eq!(acc.accumulate(-16.0, 16.0, false), -1); // resets +0.75 -> emits -1 immediately
+        assert_eq!(acc.accumulate(-8.0, 16.0, false), 0); // -0.5 remainder
+        assert_eq!(acc.accumulate(-8.0, 16.0, false), -1); // reaches -1.0
+
+        // Discrete wheel notches emit immediately on the first tick.
+        acc.reset();
+        assert_eq!(acc.accumulate(1.0, 16.0, true), 1);
+        assert_eq!(acc.accumulate(3.0, 16.0, true), 3);
+        assert_eq!(acc.accumulate(-2.0, 16.0, true), -2);
+
+        // Non-finite, zero, and degenerate cell_h inputs emit 0 without corrupting remainder.
+        acc.reset();
+        assert_eq!(acc.accumulate(8.0, 16.0, false), 0); // +0.5 remainder
+        assert_eq!(acc.accumulate(0.0, 16.0, false), 0);
+        assert_eq!(acc.accumulate(f32::NAN, 16.0, false), 0);
+        assert_eq!(acc.accumulate(f32::INFINITY, 16.0, true), 0);
+        assert_eq!(acc.accumulate(f32::NEG_INFINITY, 16.0, false), 0);
+        assert_eq!(acc.accumulate(16.0, 0.0, false), 0);
+        assert_eq!(acc.accumulate(16.0, -16.0, false), 0);
+        assert_eq!(acc.accumulate(16.0, f32::NAN, false), 0);
+        // Preserved +0.5 remainder completes cleanly on next +8.0px tick.
+        assert_eq!(acc.accumulate(8.0, 16.0, false), 1);
+
+        // Clamping on huge finite deltas without overflowing i32 or poisoning remainder.
+        assert_eq!(
+            acc.accumulate(1e20, 16.0, false),
+            MAX_SCROLL_LINES_PER_EVENT
+        );
+        assert_eq!(
+            acc.accumulate(-1e20, 16.0, true),
+            -MAX_SCROLL_LINES_PER_EVENT
+        );
+        assert_eq!(acc.accumulate(16.0, 16.0, false), 1);
     }
 
     #[test]
