@@ -12,6 +12,7 @@
 
 pub mod app;
 pub mod bridge;
+pub mod cli;
 pub mod components;
 pub mod config;
 pub mod error;

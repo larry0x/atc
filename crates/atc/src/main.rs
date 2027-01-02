@@ -8,4 +8,8 @@
     )
 )]
 
-fn main() {}
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    atc::cli::run_cli()
+}

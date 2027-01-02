@@ -1,12 +1,16 @@
-//! Pure, sans-GPUI application, modal, and multi-line composer state machines for `atc`.
+//! Application state machines (`state`, `modal`, `composer`) and GPUI root window shell
+//! (`window`) for `atc`.
 //!
-//! All types in this module operate exclusively on plain values without GPUI window/element
+//! `state`, `modal`, and `composer` operate exclusively on plain values without GPUI window/element
 //! dependencies, filesystem access, sockets, or asynchronous runtimes. Time-dependent methods
 //! accept an explicit `now: Instant` so all transitions remain deterministic and testable.
+//! `window` wires [`AppState`] to the multi-machine [`crate::bridge::BridgeHandle`] and renders
+//! the GPUI desktop shell.
 
 pub mod composer;
 pub mod modal;
 pub mod state;
+pub mod window;
 
 pub use {
     composer::{ComposerKeyOutcome, MultiLineTextState},
@@ -18,6 +22,7 @@ pub use {
         AppState, AppUpdateEffects, MachineReplica, MachineReplicaPhase, OverlayState, TabKey,
         WorkspaceKey,
     },
+    window::AtcWindow,
 };
 
 #[cfg(test)]
