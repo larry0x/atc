@@ -15,6 +15,7 @@ use {
             LayoutMetric, PathSuggestionRow, RadioCard, Radius, SelectTrigger, SelectTriggerState,
             Space, Stroke, Theme, TypeScale, TypeWeight, format_harness_label,
         },
+        terminal::{TerminalGridSize, TerminalWindowSize},
     },
     atc_protocol::{
         ExactPathStatus, MachineName, ProtocolError, RequestOp, ResponseBody, TabId,
@@ -111,52 +112,9 @@ impl PendingSelection {
     }
 }
 
-/// Purges stale terminal attachment entries from `generations` after applying bridge update or
-/// snapshot `effects`.
-pub fn purge_terminal_generations<V>(
-    generations: &mut BTreeMap<TabKey, V>,
-    state: &AppState,
-    effects: &AppUpdateEffects,
-    pending: &PendingSelection,
-) {
-    for tab_key in &effects.removed_tabs {
-        let _ = generations.remove(tab_key);
-    }
-
-    if !effects.offline_machines.is_empty() || !effects.reconnected_machines.is_empty() {
-        generations.retain(|key, _| {
-            !effects.offline_machines.contains(&key.machine)
-                && !effects.reconnected_machines.contains(&key.machine)
-        });
-    }
-
-    if !effects.removed_workspaces.is_empty() {
-        generations.retain(|key, _| {
-            let affected_machine = effects
-                .removed_workspaces
-                .iter()
-                .any(|ws| ws.machine == key.machine);
-            if !affected_machine {
-                return true;
-            }
-            if let PendingSelection::Tab { workspace, tab_id } = pending
-                && workspace.machine == key.machine
-                && *tab_id == key.tab_id
-                && !effects.removed_workspaces.contains(workspace)
-            {
-                return true;
-            }
-            state
-                .machine(&key.machine)
-                .and_then(MachineReplica::snapshot)
-                .is_some_and(|snapshot| snapshot.tabs.iter().any(|tab| tab.tab_id == key.tab_id))
-        });
-    }
-}
-
 /// Advances per-machine connection session epochs for every machine that went offline or
-/// reconnected in `effects` so stale in-flight `CreateTerminalTab` replies from prior connections
-/// cannot populate [`AtcWindow`]'s attached-generation map.
+/// reconnected in `effects` so stale in-flight `CreateTerminalTab` or `AttachTerminalTab` replies
+/// from prior connections cannot bind stale generations into [`AtcWindow`].
 pub fn advance_machine_session_epochs(
     epochs: &mut BTreeMap<MachineName, u64>,
     effects: &AppUpdateEffects,
@@ -344,7 +302,7 @@ impl AtcWindow {
         self.suppress_next_scrim_mouse_down = false;
         self.match_debounce_task = None;
         self.state.close_overlay();
-        window.focus(&self.focus_handle, cx);
+        self.restore_default_focus(window, cx);
         cx.notify();
     }
 
@@ -375,7 +333,7 @@ impl AtcWindow {
         if self.state.overlay().is_none() {
             self.bump_overlay_generation();
             self.match_debounce_task = None;
-            window.focus(&self.focus_handle, cx);
+            self.restore_default_focus(window, cx);
         }
         cx.notify();
         true
@@ -545,6 +503,24 @@ impl AtcWindow {
 
         let modal_gen = self.overlay_generation;
         let session_epoch = self.machine_session_epoch(&workspace.machine);
+        let (init_cols, init_rows, init_pixel_w, init_pixel_h) = self
+            .terminal_metrics
+            .get()
+            .map_or((DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, 0, 0), |m| {
+                (m.grid_size.cols, m.grid_size.rows, m.pixel_w, m.pixel_h)
+            });
+        let initial_window_size = TerminalWindowSize::new(
+            TerminalGridSize::new(init_cols, init_rows),
+            init_pixel_w,
+            init_pixel_h,
+        );
+        if matches!(option, NewTabOption::Terminal) {
+            let count = self
+                .in_flight_terminal_creates
+                .entry(workspace.clone())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
         cx.notify();
         let bridge = self.bridge.clone();
         cx.spawn_in(window, async move |this, cx| match option {
@@ -553,53 +529,62 @@ impl AtcWindow {
                     .create_terminal_tab(
                         &workspace.machine,
                         workspace.workspace_id,
-                        DEFAULT_TERMINAL_COLS,
-                        DEFAULT_TERMINAL_ROWS,
-                        0,
-                        0,
+                        init_cols,
+                        init_rows,
+                        init_pixel_w,
+                        init_pixel_h,
                     )
                     .await;
                 if this
-                    .update_in(cx, |window_state, window, cx| match result {
-                        Ok(created) => {
-                            let tab_id = created.tab.tab_id;
-                            let machine_online = window_state
-                                .state
-                                .machine(&workspace.machine)
-                                .is_some_and(MachineReplica::is_online);
-                            if should_record_terminal_generation(
-                                window_state.machine_session_epoch(&workspace.machine),
-                                session_epoch,
-                                machine_online,
-                            ) {
-                                let _ = window_state.attached_terminal_generations.insert(
-                                    TabKey {
-                                        machine: workspace.machine.clone(),
-                                        tab_id,
-                                    },
-                                    created.generation,
-                                );
-                            }
-                            if window_state.overlay_generation == modal_gen {
-                                window_state.close_modal_and_restore_focus(window, cx);
-                                if window_state.state.select_tab(workspace.clone(), tab_id) {
-                                    window_state.pending_selection.clear();
-                                } else {
-                                    window_state.pending_selection.set_tab(workspace, tab_id);
+                    .update_in(cx, |window_state, window, cx| {
+                        window_state.finish_in_flight_terminal_create(&workspace);
+                        match result {
+                            Ok(created) => {
+                                let tab_id = created.tab.tab_id;
+                                let machine_online = window_state
+                                    .state
+                                    .machine(&workspace.machine)
+                                    .is_some_and(MachineReplica::is_online);
+                                if should_record_terminal_generation(
+                                    window_state.machine_session_epoch(&workspace.machine),
+                                    session_epoch,
+                                    machine_online,
+                                ) {
+                                    window_state.register_created_terminal_tab(
+                                        TabKey {
+                                            machine: workspace.machine.clone(),
+                                            tab_id,
+                                        },
+                                        created.generation,
+                                        initial_window_size,
+                                        cx,
+                                    );
                                 }
-                                cx.notify();
-                            }
-                        },
-                        Err(err) => {
-                            if window_state.overlay_generation == modal_gen
-                                && let Some(OverlayState::NewTab(modal)) =
-                                    window_state.state.overlay_mut()
-                            {
-                                modal.finish_submit_error();
-                            }
-                            let msg = format_rpc_error_banner("create tab", &err);
-                            window_state.push_banner(BannerKind::Error, &msg, cx);
-                        },
+                                if window_state.overlay_generation == modal_gen {
+                                    window_state.close_modal_and_restore_focus(window, cx);
+                                    if window_state.state.select_tab(workspace.clone(), tab_id) {
+                                        window_state.pending_selection.clear();
+                                        window_state.on_active_tab_changed(Some(window), false, cx);
+                                    } else {
+                                        window_state.pending_selection.set_tab(workspace, tab_id);
+                                    }
+                                    cx.notify();
+                                } else {
+                                    window_state.ensure_active_terminal_attached(false, cx);
+                                }
+                            },
+                            Err(err) => {
+                                if window_state.overlay_generation == modal_gen
+                                    && let Some(OverlayState::NewTab(modal)) =
+                                        window_state.state.overlay_mut()
+                                {
+                                    modal.finish_submit_error();
+                                }
+                                let msg = format_rpc_error_banner("create tab", &err);
+                                window_state.push_banner(BannerKind::Error, &msg, cx);
+                                window_state.ensure_active_terminal_attached(false, cx);
+                            },
+                        }
                     })
                     .is_err()
                 {
@@ -1763,143 +1748,6 @@ mod tests {
         );
         assert!(!pending.reconcile_after_effects(&mut app, &offline_effects));
         assert_eq!(pending, PendingSelection::None);
-        Ok(())
-    }
-
-    #[test]
-    fn purge_terminal_generations_cleans_removed_tabs_workspaces_offline_and_reconnected_machines()
-    -> Result<(), Box<dyn core::error::Error>> {
-        let host_a = host("host-a")?;
-        let host_b = host("host-b")?;
-        let mut app = AppState::from_machines(&[
-            machine_cfg("host-a", "unix:///tmp/a.sock")?,
-            machine_cfg("host-b", "tcp://100.64.0.2:7640")?,
-        ]);
-        let t0 = Instant::now();
-        let stamp = UtcTimestamp::from_unix_millis(1_798_600_000_000)?;
-        let ws_a1 = WorkspaceId::from_bytes([1; 16]);
-        let ws_a2 = WorkspaceId::from_bytes([2; 16]);
-        let tab_a1 = TabId::from_bytes([11; 16]);
-        let tab_a2 = TabId::from_bytes([12; 16]);
-        let tab_a2_pending = TabId::from_bytes([13; 16]);
-        let tab_b1 = TabId::from_bytes([21; 16]);
-
-        let _ = app.apply_bridge_update(
-            &SequencedBridgeUpdate {
-                seq: BridgeUpdateSeq::new(1),
-                update: BridgeUpdate::BecameOnline {
-                    machine: host_a.clone(),
-                    hello: ServerHelloMeta {
-                        protocol_version: PROTOCOL_VERSION,
-                        server_machine_name: host_a.clone(),
-                        boot_id: BootId::try_new("boot-a")?,
-                    },
-                    seq: SeqNo::new(1),
-                    snapshot: DaemonSnapshot {
-                        configured_harnesses: Vec::new(),
-                        workspaces: vec![
-                            WorkspaceRecord {
-                                workspace_id: ws_a1,
-                                sub_path: sub("ws-a1")?,
-                                git_summary: None,
-                                created_at_utc: stamp.clone(),
-                                updated_at_utc: stamp.clone(),
-                            },
-                            WorkspaceRecord {
-                                workspace_id: ws_a2,
-                                sub_path: sub("ws-a2")?,
-                                git_summary: None,
-                                created_at_utc: stamp.clone(),
-                                updated_at_utc: stamp.clone(),
-                            },
-                        ],
-                        tabs: vec![TabRecord {
-                            tab_id: tab_a2,
-                            workspace_id: ws_a2,
-                            title: "Terminal".to_owned(),
-                            details: TabDetails::Terminal,
-                            created_at_utc: stamp.clone(),
-                            updated_at_utc: stamp.clone(),
-                        }],
-                    },
-                    reboot_detected: false,
-                },
-            },
-            t0,
-        );
-
-        let key_a1 = TabKey {
-            machine: host_a.clone(),
-            tab_id: tab_a1,
-        };
-        let key_a2 = TabKey {
-            machine: host_a.clone(),
-            tab_id: tab_a2,
-        };
-        let key_a2_pending = TabKey {
-            machine: host_a.clone(),
-            tab_id: tab_a2_pending,
-        };
-        let key_b1 = TabKey {
-            machine: host_b.clone(),
-            tab_id: tab_b1,
-        };
-
-        let mut gens: BTreeMap<TabKey, u64> = BTreeMap::from([
-            (key_a1.clone(), 1),
-            (key_a2.clone(), 2),
-            (key_a2_pending.clone(), 3),
-            (key_b1.clone(), 4),
-        ]);
-        let pending = PendingSelection::Tab {
-            workspace: WorkspaceKey {
-                machine: host_a.clone(),
-                workspace_id: ws_a2,
-            },
-            tab_id: tab_a2_pending,
-        };
-
-        // 1. Removed workspace purges stale tab_a1 (absent from snapshot), retains live tab_a2,
-        //    retains pending tab_a2_pending on unaffected ws_a2, and leaves host-b untouched.
-        let effects_ws_removed = AppUpdateEffects {
-            removed_workspaces: vec![WorkspaceKey {
-                machine: host_a.clone(),
-                workspace_id: ws_a1,
-            }],
-            ..AppUpdateEffects::default()
-        };
-        purge_terminal_generations(&mut gens, &app, &effects_ws_removed, &pending);
-        assert!(!gens.contains_key(&key_a1));
-        assert_eq!(gens.get(&key_a2), Some(&2));
-        assert_eq!(gens.get(&key_a2_pending), Some(&3));
-        assert_eq!(gens.get(&key_b1), Some(&4));
-
-        // 2. Removed tab purges strictly that tab.
-        let effects_tab_removed = AppUpdateEffects {
-            removed_tabs: vec![key_a2.clone()],
-            ..AppUpdateEffects::default()
-        };
-        purge_terminal_generations(&mut gens, &app, &effects_tab_removed, &pending);
-        assert!(!gens.contains_key(&key_a2));
-        assert_eq!(gens.get(&key_a2_pending), Some(&3));
-        assert_eq!(gens.get(&key_b1), Some(&4));
-
-        // 3. Reconnected machine purges all remaining entries for host-a while keeping host-b.
-        let effects_reconnected = AppUpdateEffects {
-            reconnected_machines: vec![host_a],
-            ..AppUpdateEffects::default()
-        };
-        purge_terminal_generations(&mut gens, &app, &effects_reconnected, &pending);
-        assert!(!gens.contains_key(&key_a2_pending));
-        assert_eq!(gens.get(&key_b1), Some(&4));
-
-        // 4. Offline machine purges host-b.
-        let effects_offline = AppUpdateEffects {
-            offline_machines: vec![host_b],
-            ..AppUpdateEffects::default()
-        };
-        purge_terminal_generations(&mut gens, &app, &effects_offline, &PendingSelection::None);
-        assert!(gens.is_empty());
         Ok(())
     }
 

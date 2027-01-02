@@ -15,6 +15,35 @@
 
 use crate::{bridge::TerminalAttachmentGeneration, terminal::engine::TerminalGridSize};
 
+/// Complete PTY window geometry (`cols × rows` plus usable viewport pixel dimensions) tracked by
+/// [`TerminalTabAttachment`] so sub-cell pixel resizes still trigger `ResizeTerminalTab`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TerminalWindowSize {
+    pub grid: TerminalGridSize,
+    pub pixel_w: u16,
+    pub pixel_h: u16,
+}
+
+impl TerminalWindowSize {
+    /// Constructs a [`TerminalWindowSize`] from character-grid and usable pixel dimensions.
+    pub const fn new(grid: TerminalGridSize, pixel_w: u16, pixel_h: u16) -> Self {
+        Self {
+            grid,
+            pixel_w,
+            pixel_h,
+        }
+    }
+
+    /// Constructs a [`TerminalWindowSize`] from `grid` with `(0, 0)` pixel dimensions.
+    pub const fn from_grid(grid: TerminalGridSize) -> Self {
+        Self {
+            grid,
+            pixel_w: 0,
+            pixel_h: 0,
+        }
+    }
+}
+
 /// Strictly monotonic identifier correlating one in-flight `AttachTerminalTab` RPC with its
 /// [`TerminalTabAttachment`] state transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,7 +66,7 @@ pub enum TerminalAttachmentPhase {
     /// Actively attached to a daemon terminal stream identified by `generation`.
     Attached {
         generation: TerminalAttachmentGeneration,
-        last_sent_size: Option<TerminalGridSize>,
+        last_sent_size: Option<TerminalWindowSize>,
     },
     /// Previous `AttachTerminalTab` attempt failed; eligible to retry on the next view.
     Failed { reason: String },
@@ -64,7 +93,7 @@ impl TerminalTabAttachment {
     /// with the `generation` and `initial_size` sent in `CreateTerminalTab`.
     pub const fn new_attached(
         generation: TerminalAttachmentGeneration,
-        initial_size: TerminalGridSize,
+        initial_size: TerminalWindowSize,
     ) -> Self {
         Self {
             phase: TerminalAttachmentPhase::Attached {
@@ -167,14 +196,19 @@ impl TerminalTabAttachment {
     }
 
     /// Returns `true` **if and only if** this tab is [`TerminalAttachmentPhase::Attached`] and
-    /// `size` differs from the most recently sent `last_sent_size` (or no size has been sent yet
-    /// for this attachment).
-    pub const fn needs_resize(&self, size: TerminalGridSize) -> bool {
+    /// `size` (either grid dimensions or usable pixel dimensions) differs from the most recently
+    /// sent `last_sent_size` (or no size has been sent yet for this attachment).
+    pub const fn needs_resize(&self, size: TerminalWindowSize) -> bool {
         match self.phase {
             TerminalAttachmentPhase::Attached {
                 last_sent_size: Some(prev),
                 ..
-            } => prev.cols != size.cols || prev.rows != size.rows,
+            } => {
+                prev.grid.cols != size.grid.cols
+                    || prev.grid.rows != size.grid.rows
+                    || prev.pixel_w != size.pixel_w
+                    || prev.pixel_h != size.pixel_h
+            },
             TerminalAttachmentPhase::Attached {
                 last_sent_size: None,
                 ..
@@ -187,7 +221,7 @@ impl TerminalTabAttachment {
 
     /// Records that `ResizeTerminalTab` was dispatched for `size` while
     /// [`TerminalAttachmentPhase::Attached`].
-    pub fn record_resize_sent(&mut self, size: TerminalGridSize) {
+    pub fn record_resize_sent(&mut self, size: TerminalWindowSize) {
         if let TerminalAttachmentPhase::Attached { last_sent_size, .. } = &mut self.phase {
             *last_sent_size = Some(size);
         }
@@ -210,9 +244,9 @@ impl TerminalTabAttachment {
         }
     }
 
-    /// Returns the most recently sent [`TerminalGridSize`] when
+    /// Returns the most recently sent [`TerminalWindowSize`] when
     /// [`TerminalAttachmentPhase::Attached`].
-    pub const fn last_sent_size(&self) -> Option<TerminalGridSize> {
+    pub const fn last_sent_size(&self) -> Option<TerminalWindowSize> {
         match self.phase {
             TerminalAttachmentPhase::Attached { last_sent_size, .. } => last_sent_size,
             TerminalAttachmentPhase::Detached
@@ -258,8 +292,9 @@ mod tests {
     #[test]
     fn lazy_attach_policy_4a_transitions_and_generation_gating() {
         let mut att = TerminalTabAttachment::new_detached();
-        let size_a = TerminalGridSize::new(80, 24);
-        let size_b = TerminalGridSize::new(120, 40);
+        let size_a = TerminalWindowSize::new(TerminalGridSize::new(80, 24), 640, 384);
+        let size_a_subpixel = TerminalWindowSize::new(TerminalGridSize::new(80, 24), 644, 384);
+        let size_b = TerminalWindowSize::new(TerminalGridSize::new(120, 40), 960, 640);
 
         assert!(att.is_detached());
         assert!(!att.is_attached());
@@ -297,10 +332,13 @@ mod tests {
         assert_eq!(att.on_viewed(), None);
         assert!(!att.on_attached(attempt_1, generation(2)));
 
-        // Resize deduplication.
+        // Resize deduplication compares both grid and pixel dimensions.
         assert!(att.needs_resize(size_a));
         att.record_resize_sent(size_a);
         assert!(!att.needs_resize(size_a));
+        assert!(att.needs_resize(size_a_subpixel));
+        att.record_resize_sent(size_a_subpixel);
+        assert!(!att.needs_resize(size_a_subpixel));
         assert!(att.needs_resize(size_b));
         att.record_resize_sent(size_b);
         assert!(!att.needs_resize(size_b));
@@ -365,7 +403,7 @@ mod tests {
 
     #[test]
     fn created_terminal_tab_starts_immediately_attached_with_initial_size() {
-        let initial = TerminalGridSize::new(100, 30);
+        let initial = TerminalWindowSize::new(TerminalGridSize::new(100, 30), 800, 480);
         let mut att = TerminalTabAttachment::new_attached(generation(7), initial);
 
         assert!(att.is_attached());
@@ -375,7 +413,21 @@ mod tests {
         assert!(!att.accepts_output(generation(6)));
         assert_eq!(att.on_viewed(), None);
         assert!(!att.needs_resize(initial));
-        assert!(att.needs_resize(TerminalGridSize::new(100, 31)));
+        assert!(att.needs_resize(TerminalWindowSize::new(
+            TerminalGridSize::new(100, 30),
+            805,
+            480
+        )));
+        assert!(att.needs_resize(TerminalWindowSize::new(
+            TerminalGridSize::new(100, 30),
+            800,
+            485
+        )));
+        assert!(att.needs_resize(TerminalWindowSize::new(
+            TerminalGridSize::new(100, 31),
+            800,
+            480
+        )));
     }
 
     #[test]
@@ -392,7 +444,7 @@ mod tests {
         assert!(att.on_attach_failed(attempt_1, "tab not found"));
         assert_eq!(att.failure_reason(), Some("tab not found"));
         assert!(!att.accepts_output(generation(1)));
-        assert!(!att.needs_resize(TerminalGridSize::new(80, 24)));
+        assert!(!att.needs_resize(TerminalWindowSize::from_grid(TerminalGridSize::new(80, 24))));
 
         // Re-viewing retries cleanly with a fresh attempt ID.
         let Some(attempt_2) = att.on_viewed() else {
@@ -421,7 +473,7 @@ mod tests {
         Failed {
             attempt_idx: usize,
         },
-        RecordResize(u16, u16),
+        RecordResize(u16, u16, u16, u16),
         Disconnected,
     }
 
@@ -433,7 +485,8 @@ mod tests {
                 gen_raw,
             }),
             (0usize..8).prop_map(|attempt_idx| AttachmentAction::Failed { attempt_idx }),
-            (1u16..200, 1u16..100).prop_map(|(c, r)| AttachmentAction::RecordResize(c, r)),
+            (1u16..200, 1u16..100, 0u16..2000, 0u16..2000)
+                .prop_map(|(c, r, pw, ph)| AttachmentAction::RecordResize(c, r, pw, ph)),
             Just(AttachmentAction::Disconnected),
         ]
     }
@@ -445,7 +498,10 @@ mod tests {
             actions in prop::collection::vec(action_strategy(), 0..64),
         ) {
             let mut att = if start_attached {
-                TerminalTabAttachment::new_attached(generation(1), TerminalGridSize::new(80, 24))
+                TerminalTabAttachment::new_attached(
+                    generation(1),
+                    TerminalWindowSize::from_grid(TerminalGridSize::new(80, 24)),
+                )
             } else {
                 TerminalTabAttachment::new_detached()
             };
@@ -489,11 +545,17 @@ mod tests {
                             prop_assert_eq!(att.failure_reason(), Some("err"));
                         }
                     },
-                    AttachmentAction::RecordResize(c, r) => {
-                        let sz = TerminalGridSize::new(c, r);
+                    AttachmentAction::RecordResize(c, r, pw, ph) => {
+                        let sz = TerminalWindowSize::new(TerminalGridSize::new(c, r), pw, ph);
                         att.record_resize_sent(sz);
                         if att.is_attached() {
                             prop_assert!(!att.needs_resize(sz));
+                            let px_bump = TerminalWindowSize::new(
+                                sz.grid,
+                                pw.wrapping_add(1),
+                                ph,
+                            );
+                            prop_assert!(att.needs_resize(px_bump));
                         }
                     },
                     AttachmentAction::Disconnected => {
@@ -511,7 +573,9 @@ mod tests {
                     prop_assert_eq!(att.active_attempt(), None);
                 } else {
                     prop_assert!(!att.is_attached());
-                    prop_assert!(!att.needs_resize(TerminalGridSize::new(80, 24)));
+                    prop_assert!(!att.needs_resize(TerminalWindowSize::from_grid(
+                        TerminalGridSize::new(80, 24)
+                    )));
                     prop_assert!(!att.accepts_output(generation(1)));
                 }
             }

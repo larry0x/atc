@@ -570,7 +570,15 @@ impl TerminalEngine {
     }
 
     /// Extracts a batched per-row background, text, and cursor snapshot resolved against `palette`.
-    pub fn extract_render_snapshot(&self, palette: &TerminalPalette) -> TerminalRenderSnapshot {
+    ///
+    /// When `focused` is `false`, a solid [`TerminalCursorShape::Block`] cursor degrades to
+    /// [`TerminalCursorShape::HollowBlock`] so the underlying glyph retains its normal foreground
+    /// color instead of inverting to [`TerminalPalette::cursor_text`].
+    pub fn extract_render_snapshot(
+        &self,
+        palette: &TerminalPalette,
+        focused: bool,
+    ) -> TerminalRenderSnapshot {
         let content = self.term.renderable_content();
         let size = self.grid_size();
         let cols = usize::from(size.cols);
@@ -580,7 +588,7 @@ impl TerminalEngine {
             .map(|rgb| TerminalPalette::resolve_truecolor(rgb.r, rgb.g, rgb.b))
             .unwrap_or_else(|| palette.background());
 
-        let cursor = self.extract_cursor(&content, palette, rows, cols);
+        let cursor = self.extract_cursor(&content, palette, rows, cols, focused);
         let block_cursor = cursor.filter(|c| c.shape == TerminalCursorShape::Block);
 
         let mut bg_runs: Vec<TerminalBgRun> = Vec::new();
@@ -805,12 +813,14 @@ impl TerminalEngine {
         palette: &TerminalPalette,
         rows: usize,
         cols: usize,
+        focused: bool,
     ) -> Option<TerminalCursorRender> {
         if content.display_offset > 0 || !content.mode.contains(TermMode::SHOW_CURSOR) {
             return None;
         }
         let shape = match content.cursor.shape {
-            CursorShape::Block => TerminalCursorShape::Block,
+            CursorShape::Block if focused => TerminalCursorShape::Block,
+            CursorShape::Block => TerminalCursorShape::HollowBlock,
             CursorShape::Underline => TerminalCursorShape::Underline,
             CursorShape::Beam => TerminalCursorShape::Beam,
             CursorShape::HollowBlock => TerminalCursorShape::HollowBlock,
@@ -1297,7 +1307,7 @@ mod tests {
         );
         engine.update_selection(0, 0, TerminalSelectionSide::Right);
         assert_eq!(engine.selection_to_string().as_deref(), Some("你"));
-        let snap = engine.extract_render_snapshot(&palette);
+        let snap = engine.extract_render_snapshot(&palette, true);
         assert!(snap.bg_runs.iter().any(|run| {
             run.row == 0
                 && run.col_start == 0
@@ -1312,7 +1322,7 @@ mod tests {
         // Resize updates grid dimensions and clears width-invalidated selection cleanly.
         engine.resize(TerminalGridSize::new(30, 8));
         assert_eq!(engine.grid_size(), TerminalGridSize { cols: 30, rows: 8 });
-        let resized = engine.extract_render_snapshot(&palette);
+        let resized = engine.extract_render_snapshot(&palette, true);
         assert_eq!(resized.size, TerminalGridSize { cols: 30, rows: 8 });
     }
 
@@ -1369,7 +1379,7 @@ mod tests {
             &palette,
         );
 
-        let snap = engine.extract_render_snapshot(&palette);
+        let snap = engine.extract_render_snapshot(&palette, true);
         assert_eq!(snap.size, TerminalGridSize { cols: 40, rows: 5 });
         assert_eq!(snap.background, palette.background());
 
@@ -1471,7 +1481,7 @@ mod tests {
         let mut engine = TerminalEngine::new(TerminalGridSize::new(20, 4));
         // "A你好B" + combining acute accent on 'e' ("e\u{0301}").
         let _ = engine.feed("A你好Be\u{0301}\r\n".as_bytes(), &palette);
-        let snap = engine.extract_render_snapshot(&palette);
+        let snap = engine.extract_render_snapshot(&palette, true);
 
         assert_eq!(snap.text_rows.len(), 1);
         let runs = &snap.text_rows[0].runs;
@@ -1505,12 +1515,22 @@ mod tests {
 
         assert!(engine.history_size() >= 5);
         assert_eq!(engine.display_offset(), 0);
-        assert!(engine.extract_render_snapshot(&palette).cursor.is_some());
+        assert!(
+            engine
+                .extract_render_snapshot(&palette, true)
+                .cursor
+                .is_some()
+        );
 
         // Scroll up into history -> cursor must be hidden (None).
         engine.scroll_display(3);
         assert_eq!(engine.display_offset(), 3);
-        assert!(engine.extract_render_snapshot(&palette).cursor.is_none());
+        assert!(
+            engine
+                .extract_render_snapshot(&palette, true)
+                .cursor
+                .is_none()
+        );
 
         // Semantic selection on "alpha_beta" (row 0, col 10).
         engine.start_selection(
@@ -1523,7 +1543,7 @@ mod tests {
         assert_eq!(engine.selection_to_string().as_deref(), Some("alpha_beta"));
 
         // Selected cells receive selection_background & selection_foreground in snapshot.
-        let snap = engine.extract_render_snapshot(&palette);
+        let snap = engine.extract_render_snapshot(&palette, true);
         assert!(
             snap.bg_runs
                 .iter()
@@ -1566,7 +1586,12 @@ mod tests {
 
         engine.scroll_to_bottom();
         assert_eq!(engine.display_offset(), 0);
-        assert!(engine.extract_render_snapshot(&palette).cursor.is_some());
+        assert!(
+            engine
+                .extract_render_snapshot(&palette, true)
+                .cursor
+                .is_some()
+        );
     }
 
     #[test]
@@ -1575,16 +1600,29 @@ mod tests {
         let mut engine = TerminalEngine::new(TerminalGridSize::new(20, 3));
         // Write "abc" then move cursor left onto 'b' (row 0, col 1).
         let _ = engine.feed(b"abc\x1b[2D", &palette);
-        let snap = engine.extract_render_snapshot(&palette);
-        assert_eq!(snap.cursor.map(|c| (c.row, c.col)), Some((0, 1)));
-        // 'b' under the block cursor must render with `palette.cursor_text()`.
+        let snap = engine.extract_render_snapshot(&palette, true);
+        assert_eq!(
+            snap.cursor.map(|c| (c.row, c.col, c.shape)),
+            Some((0, 1, TerminalCursorShape::Block))
+        );
+        // 'b' under the focused block cursor must render with `palette.cursor_text()`.
         assert!(snap.text_rows[0].runs.iter().any(|run| {
             run.col_start == 1 && run.text == "b" && run.fg == palette.cursor_text()
         }));
 
+        // When unfocused, the Block cursor becomes HollowBlock and preserves normal character fg.
+        let unfocused = engine.extract_render_snapshot(&palette, false);
+        assert_eq!(
+            unfocused.cursor.map(|c| (c.row, c.col, c.shape)),
+            Some((0, 1, TerminalCursorShape::HollowBlock))
+        );
+        assert_eq!(unfocused.text_rows[0].runs.len(), 1);
+        assert_eq!(unfocused.text_rows[0].runs[0].text, "abc");
+        assert_eq!(unfocused.text_rows[0].runs[0].fg, palette.foreground());
+
         // Hide cursor via DECTCEM (?25l).
         let _ = engine.feed(b"\x1b[?25l", &palette);
-        let hidden = engine.extract_render_snapshot(&palette);
+        let hidden = engine.extract_render_snapshot(&palette, true);
         assert!(hidden.cursor.is_none());
     }
 
@@ -1594,8 +1632,38 @@ mod tests {
         let mut engine = TerminalEngine::new(TerminalGridSize::new(1, 1));
         assert_eq!(engine.grid_size(), TerminalGridSize { cols: 2, rows: 1 });
         let _ = engine.feed("你好世界".as_bytes(), &palette);
-        let snap = engine.extract_render_snapshot(&palette);
+        let snap = engine.extract_render_snapshot(&palette, true);
         assert_eq!(snap.size, TerminalGridSize { cols: 2, rows: 1 });
+    }
+
+    #[test]
+    fn final_mouse_up_selection_update_preserves_empty_single_click_and_captures_full_drag_extent()
+    {
+        let palette = dark_palette();
+        let mut engine = TerminalEngine::new(TerminalGridSize::new(20, 4));
+        let _ = engine.feed(b"hello world", &palette);
+
+        // Plain single-click release at the same anchor cell/side must remain empty (no spurious copy).
+        engine.start_selection(
+            0,
+            2,
+            TerminalSelectionSide::Left,
+            TerminalSelectionKind::Simple,
+        );
+        engine.update_selection(0, 2, TerminalSelectionSide::Left);
+        assert!(!engine.has_selection());
+        assert_eq!(engine.selection_to_string(), None);
+
+        // Releasing at the final drag coordinate (past the last move event) captures full "hello".
+        engine.start_selection(
+            0,
+            0,
+            TerminalSelectionSide::Left,
+            TerminalSelectionKind::Simple,
+        );
+        engine.update_selection(0, 4, TerminalSelectionSide::Right);
+        assert!(engine.has_selection());
+        assert_eq!(engine.selection_to_string().as_deref(), Some("hello"));
     }
 
     proptest! {
@@ -1639,7 +1707,7 @@ mod tests {
             let palette = dark_palette();
             let mut engine = TerminalEngine::new(TerminalGridSize::new(cols, rows));
             let _ = engine.feed(&bytes, &palette);
-            let snap = engine.extract_render_snapshot(&palette);
+            let snap = engine.extract_render_snapshot(&palette, true);
 
             let max_cols = usize::from(snap.size.cols);
             let max_rows = usize::from(snap.size.rows);
