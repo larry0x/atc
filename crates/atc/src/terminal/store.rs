@@ -57,12 +57,35 @@ pub const fn input_queue_retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(millis)
 }
 
+/// Failure returned by [`TerminalInputQueue::enqueue`] when an input payload cannot be atomically
+/// accepted within [`MAX_TERMINAL_INPUT_QUEUE_BYTES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TerminalInputEnqueueError {
+    /// A single payload exceeds [`MAX_TERMINAL_INPUT_QUEUE_BYTES`] (`1 MiB`).
+    PayloadTooLarge,
+    /// Enqueuing this payload on top of already-queued bytes would exceed
+    /// [`MAX_TERMINAL_INPUT_QUEUE_BYTES`].
+    QueueFull,
+}
+
+impl TerminalInputEnqueueError {
+    /// Returns a concise user-facing passive `Error` banner message explaining why input was
+    /// rejected.
+    pub const fn banner_message(self) -> &'static str {
+        match self {
+            Self::PayloadTooLarge => "Paste exceeds 1 MiB terminal input limit",
+            Self::QueueFull => "Terminal input buffer is full; please wait and retry",
+        }
+    }
+}
+
 /// Pure ordered FIFO queue of pending `0x03` PTY input chunks for one Terminal tab.
 ///
 /// Preserves strict byte ordering while coalescing newly enqueued bytes onto a waiting back chunk
-/// up to [`TERMINAL_INPUT_COALESCE_CAP_BYTES`] (`4,096` bytes). Never mutates the front chunk when
-/// `chunks.len() == 1`, guaranteeing that an active `peek_front()` -> async send -> `pop_front()`
-/// retry loop can never lose or duplicate bytes typed while a send is in flight.
+/// up to [`TERMINAL_INPUT_COALESCE_CAP_BYTES`] (`4,096` bytes) and splitting larger accepted
+/// payloads into `<= 4,096`-byte chunks. Never mutates the front chunk when `chunks.len() == 1`,
+/// guaranteeing that an active `peek_front()` -> async send -> `pop_front()` retry loop can never
+/// lose or duplicate bytes typed while a send is in flight.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalInputQueue {
     chunks: VecDeque<Vec<u8>>,
@@ -78,21 +101,26 @@ impl TerminalInputQueue {
         }
     }
 
-    /// Enqueues non-empty PTY input `bytes`, coalescing onto the back chunk up to
-    /// [`TERMINAL_INPUT_COALESCE_CAP_BYTES`] when a waiting chunk already sits behind the front
-    /// chunk.
+    /// Atomically enqueues non-empty PTY input `bytes`, splitting payloads larger than
+    /// [`TERMINAL_INPUT_COALESCE_CAP_BYTES`] into `<= 4,096`-byte chunks and coalescing small
+    /// payloads onto a waiting back chunk behind the front chunk.
     ///
-    /// Returns `true` if all bytes were accepted, or `false` if accepting `bytes` would exceed
-    /// [`MAX_TERMINAL_INPUT_QUEUE_BYTES`] (preserving already queued bytes and the front chunk).
-    pub fn enqueue(&mut self, bytes: &[u8]) -> bool {
+    /// Returns `Err(TerminalInputEnqueueError::PayloadTooLarge)` if `bytes.len()` alone exceeds
+    /// [`MAX_TERMINAL_INPUT_QUEUE_BYTES`], or `Err(TerminalInputEnqueueError::QueueFull)` if
+    /// adding `bytes` to existing queued bytes would exceed [`MAX_TERMINAL_INPUT_QUEUE_BYTES`],
+    /// leaving existing queued chunks untouched so bracketed pastes are never partially enqueued.
+    pub fn enqueue(&mut self, bytes: &[u8]) -> Result<(), TerminalInputEnqueueError> {
         if bytes.is_empty() {
-            return true;
+            return Ok(());
+        }
+        if bytes.len() > MAX_TERMINAL_INPUT_QUEUE_BYTES {
+            return Err(TerminalInputEnqueueError::PayloadTooLarge);
         }
         let Some(next_total) = self.total_bytes.checked_add(bytes.len()) else {
-            return false;
+            return Err(TerminalInputEnqueueError::QueueFull);
         };
         if next_total > MAX_TERMINAL_INPUT_QUEUE_BYTES {
-            return false;
+            return Err(TerminalInputEnqueueError::QueueFull);
         }
 
         let mut remaining = bytes;
@@ -113,7 +141,7 @@ impl TerminalInputQueue {
         }
 
         self.total_bytes = next_total;
-        true
+        Ok(())
     }
 
     /// Peeks the front chunk to transmit next without removing it, allowing lossless retry on
@@ -1513,14 +1541,14 @@ mod tests {
         assert_eq!(queue.total_bytes(), 0);
 
         // Empty slice is a no-op.
-        assert!(queue.enqueue(b""));
+        assert_eq!(queue.enqueue(b""), Ok(()));
         assert!(queue.is_empty());
 
         // First chunk sits at front; subsequent chunks coalesce onto chunk #2 (never mutating the
         // potentially in-flight front chunk) up to TERMINAL_INPUT_COALESCE_CAP_BYTES.
-        assert!(queue.enqueue(b"a"));
-        assert!(queue.enqueue(b"b"));
-        assert!(queue.enqueue(b"cd"));
+        assert_eq!(queue.enqueue(b"a"), Ok(()));
+        assert_eq!(queue.enqueue(b"b"), Ok(()));
+        assert_eq!(queue.enqueue(b"cd"), Ok(()));
         assert_eq!(queue.chunk_count(), 2);
         assert_eq!(queue.peek_front(), Some(&b"a"[..]));
         assert_eq!(queue.total_bytes(), 4);
@@ -1528,18 +1556,33 @@ mod tests {
         // Simulated retry on TerminalInputQueueFull: peeking does not consume the front chunk,
         // and additional input typed while retrying coalesces behind it without loss.
         assert_eq!(queue.peek_front(), Some(&b"a"[..]));
-        assert!(queue.enqueue(b"ef"));
+        assert_eq!(queue.enqueue(b"ef"), Ok(()));
         assert_eq!(queue.peek_front(), Some(&b"a"[..]));
         assert_eq!(queue.pop_front().as_deref(), Some(&b"a"[..]));
         assert_eq!(queue.peek_front(), Some(&b"bcdef"[..]));
         assert_eq!(queue.pop_front().as_deref(), Some(&b"bcdef"[..]));
         assert!(queue.is_empty());
 
+        // Multi-chunk splitting of a 10 KiB paste into <= 4096-byte FIFO chunks preserving exact bytes.
+        let ten_kib: Vec<u8> = (0..(10 * 1_024)).map(|i| (i % 251) as u8).collect();
+        assert_eq!(queue.enqueue(&ten_kib), Ok(()));
+        assert_eq!(queue.chunk_count(), 3);
+        let mut reassembled = Vec::with_capacity(ten_kib.len());
+        let mut chunk_lens = Vec::new();
+        while let Some(part) = queue.pop_front() {
+            assert!(part.len() <= TERMINAL_INPUT_COALESCE_CAP_BYTES);
+            chunk_lens.push(part.len());
+            reassembled.extend_from_slice(&part);
+        }
+        assert_eq!(chunk_lens, vec![4_096, 4_096, 2_048]);
+        assert_eq!(reassembled, ten_kib);
+        assert!(queue.is_empty());
+
         // Coalescing respects the 4096-byte chunk cap and splits large payloads cleanly.
-        assert!(queue.enqueue(b"head"));
+        assert_eq!(queue.enqueue(b"head"), Ok(()));
         let fill = vec![b'x'; TERMINAL_INPUT_COALESCE_CAP_BYTES - 2];
-        assert!(queue.enqueue(&fill));
-        assert!(queue.enqueue(b"1234"));
+        assert_eq!(queue.enqueue(&fill), Ok(()));
+        assert_eq!(queue.enqueue(b"1234"), Ok(()));
         assert_eq!(queue.chunk_count(), 3);
         assert_eq!(queue.pop_front().as_deref(), Some(&b"head"[..]));
         let Some(second) = queue.pop_front() else {
@@ -1550,13 +1593,34 @@ mod tests {
         assert_eq!(queue.pop_front().as_deref(), Some(&b"34"[..]));
         assert!(queue.is_empty());
 
-        // 1 MiB memory cap rejects overflow while keeping queued chunks intact.
+        // Atomic PayloadTooLarge (> 1 MiB) leaves an empty queue untouched.
+        let oversized = vec![b'p'; MAX_TERMINAL_INPUT_QUEUE_BYTES + 1];
+        assert_eq!(
+            queue.enqueue(&oversized),
+            Err(TerminalInputEnqueueError::PayloadTooLarge)
+        );
+        assert!(queue.is_empty());
+        assert_eq!(queue.total_bytes(), 0);
+        assert_eq!(
+            TerminalInputEnqueueError::PayloadTooLarge.banner_message(),
+            "Paste exceeds 1 MiB terminal input limit"
+        );
+
+        // Atomic QueueFull when a smaller payload would overflow an already-loaded queue leaves
+        // existing queued bytes intact.
         let half_meg = vec![b'z'; MAX_TERMINAL_INPUT_QUEUE_BYTES / 2];
-        assert!(queue.enqueue(&half_meg));
-        assert!(queue.enqueue(&half_meg));
+        assert_eq!(queue.enqueue(&half_meg), Ok(()));
+        assert_eq!(queue.enqueue(&half_meg), Ok(()));
         assert_eq!(queue.total_bytes(), MAX_TERMINAL_INPUT_QUEUE_BYTES);
-        assert!(!queue.enqueue(b"!"));
+        assert_eq!(
+            queue.enqueue(b"!"),
+            Err(TerminalInputEnqueueError::QueueFull)
+        );
         assert_eq!(queue.total_bytes(), MAX_TERMINAL_INPUT_QUEUE_BYTES);
+        assert_eq!(
+            TerminalInputEnqueueError::QueueFull.banner_message(),
+            "Terminal input buffer is full; please wait and retry"
+        );
 
         queue.clear();
         assert!(queue.is_empty());

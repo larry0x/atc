@@ -444,30 +444,35 @@ impl AtcWindow {
         tab_key: &TabKey,
         bytes: Vec<u8>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
         let is_online = self
             .state
             .machine(&tab_key.machine)
             .is_some_and(MachineReplica::is_online);
         if !is_online {
-            return;
+            return false;
         }
         let queue = self
             .pending_terminal_inputs
             .entry(tab_key.clone())
             .or_default();
-        if !queue.enqueue(&bytes) {
+        if let Err(err) = queue.enqueue(&bytes) {
             tracing::warn!(
                 machine = %tab_key.machine,
                 tab_id = %tab_key.tab_id,
                 queued_bytes = queue.total_bytes(),
-                "terminal input queue reached capacity; dropping overflow bytes"
+                payload_bytes = bytes.len(),
+                error = ?err,
+                "terminal input rejected by bounded queue"
             );
+            self.push_banner(BannerKind::Error, err.banner_message(), cx);
+            return false;
         }
         self.ensure_terminal_input_drain_task(tab_key, cx);
+        true
     }
 
     fn ensure_terminal_input_drain_task(&mut self, tab_key: &TabKey, cx: &mut Context<Self>) {
@@ -597,12 +602,13 @@ impl AtcWindow {
             return;
         }
         let payload = encode_bracketed_paste(&text, bracketed_paste);
-        if let Some(session) = self.terminals.session_mut(tab_key) {
-            session.engine_mut().scroll_to_bottom();
-            session.engine_mut().clear_selection();
+        if self.send_terminal_pty_bytes(tab_key, payload, cx) {
+            if let Some(session) = self.terminals.session_mut(tab_key) {
+                session.engine_mut().scroll_to_bottom();
+                session.engine_mut().clear_selection();
+            }
+            cx.notify();
         }
-        self.send_terminal_pty_bytes(tab_key, payload, cx);
-        cx.notify();
     }
 
     fn terminal_cell_from_window_point(
@@ -671,13 +677,14 @@ impl AtcWindow {
                 cx.stop_propagation();
             },
             TerminalKeyAction::SendPty(bytes) => {
-                if let Some(session) = self.terminals.session_mut(tab_key) {
-                    session.engine_mut().scroll_to_bottom();
-                    session.engine_mut().clear_selection();
+                if self.send_terminal_pty_bytes(tab_key, bytes, cx) {
+                    if let Some(session) = self.terminals.session_mut(tab_key) {
+                        session.engine_mut().scroll_to_bottom();
+                        session.engine_mut().clear_selection();
+                    }
+                    cx.notify();
                 }
-                self.send_terminal_pty_bytes(tab_key, bytes, cx);
                 cx.stop_propagation();
-                cx.notify();
             },
             TerminalKeyAction::Ignore => {
                 cx.stop_propagation();
