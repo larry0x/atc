@@ -56,6 +56,7 @@ The following items are excluded from version `1`, while the architecture preser
 9. **Animated list reordering transitions**: Smooth row-movement animations when workspaces or agents move to the top under `Most Recent` client-side sorting are deferred from version `1` (rows reorder instantaneously upon update).
 10. **Automatic OS `"system"` theme tracking and external Ghostty theme file loading**: Version `1` ships three built-in Ghostty-aligned themes selectable in `$XDG_CONFIG_HOME/atc/config.toml` (`"light"` (`GitHub Light Default`), `"dimmed"` (`Noctis Lux`), and `"dark"` (`GitHub Dark Default`)); dynamic OS appearance tracking (`theme = "system"`) and custom external theme file parsing are deferred.
 11. **Inline and display math rendering in Markdown**: LaTeX math typesetting inside Agent timeline Markdown messages is deferred from version `1`.
+12. **Agent turn duration and token-usage summary metrics**: Reporting elapsed turn duration and input, output, and thinking token counts on the Agent timeline turn summary rule (`Worked ... · ... in · ... out · ... thinking`) is deferred from version `1`; version `1` renders a static `"Work completed"` hairline turn summary rule after each completed turn without extending `AgentUpdate::TurnFinished` or `AgentTabSnapshot`.
 
 ### 1.5 Known Flaws (To Be Addressed Later)
 
