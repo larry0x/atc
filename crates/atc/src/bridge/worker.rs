@@ -243,6 +243,51 @@ pub enum BridgeCallError {
     WorkerStopped,
 }
 
+/// Strictly monotonic worker-side watermark stamping every [`SequencedBridgeUpdate`] emitted on
+/// [`BridgeChannels::updates`] and every [`BridgeViewSnapshot`] returned by
+/// [`BridgeHandle::snapshot_view`].
+///
+/// Consumers compare incoming update watermarks against the last applied watermark so queued
+/// notifications already covered by a fetched [`BridgeViewSnapshot`] are discarded cleanly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BridgeUpdateSeq(u64);
+
+impl BridgeUpdateSeq {
+    /// Initial watermark prior to any emitted bridge update (`0`).
+    pub const ZERO: Self = Self(0);
+
+    /// Wraps a raw monotonic update sequence counter.
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the underlying `u64` sequence value.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Returns the next strictly greater watermark, or `None` on `u64::MAX` overflow.
+    pub const fn next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(next) => Some(Self(next)),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Display for BridgeUpdateSeq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// [`BridgeUpdate`] paired with its strictly monotonic worker-side [`BridgeUpdateSeq`] watermark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequencedBridgeUpdate {
+    pub seq: BridgeUpdateSeq,
+    pub update: BridgeUpdate,
+}
+
 /// Snapshot-restorable machine lifecycle and state notification emitted on [`BridgeChannels::updates`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeUpdate {
@@ -336,6 +381,7 @@ impl BridgeMachineView {
 /// Projection methods borrow directly from the owned machine views with zero extra cloning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeViewSnapshot {
+    update_seq: BridgeUpdateSeq,
     machines: Vec<BridgeMachineView>,
     terminal_attachments: BTreeMap<(MachineName, TabId), TerminalAttachmentGeneration>,
 }
@@ -344,6 +390,7 @@ impl BridgeViewSnapshot {
     pub(crate) fn from_state_and_attachments(
         state: &ClientBridgeState,
         terminal_attachments: &BTreeMap<(MachineName, TabId), TerminalAttachmentGeneration>,
+        update_seq: BridgeUpdateSeq,
     ) -> Self {
         let machines = state
             .machines()
@@ -357,9 +404,15 @@ impl BridgeViewSnapshot {
             })
             .collect();
         Self {
+            update_seq,
             machines,
             terminal_attachments: terminal_attachments.clone(),
         }
+    }
+
+    /// Returns the worker-side [`BridgeUpdateSeq`] watermark covered by this snapshot.
+    pub const fn update_seq(&self) -> BridgeUpdateSeq {
+        self.update_seq
     }
 
     /// Returns the active [`TerminalAttachmentGeneration`] for `(machine, tab_id)`, if attached.
@@ -482,8 +535,8 @@ impl BridgeViewSnapshot {
 /// Separated consumer channels returned by [`spawn_bridge_worker`].
 #[derive(Debug)]
 pub struct BridgeChannels {
-    /// Snapshot-restorable machine lifecycle and state updates.
-    pub updates: mpsc::Receiver<BridgeUpdate>,
+    /// Snapshot-restorable machine lifecycle and state updates stamped with [`BridgeUpdateSeq`].
+    pub updates: mpsc::Receiver<SequencedBridgeUpdate>,
     /// Bounded coalesced binary `0x02` terminal output chunks.
     pub terminal_output: mpsc::Receiver<TerminalOutputChunk>,
 }

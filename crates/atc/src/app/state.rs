@@ -4,7 +4,9 @@
 use {
     crate::{
         app::modal::{NewTabModalState, NewWorkspaceModalState},
-        bridge::{BridgeUpdate, BridgeViewSnapshot, MachinePhase},
+        bridge::{
+            BridgeUpdate, BridgeUpdateSeq, BridgeViewSnapshot, MachinePhase, SequencedBridgeUpdate,
+        },
         components::{
             banner::{BannerKind, BannerMessage, BannerSlot},
             button::SplitMode,
@@ -118,6 +120,7 @@ pub struct AppUpdateEffects {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppState {
     machines: Vec<MachineReplica>,
+    applied_update_seq: BridgeUpdateSeq,
     selected_workspace: Option<WorkspaceKey>,
     active_tab_by_workspace: BTreeMap<WorkspaceKey, TabId>,
     split_mode: SplitMode,
@@ -144,6 +147,7 @@ impl AppState {
         }
         Self {
             machines: replicas,
+            applied_update_seq: BridgeUpdateSeq::ZERO,
             selected_workspace: None,
             active_tab_by_workspace: BTreeMap::new(),
             split_mode: SplitMode::Split,
@@ -152,6 +156,11 @@ impl AppState {
             overlay: None,
             banner: BannerSlot::new(),
         }
+    }
+
+    /// Returns the latest worker-side [`BridgeUpdateSeq`] watermark applied to this state.
+    pub const fn applied_update_seq(&self) -> BridgeUpdateSeq {
+        self.applied_update_seq
     }
 
     /// Returns all configured machine replicas in configured `[[machines]]` order.
@@ -204,13 +213,23 @@ impl AppState {
         self.banner.active()
     }
 
-    /// Applies one [`BridgeUpdate`] notification, reconciles selection and active overlays
-    /// deterministically, expires any banner past `now`, and returns [`AppUpdateEffects`].
-    pub fn apply_bridge_update(&mut self, update: &BridgeUpdate, now: Instant) -> AppUpdateEffects {
+    /// Applies one [`SequencedBridgeUpdate`] notification, discarding any notification whose
+    /// watermark `envelope.seq <= self.applied_update_seq`, reconciling selection and active
+    /// overlays deterministically, expiring any banner past `now`, and returning
+    /// [`AppUpdateEffects`].
+    pub fn apply_bridge_update(
+        &mut self,
+        envelope: &SequencedBridgeUpdate,
+        now: Instant,
+    ) -> AppUpdateEffects {
         let _ = self.banner.expire(now);
+        if envelope.seq <= self.applied_update_seq {
+            return AppUpdateEffects::default();
+        }
+        self.applied_update_seq = envelope.seq;
         let mut effects = AppUpdateEffects::default();
 
-        match update {
+        match &envelope.update {
             BridgeUpdate::BecameOnline {
                 machine,
                 seq,
@@ -303,7 +322,14 @@ impl AppState {
 
     /// Replaces machine replicas cleanly from a [`BridgeViewSnapshot`] while preserving configured
     /// machine order, reporting removed tabs and workspaces, and reconciling selection and overlays.
+    ///
+    /// Discards stale snapshots whose [`BridgeViewSnapshot::update_seq`] is strictly less than
+    /// [`Self::applied_update_seq`].
     pub fn apply_view_snapshot(&mut self, view: &BridgeViewSnapshot) -> AppUpdateEffects {
+        if view.update_seq() < self.applied_update_seq {
+            return AppUpdateEffects::default();
+        }
+        self.applied_update_seq = view.update_seq();
         let mut effects = AppUpdateEffects::default();
 
         for replica in &mut self.machines {
@@ -879,12 +905,20 @@ mod tests {
         })
     }
 
+    fn sequenced(update_seq: u64, update: BridgeUpdate) -> SequencedBridgeUpdate {
+        SequencedBridgeUpdate {
+            seq: BridgeUpdateSeq::new(update_seq),
+            update,
+        }
+    }
+
     fn online_update(
+        update_seq: u64,
         machine: &MachineName,
         seq: u64,
         snapshot: DaemonSnapshot,
-    ) -> Result<BridgeUpdate, atc_protocol::ProtocolError> {
-        Ok(BridgeUpdate::BecameOnline {
+    ) -> Result<SequencedBridgeUpdate, atc_protocol::ProtocolError> {
+        Ok(sequenced(update_seq, BridgeUpdate::BecameOnline {
             machine: machine.clone(),
             hello: ServerHelloMeta {
                 protocol_version: PROTOCOL_VERSION,
@@ -894,7 +928,7 @@ mod tests {
             seq: SeqNo::new(seq),
             snapshot,
             reboot_detected: false,
-        })
+        }))
     }
 
     #[test]
@@ -956,7 +990,7 @@ mod tests {
             tabs: vec![terminal_tab(21, 2, 30)?],
         };
 
-        let fx_a = state.apply_bridge_update(&online_update(&host_a, 2, snap_a)?, t0);
+        let fx_a = state.apply_bridge_update(&online_update(1, &host_a, 2, snap_a)?, t0);
         assert_eq!(fx_a.reconnected_machines, vec![host_a.clone()]);
         assert!(fx_a.offline_machines.is_empty());
         assert!(!fx_a.needs_snapshot_resync);
@@ -982,7 +1016,7 @@ mod tests {
         );
 
         // Bring host-b online; selection stays on ws_a.
-        let _ = state.apply_bridge_update(&online_update(&host_b, 1, snap_b)?, t0);
+        let _ = state.apply_bridge_update(&online_update(2, &host_b, 1, snap_b)?, t0);
         assert_eq!(state.selected_workspace(), Some(&ws_a));
 
         // focus_agent switches to agent tab 12; rejects terminal tab 11.
@@ -995,7 +1029,7 @@ mod tests {
 
         // DaemonEventApplied: AgentUpdated transitions status to Done at seq 3.
         let fx_ev = state.apply_bridge_update(
-            &BridgeUpdate::DaemonEventApplied {
+            &sequenced(3, BridgeUpdate::DaemonEventApplied {
                 machine: host_a.clone(),
                 seq: SeqNo::new(3),
                 event: DaemonEvent::AgentUpdated {
@@ -1003,7 +1037,7 @@ mod tests {
                     updated_at_utc: ts(100)?,
                     update: AgentUpdate::TurnFinished,
                 },
-            },
+            }),
             t0,
         );
         assert!(!fx_ev.needs_snapshot_resync);
@@ -1014,13 +1048,13 @@ mod tests {
 
         // DaemonEventApplied: removing active tab 12 falls back to tab 11 and reports removed_tabs.
         let fx_rm = state.apply_bridge_update(
-            &BridgeUpdate::DaemonEventApplied {
+            &sequenced(4, BridgeUpdate::DaemonEventApplied {
                 machine: host_a.clone(),
                 seq: SeqNo::new(4),
                 event: DaemonEvent::TabRemoved {
                     tab_id: TabId::from_bytes([12; 16]),
                 },
-            },
+            }),
             t0,
         );
         assert_eq!(fx_rm.removed_tabs, vec![TabKey {
@@ -1034,13 +1068,13 @@ mod tests {
 
         // Unexpected sequence gap / reducer error requests snapshot resync without corrupting replica.
         let fx_gap = state.apply_bridge_update(
-            &BridgeUpdate::DaemonEventApplied {
+            &sequenced(5, BridgeUpdate::DaemonEventApplied {
                 machine: host_a.clone(),
                 seq: SeqNo::new(99),
                 event: DaemonEvent::TabRemoved {
                     tab_id: TabId::from_bytes([11; 16]),
                 },
-            },
+            }),
             t0,
         );
         assert!(fx_gap.needs_snapshot_resync);
@@ -1050,12 +1084,12 @@ mod tests {
         // falls back to ws_b, removed workspaces/tabs reported, active_tab_by_workspace pruned.
         assert!(state.open_workspace_context_menu(ws_a.clone(), 12.0, 24.0));
         let fx_off = state.apply_bridge_update(
-            &BridgeUpdate::WentOffline {
+            &sequenced(6, BridgeUpdate::WentOffline {
                 machine: host_a.clone(),
                 attempt: 1,
                 next_retry_at: t0 + Duration::from_millis(500),
                 reason: "reset".to_owned(),
-            },
+            }),
             t0,
         );
         assert_eq!(fx_off.offline_machines, vec![host_a.clone()]);
@@ -1074,36 +1108,37 @@ mod tests {
         );
 
         // Lagged sets needs_snapshot_resync; ResyncRequested and UnexpectedRpcResponse do not.
-        let fx_lag = state.apply_bridge_update(&BridgeUpdate::Lagged { dropped_count: 5 }, t0);
+        let fx_lag =
+            state.apply_bridge_update(&sequenced(7, BridgeUpdate::Lagged { dropped_count: 5 }), t0);
         assert!(fx_lag.needs_snapshot_resync);
 
         let fx_resync_req = state.apply_bridge_update(
-            &BridgeUpdate::ResyncRequested {
+            &sequenced(8, BridgeUpdate::ResyncRequested {
                 machine: host_b.clone(),
                 expected_seq: Some(SeqNo::new(2)),
                 received_seq: SeqNo::new(4),
                 reason: "gap".to_owned(),
-            },
+            }),
             t0,
         );
         assert!(!fx_resync_req.needs_snapshot_resync);
 
         let fx_unexp = state.apply_bridge_update(
-            &BridgeUpdate::UnexpectedRpcResponse {
+            &sequenced(9, BridgeUpdate::UnexpectedRpcResponse {
                 machine: host_b.clone(),
                 request_id: atc_protocol::RequestId::new(77),
-            },
+            }),
             t0,
         );
         assert!(!fx_unexp.needs_snapshot_resync);
 
         // SnapshotResynced replacing host-b with empty snapshot clears selection and hides split toggle.
         let fx_empty = state.apply_bridge_update(
-            &BridgeUpdate::SnapshotResynced {
+            &sequenced(10, BridgeUpdate::SnapshotResynced {
                 machine: host_b.clone(),
                 seq: SeqNo::new(5),
                 snapshot: DaemonSnapshot::default(),
-            },
+            }),
             t0,
         );
         assert_eq!(fx_empty.reconnected_machines, vec![host_b]);
@@ -1124,10 +1159,14 @@ mod tests {
         ]);
         let t0 = Instant::now();
 
-        let _ =
-            state.apply_bridge_update(&online_update(&host_a, 1, DaemonSnapshot::default())?, t0);
-        let _ =
-            state.apply_bridge_update(&online_update(&host_b, 1, DaemonSnapshot::default())?, t0);
+        let _ = state.apply_bridge_update(
+            &online_update(1, &host_a, 1, DaemonSnapshot::default())?,
+            t0,
+        );
+        let _ = state.apply_bridge_update(
+            &online_update(2, &host_b, 1, DaemonSnapshot::default())?,
+            t0,
+        );
 
         assert!(!state.dismiss_topmost_overlay());
         state.open_new_workspace_modal();
@@ -1138,12 +1177,12 @@ mod tests {
 
         // Taking host-a offline reconciles modal selected_host to host-b without closing modal.
         let _ = state.apply_bridge_update(
-            &BridgeUpdate::WentOffline {
+            &sequenced(3, BridgeUpdate::WentOffline {
                 machine: host_a,
                 attempt: 1,
                 next_retry_at: t0 + Duration::from_millis(500),
                 reason: "down".to_owned(),
-            },
+            }),
             t0,
         );
         let Some(OverlayState::NewWorkspace(modal)) = state.overlay() else {
@@ -1176,7 +1215,7 @@ mod tests {
 
         let mut app = AppState::from_machines(&cfgs);
         let _ = app.apply_bridge_update(
-            &online_update(&host_a, 1, DaemonSnapshot {
+            &online_update(1, &host_a, 1, DaemonSnapshot {
                 configured_harnesses: vec![HarnessKind::Agy, HarnessKind::Opencode],
                 workspaces: vec![ws(1, "old-ws", 10, 10)?, ws(2, "kept-ws", 20, 20)?],
                 tabs: vec![terminal_tab(10, 1, 10)?, terminal_tab(20, 2, 20)?],
@@ -1236,8 +1275,13 @@ mod tests {
         )?;
         let _ = bridge.on_transport_disconnected(&host_b, "unreachable", t0)?;
 
-        let view = BridgeViewSnapshot::from_state_and_attachments(&bridge, &BTreeMap::new());
+        let view = BridgeViewSnapshot::from_state_and_attachments(
+            &bridge,
+            &BTreeMap::new(),
+            BridgeUpdateSeq::new(5),
+        );
         let fx = app.apply_view_snapshot(&view);
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(5));
         assert_eq!(fx.reconnected_machines, vec![host_a.clone()]);
         assert!(fx.offline_machines.is_empty());
         assert_eq!(fx.removed_workspaces, vec![ws1]);
@@ -1298,12 +1342,22 @@ mod tests {
             }),
             t0 + Duration::from_secs(1),
         )?;
-        let view_swapped =
-            BridgeViewSnapshot::from_state_and_attachments(&bridge, &BTreeMap::new());
+        let view_swapped = BridgeViewSnapshot::from_state_and_attachments(
+            &bridge,
+            &BTreeMap::new(),
+            BridgeUpdateSeq::new(8),
+        );
         let fx_swapped = app.apply_view_snapshot(&view_swapped);
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(8));
         assert_eq!(fx_swapped.offline_machines, vec![host_a.clone()]);
         assert_eq!(fx_swapped.reconnected_machines, vec![host_b]);
         assert_eq!(fx_swapped.removed_workspaces, vec![ws2]);
+        assert_eq!(app.selected_workspace(), None);
+
+        // Stale snapshot with update_seq < applied_update_seq is ignored cleanly.
+        let fx_stale = app.apply_view_snapshot(&view);
+        assert_eq!(fx_stale, AppUpdateEffects::default());
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(8));
         assert_eq!(app.selected_workspace(), None);
 
         // Offline/unknown workspace actions return false.
@@ -1332,6 +1386,126 @@ mod tests {
         let _ = app.push_banner(BannerKind::Info, "copied", t0);
         app.dismiss_banner();
         assert!(app.active_banner().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_updates_covered_by_snapshot_are_discarded_while_newer_updates_apply()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let cfgs = vec![machine_cfg("host-a", "tcp://100.64.0.1:7640")?];
+        let host_a = MachineName::try_new("host-a")?;
+        let t0 = Instant::now();
+
+        let mut bridge = ClientBridgeState::from_machines(&cfgs)?;
+        let _ = bridge.on_transport_connected(&host_a)?;
+        let hello = bridge.on_server_frame(
+            &host_a,
+            ServerFrame::Control(ServerControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                machine_name: host_a.clone(),
+                boot_id: BootId::try_new("boot-a")?,
+            }),
+            t0,
+        )?;
+        let Some(crate::bridge::BridgeAction {
+            action:
+                crate::bridge::MachineAction::SendFrame(ClientFrame::Control(ClientControl::Request {
+                    id: snap_id,
+                    op: RequestOp::GetSnapshot,
+                })),
+            ..
+        }) = hello.actions.first()
+        else {
+            return Err("expected GetSnapshot request".into());
+        };
+        let live_snapshot = DaemonSnapshot {
+            configured_harnesses: vec![HarnessKind::Agy],
+            workspaces: vec![ws(1, "repo", 10, 10)?],
+            tabs: vec![terminal_tab(10, 1, 10)?, terminal_tab(11, 1, 20)?],
+        };
+        let _ = bridge.on_server_frame(
+            &host_a,
+            ServerFrame::Control(ServerControl::Response {
+                id: *snap_id,
+                result: Ok(ResponseBody::Snapshot {
+                    seq: SeqNo::new(10),
+                    snapshot: live_snapshot,
+                }),
+            }),
+            t0,
+        )?;
+
+        let mut app = AppState::from_machines(&cfgs);
+        let view = BridgeViewSnapshot::from_state_and_attachments(
+            &bridge,
+            &BTreeMap::new(),
+            BridgeUpdateSeq::new(10),
+        );
+        let fx_snap = app.apply_view_snapshot(&view);
+        assert_eq!(fx_snap.reconnected_machines, vec![host_a.clone()]);
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(10));
+
+        let ws_key = WorkspaceKey {
+            machine: host_a.clone(),
+            workspace_id: WorkspaceId::from_bytes([1; 16]),
+        };
+        assert_eq!(app.workspace_open_tab_count(&ws_key), 2);
+
+        // Older queued updates (WentOffline seq 6, BecameOnline seq 7, DaemonEventApplied seq 8,
+        // SnapshotResynced seq 9 without live tab 11, and covered Lagged seq 10) must ALL be
+        // discarded with zero effects and zero state mutation.
+        let older_updates = vec![
+            sequenced(6, BridgeUpdate::WentOffline {
+                machine: host_a.clone(),
+                attempt: 1,
+                next_retry_at: t0 + Duration::from_millis(500),
+                reason: "old drop".to_owned(),
+            }),
+            online_update(7, &host_a, 7, DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws(1, "repo", 10, 10)?],
+                tabs: Vec::new(),
+            })?,
+            sequenced(8, BridgeUpdate::DaemonEventApplied {
+                machine: host_a.clone(),
+                seq: SeqNo::new(8),
+                event: DaemonEvent::TabRemoved {
+                    tab_id: TabId::from_bytes([11; 16]),
+                },
+            }),
+            sequenced(9, BridgeUpdate::SnapshotResynced {
+                machine: host_a.clone(),
+                seq: SeqNo::new(9),
+                snapshot: DaemonSnapshot {
+                    configured_harnesses: vec![HarnessKind::Agy],
+                    workspaces: vec![ws(1, "repo", 10, 10)?],
+                    tabs: vec![terminal_tab(10, 1, 10)?],
+                },
+            }),
+            sequenced(10, BridgeUpdate::Lagged { dropped_count: 4 }),
+        ];
+
+        for env in &older_updates {
+            let fx = app.apply_bridge_update(env, t0);
+            assert_eq!(fx, AppUpdateEffects::default());
+            assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(10));
+            assert_eq!(app.workspace_open_tab_count(&ws_key), 2);
+        }
+
+        // A post-snapshot update (seq 11) applies cleanly on top of the recovered state.
+        let fx_next = app.apply_bridge_update(
+            &sequenced(11, BridgeUpdate::DaemonEventApplied {
+                machine: host_a,
+                seq: SeqNo::new(11),
+                event: DaemonEvent::TabUpserted {
+                    tab: terminal_tab(12, 1, 30)?,
+                },
+            }),
+            t0,
+        );
+        assert!(!fx_next.needs_snapshot_resync);
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(11));
+        assert_eq!(app.workspace_open_tab_count(&ws_key), 3);
         Ok(())
     }
 
@@ -1418,22 +1592,21 @@ mod tests {
                             workspaces,
                             tabs,
                         };
-                        let update = online_update(&machine, seq_counter, snapshot)
+                        let update = online_update(seq_counter, &machine, seq_counter, snapshot)
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                         seq_counter += 1;
                         let _ = app.apply_bridge_update(&update, t0);
                     },
                     StateStep::Offline(machine_idx) => {
                         let machine = cfgs[machine_idx].name.clone();
-                        let _ = app.apply_bridge_update(
-                            &BridgeUpdate::WentOffline {
-                                machine,
-                                attempt: 1,
-                                next_retry_at: t0 + Duration::from_millis(500),
-                                reason: "drop".to_owned(),
-                            },
-                            t0,
-                        );
+                        let update = sequenced(seq_counter, BridgeUpdate::WentOffline {
+                            machine,
+                            attempt: 1,
+                            next_retry_at: t0 + Duration::from_millis(500),
+                            reason: "drop".to_owned(),
+                        });
+                        seq_counter += 1;
+                        let _ = app.apply_bridge_update(&update, t0);
                     },
                     StateStep::CycleSpacesSort => app.cycle_spaces_sort(),
                     StateStep::CycleAgentsSort => app.cycle_agents_sort(),

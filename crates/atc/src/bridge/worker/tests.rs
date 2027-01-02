@@ -210,16 +210,16 @@ fn make_agent_tab(
 }
 
 async fn recv_update_timeout(
-    rx: &mut mpsc::Receiver<BridgeUpdate>,
+    rx: &mut mpsc::Receiver<SequencedBridgeUpdate>,
 ) -> Result<BridgeUpdate, Box<dyn core::error::Error>> {
-    let update = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+    let envelope = tokio::time::timeout(TEST_TIMEOUT, rx.recv())
         .await?
         .ok_or("updates channel closed unexpectedly")?;
-    Ok(update)
+    Ok(envelope.update)
 }
 
 async fn wait_for_update<F>(
-    rx: &mut mpsc::Receiver<BridgeUpdate>,
+    rx: &mut mpsc::Receiver<SequencedBridgeUpdate>,
     mut predicate: F,
 ) -> Result<BridgeUpdate, Box<dyn core::error::Error>>
 where
@@ -231,11 +231,11 @@ where
         if remaining.is_zero() {
             return Err("timed out waiting for matching BridgeUpdate".into());
         }
-        let update = tokio::time::timeout(remaining, rx.recv())
+        let envelope = tokio::time::timeout(remaining, rx.recv())
             .await?
             .ok_or("updates channel closed before matching BridgeUpdate")?;
-        if predicate(&update) {
-            return Ok(update);
+        if predicate(&envelope.update) {
+            return Ok(envelope.update);
         }
     }
 }
@@ -2218,5 +2218,272 @@ async fn pending_terminal_purged_on_tab_removed_workspace_removed_resync_and_wen
     assert_eq!(c2.data, vec![b'z'; 1_024]);
 
     handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn app_state_snapshot_recovery_discards_queued_lifecycle_event_and_lagged_updates()
+-> Result<(), Box<dyn core::error::Error>> {
+    use crate::app::{AppState, AppUpdateEffects, WorkspaceKey};
+
+    // Part 1: Multiple lifecycle updates (BecameOnline, ResyncRequested, SnapshotResynced,
+    // DaemonEventApplied, WentOffline, BecameOnline) queued in `channels.updates` while
+    // `snapshot_view()` is fetched and applied to `AppState`.
+    let peer = MockPeer::bind().await?;
+    let cfg = peer.machine_config("box")?;
+    let machine = cfg.name.clone();
+    let config = BridgeWorkerConfig {
+        update_channel_capacity: 16,
+        ..BridgeWorkerConfig::default()
+    };
+    let (handle, mut channels) = spawn_bridge_worker(core::slice::from_ref(&cfg), config)?;
+    let mut app = AppState::from_machines(core::slice::from_ref(&cfg));
+
+    let ws1 = make_workspace(1, "repo-1")?;
+    let ws2 = make_workspace(2, "repo-2")?;
+    let ws3 = make_workspace(3, "repo-3")?;
+    let tab1 = make_terminal_tab(10, 1)?;
+    let tab2 = make_terminal_tab(11, 1)?;
+    let tab3 = make_terminal_tab(12, 1)?;
+
+    // Initial connect with [ws1, tab1] (queues BecameOnline #1; leave unread).
+    let mut conn1 = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), DaemonSnapshot {
+            configured_harnesses: vec![HarnessKind::Agy],
+            workspaces: vec![ws1.clone()],
+            tabs: vec![tab1.clone()],
+        })
+        .await?;
+
+    // Trigger a sequence gap so the worker emits ResyncRequested + SnapshotResynced ([ws1, ws2], [tab1, tab2]).
+    conn1
+        .send_control(ServerControl::Event {
+            seq: SeqNo::new(5),
+            event: DaemonEvent::WorkspaceUpserted {
+                workspace: ws2.clone(),
+            },
+        })
+        .await?;
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: resync_id,
+        op: RequestOp::GetSnapshot,
+    })) = conn1.recv_frame().await?
+    else {
+        return Err("expected GetSnapshot resync request".into());
+    };
+    conn1
+        .send_control(ServerControl::Response {
+            id: resync_id,
+            result: Ok(ResponseBody::Snapshot {
+                seq: SeqNo::new(5),
+                snapshot: DaemonSnapshot {
+                    configured_harnesses: vec![HarnessKind::Agy],
+                    workspaces: vec![ws1.clone(), ws2.clone()],
+                    tabs: vec![tab1.clone(), tab2.clone()],
+                },
+            }),
+        })
+        .await?;
+
+    // Stream DaemonEventApplied adding live tab3 at seq 6 (all updates still unread in `channels.updates`).
+    conn1
+        .send_control(ServerControl::Event {
+            seq: SeqNo::new(6),
+            event: DaemonEvent::TabUpserted { tab: tab3.clone() },
+        })
+        .await?;
+
+    // Wait until the worker actor has processed seq 6, then fetch `snapshot_view()` while
+    // BecameOnline, ResyncRequested, SnapshotResynced (missing tab3), and DaemonEventApplied sit queued.
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let view = loop {
+        let candidate = handle.snapshot_view().await?;
+        if candidate
+            .machine_snapshot(&machine)
+            .is_some_and(|s| s.seq() == SeqNo::new(6))
+        {
+            break candidate;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let fx_snap = app.apply_view_snapshot(&view);
+    assert_eq!(fx_snap.reconnected_machines, vec![machine.clone()]);
+    assert_eq!(app.applied_update_seq(), view.update_seq());
+    let ws1_key = WorkspaceKey {
+        machine: machine.clone(),
+        workspace_id: ws1.workspace_id,
+    };
+    assert_eq!(app.workspace_open_tab_count(&ws1_key), 3);
+
+    // Drain every queued update into AppState: older SnapshotResynced / BecameOnline /
+    // DaemonEventApplied must be discarded with zero resyncs and zero removed live tabs.
+    let mut drained_count = 0usize;
+    let mut saw_snapshot_resynced = false;
+    while let Ok(env) = channels.updates.try_recv() {
+        assert!(env.seq <= view.update_seq());
+        if matches!(env.update, BridgeUpdate::SnapshotResynced { .. }) {
+            saw_snapshot_resynced = true;
+        }
+        let fx = app.apply_bridge_update(&env, Instant::now());
+        assert_eq!(fx, AppUpdateEffects::default());
+        drained_count += 1;
+    }
+    assert!(drained_count >= 4, "expected at least 4 queued updates");
+    assert!(saw_snapshot_resynced);
+    assert_eq!(app.workspace_open_tab_count(&ws1_key), 3);
+
+    // Drop peer -> reconnect -> fetch snapshot_view() before draining queued WentOffline + BecameOnline.
+    drop(conn1);
+    let mut conn2 = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(7), DaemonSnapshot {
+            configured_harnesses: vec![HarnessKind::Agy],
+            workspaces: vec![ws1.clone(), ws2.clone()],
+            tabs: vec![tab1.clone(), tab2.clone(), tab3.clone()],
+        })
+        .await?;
+    let view2 = loop {
+        let candidate = handle.snapshot_view().await?;
+        if candidate
+            .machine_snapshot(&machine)
+            .is_some_and(|s| s.seq() == SeqNo::new(7))
+        {
+            break candidate;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let fx_snap2 = app.apply_view_snapshot(&view2);
+    assert_eq!(fx_snap2.reconnected_machines, vec![machine.clone()]);
+    assert!(fx_snap2.offline_machines.is_empty());
+
+    let mut saw_went_offline = false;
+    while let Ok(env) = channels.updates.try_recv() {
+        assert!(env.seq <= view2.update_seq());
+        if matches!(env.update, BridgeUpdate::WentOffline { .. }) {
+            saw_went_offline = true;
+        }
+        let fx = app.apply_bridge_update(&env, Instant::now());
+        assert_eq!(fx, AppUpdateEffects::default());
+    }
+    assert!(saw_went_offline);
+    assert_eq!(app.workspace_open_tab_count(&ws1_key), 3);
+
+    // Post-snapshot live event (seq 8) applies cleanly on top of recovered state.
+    conn2
+        .send_control(ServerControl::Event {
+            seq: SeqNo::new(8),
+            event: DaemonEvent::WorkspaceUpserted {
+                workspace: ws3.clone(),
+            },
+        })
+        .await?;
+    let post_env = tokio::time::timeout(TEST_TIMEOUT, channels.updates.recv())
+        .await?
+        .ok_or("expected post-snapshot update")?;
+    assert!(post_env.seq > view2.update_seq());
+    let fx_post = app.apply_bridge_update(&post_env, Instant::now());
+    assert!(!fx_post.needs_snapshot_resync);
+    assert_eq!(app.sorted_workspaces().len(), 3);
+    assert_eq!(app.workspace_open_tab_count(&ws1_key), 3);
+
+    handle.shutdown().await;
+
+    // Part 2: Saturated 1-slot `updates` channel emits `Lagged` stamped with `lagged_through_seq`;
+    // a snapshot fetched after those drops covers that `Lagged`, so draining it does not trigger
+    // a redundant resync.
+    let lag_peer = MockPeer::bind().await?;
+    let lag_cfg = lag_peer.machine_config("lag-box")?;
+    let lag_machine = lag_cfg.name.clone();
+    let (lag_handle, mut lag_channels) =
+        spawn_bridge_worker(core::slice::from_ref(&lag_cfg), BridgeWorkerConfig {
+            update_channel_capacity: 1,
+            ..BridgeWorkerConfig::default()
+        })?;
+    let mut lag_app = AppState::from_machines(core::slice::from_ref(&lag_cfg));
+
+    let mut lag_conn = lag_peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), DaemonSnapshot {
+            configured_harnesses: Vec::new(),
+            workspaces: vec![make_workspace(1, "w1")?],
+            tabs: Vec::new(),
+        })
+        .await?;
+
+    // Leave BecameOnline unread to saturate the 1-slot channel, then emit 2 dropped events.
+    let lag_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while !lag_handle
+        .snapshot_view()
+        .await?
+        .is_machine_online(&lag_machine)
+    {
+        assert!(tokio::time::Instant::now() < lag_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for i in 2_u8..=3 {
+        lag_conn
+            .send_control(ServerControl::Event {
+                seq: SeqNo::new(u64::from(i)),
+                event: DaemonEvent::WorkspaceUpserted {
+                    workspace: make_workspace(i, &format!("w{i}"))?,
+                },
+            })
+            .await?;
+    }
+    let lag_view = loop {
+        let candidate = lag_handle.snapshot_view().await?;
+        if candidate
+            .machine_snapshot(&lag_machine)
+            .is_some_and(|s| s.seq() == SeqNo::new(3))
+        {
+            break candidate;
+        }
+        assert!(tokio::time::Instant::now() < lag_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Apply snapshot at update_seq == 3; then read BecameOnline (#1) and flushed Lagged (#3).
+    let _ = lag_app.apply_view_snapshot(&lag_view);
+    assert_eq!(lag_app.sorted_workspaces().len(), 3);
+
+    let queued_online = tokio::time::timeout(TEST_TIMEOUT, lag_channels.updates.recv())
+        .await?
+        .ok_or("expected queued BecameOnline")?;
+    assert_eq!(
+        lag_app.apply_bridge_update(&queued_online, Instant::now()),
+        AppUpdateEffects::default()
+    );
+    let queued_lag = tokio::time::timeout(TEST_TIMEOUT, lag_channels.updates.recv())
+        .await?
+        .ok_or("expected flushed Lagged")?;
+    assert!(matches!(queued_lag.update, BridgeUpdate::Lagged {
+        dropped_count: 2
+    }));
+    assert!(queued_lag.seq <= lag_view.update_seq());
+    // Covered Lagged must NOT trigger a redundant resync!
+    assert_eq!(
+        lag_app.apply_bridge_update(&queued_lag, Instant::now()),
+        AppUpdateEffects::default()
+    );
+
+    // Subsequent event (seq 4) applies cleanly.
+    lag_conn
+        .send_control(ServerControl::Event {
+            seq: SeqNo::new(4),
+            event: DaemonEvent::WorkspaceUpserted {
+                workspace: make_workspace(4, "w4")?,
+            },
+        })
+        .await?;
+    let next_env = tokio::time::timeout(TEST_TIMEOUT, lag_channels.updates.recv())
+        .await?
+        .ok_or("expected post-lag update")?;
+    assert!(next_env.seq > lag_view.update_seq());
+    let fx_next = lag_app.apply_bridge_update(&next_env, Instant::now());
+    assert!(!fx_next.needs_snapshot_resync);
+    assert_eq!(lag_app.sorted_workspaces().len(), 4);
+
+    lag_handle.shutdown().await;
     Ok(())
 }

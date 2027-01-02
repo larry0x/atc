@@ -25,7 +25,7 @@ mod tests {
     use {
         super::*,
         crate::{
-            bridge::{BridgeUpdate, ServerHelloMeta},
+            bridge::{BridgeUpdate, BridgeUpdateSeq, SequencedBridgeUpdate, ServerHelloMeta},
             components::banner::BannerKind,
             config::{MachineConfig, MachineEndpoint},
         },
@@ -85,16 +85,19 @@ mod tests {
         };
 
         let effects = app.apply_bridge_update(
-            &BridgeUpdate::BecameOnline {
-                machine: host_a.clone(),
-                hello: ServerHelloMeta {
-                    protocol_version: PROTOCOL_VERSION,
-                    server_machine_name: host_a.clone(),
-                    boot_id: BootId::try_new("boot-a")?,
+            &SequencedBridgeUpdate {
+                seq: BridgeUpdateSeq::new(1),
+                update: BridgeUpdate::BecameOnline {
+                    machine: host_a.clone(),
+                    hello: ServerHelloMeta {
+                        protocol_version: PROTOCOL_VERSION,
+                        server_machine_name: host_a.clone(),
+                        boot_id: BootId::try_new("boot-a")?,
+                    },
+                    seq: SeqNo::new(1),
+                    snapshot,
+                    reboot_detected: false,
                 },
-                seq: SeqNo::new(1),
-                snapshot,
-                reboot_detected: false,
             },
             t0,
         );
