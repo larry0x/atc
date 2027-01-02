@@ -67,7 +67,8 @@ pub use {
     input::{
         InputField, InputFieldState, InputFieldStyle, RadioCard, RadioCardStyle, SelectTrigger,
         SelectTriggerState, SelectTriggerStyle, TextInputState, clamp_cursor_to_char_boundary,
-        resolve_input_field_style, resolve_radio_card_style, resolve_select_trigger_style,
+        effective_input_field_state, effective_select_trigger_state, resolve_input_field_style,
+        resolve_radio_card_style, resolve_select_trigger_style,
     },
     list_row::{
         AgentRow, ListRowStyle, Tab, TabCloseButton, TabCloseState, TabCloseVisual, TabKind,
@@ -75,9 +76,10 @@ pub use {
         resolve_tab_style, resolve_workspace_row_style,
     },
     menu::{
-        DropdownMenu, HostOptionRow, HostOptionState, HostOptionStyle, MenuActionItem,
-        PathSuggestionKind, PathSuggestionRow, PathSuggestionStyle, WorkspaceCloseState,
-        WorkspaceContextMenu, resolve_host_option_style, resolve_path_suggestion_style,
+        DROPDOWN_OVERLAY_PRIORITY, DropdownMenu, HOST_NAME_MAX_WIDTH_FRACTION, HostOptionRow,
+        HostOptionState, HostOptionStyle, MenuActionItem, PathSuggestionKind, PathSuggestionRow,
+        PathSuggestionStyle, WorkspaceCloseState, WorkspaceContextMenu, resolve_host_option_style,
+        resolve_path_suggestion_style, should_dismiss_dropdown_on_mouse_down_out,
     },
     modal::{ConfirmationModal, ModalTone},
     theme::{
