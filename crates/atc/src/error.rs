@@ -130,6 +130,18 @@ pub enum ClientError {
 
     #[error("invalid client configuration: {reason}")]
     InvalidConfig { reason: String },
+
+    #[error("failed to initialize background Tokio bridge runtime: {source}")]
+    RuntimeInit {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("failed to start multi-machine bridge worker: {source}")]
+    BridgeStart {
+        #[source]
+        source: crate::bridge::BridgeError,
+    },
 }
 
 #[cfg(test)]
@@ -174,5 +186,17 @@ mod tests {
             },
         };
         assert!(invalid_endpoint.source().is_some());
+
+        let runtime_init = ClientError::RuntimeInit {
+            source: std::io::Error::other("runtime failure"),
+        };
+        assert!(runtime_init.source().is_some());
+
+        let bridge_start = ClientError::BridgeStart {
+            source: crate::bridge::BridgeError::DuplicateMachineName {
+                name: atc_protocol::MachineName::try_new("local").expect("valid machine name"),
+            },
+        };
+        assert!(bridge_start.source().is_some());
     }
 }

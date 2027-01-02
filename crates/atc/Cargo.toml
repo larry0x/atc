@@ -18,8 +18,3 @@ tracing       = { workspace = true }
 [dev-dependencies]
 atcd     = { path = "../atcd" }
 proptest = { workspace = true }
-
-# TODO(Phase 6): Remove this allow once `clap` and `gpui_platform` are consumed
-# by `main` and `cli`.
-[lints.cargo]
-unused_dependencies = "allow"

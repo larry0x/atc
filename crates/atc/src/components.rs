@@ -18,7 +18,8 @@
 //! | `UI/IconButton` | [`IconButton`], [`IconButtonKind`] | [`button`] |
 //! | `UI/ModeToggler` | [`ModeToggler`], [`DirectoryMode`] | [`button`] |
 //! | `UI/SortButton` | [`SortButton`], [`WorkspaceSortOrder`], [`AgentSortOrder`] | [`button`] |
-//! | `UI/SidebarTopBar` (`SplitMode`) | [`SplitToggle`], [`SplitMode`] | [`button`] |
+//! | `UI/SidebarTopBar` (`SplitMode`) | [`SidebarTopBar`], [`SidebarWindowControls`], [`SplitToggle`], [`SplitMode`] | [`chrome`], [`button`] |
+//! | `UI/TabStripOverflowFade` | [`TabStripOverflowFade`] | [`chrome`] |
 //! | `UI/Pill` | [`Pill`], [`PillTone`] | [`badge`] |
 //! | `UI/CodeTag` | [`CodeTag`], [`CodeTagTone`] | [`badge`] |
 //! | `UI/WorkspaceRow` | [`WorkspaceRow`], [`WorkspaceRowState`] | [`list_row`] |
@@ -37,6 +38,7 @@
 pub mod badge;
 pub mod banner;
 pub mod button;
+pub mod chrome;
 pub mod icons;
 pub mod input;
 pub mod list_row;
@@ -63,6 +65,10 @@ pub use {
         SplitToggleStyle, WorkspaceSortOrder, format_diff_segment_label, resolve_button_style,
         resolve_mode_segment_style, resolve_split_toggle_style,
     },
+    chrome::{
+        SidebarTopBar, SidebarTopBarLayout, SidebarWindowControls, TAB_STRIP_FADE_SLICE_COUNT,
+        TabStripOverflowFade, resolve_sidebar_top_bar_layout, tab_strip_fade_alphas,
+    },
     icons::{AtcAssetSource, IconName},
     input::{
         InputField, InputFieldState, InputFieldStyle, RadioCard, RadioCardStyle, SelectTrigger,
@@ -85,7 +91,7 @@ pub use {
     theme::{
         AnsiColor, ColorToken, RgbaColor, SCRIM_BACKDROP_ALPHA, TerminalPalette, Theme, UiPalette,
     },
-    tokens::{Elevation, IconSize, LayoutMetric, Radius, Space, Stroke},
+    tokens::{Elevation, IconSize, LayoutMetric, Radius, Space, Stroke, clamp_popover_origin},
     typography::{
         DEFAULT_MONO_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontRole, TypeScale, TypeWeight,
         Typography,

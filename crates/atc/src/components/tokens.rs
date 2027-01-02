@@ -1,6 +1,6 @@
 use {
     crate::components::theme::{ColorToken, Theme},
-    gpui::{BoxShadow, Pixels, point},
+    gpui::{BoxShadow, Pixels, Point, point},
 };
 
 /// Sealed pixel constructor accessible strictly within `crate::components`.
@@ -232,6 +232,26 @@ pub enum LayoutMetric {
     TabCloseSize,
     /// `12px` (`UI/SidebarTopBar`) — window traffic-light circle diameter.
     TrafficDotSize,
+    /// `12px` (`UI/SidebarTopBar`) — macOS native traffic-light `(x, y)` inset.
+    TrafficLightInset,
+    /// `68px` (`UI/SidebarTopBar`) — reserved left-hand inset on macOS for native traffic lights.
+    TrafficLightReservedW,
+    /// `1440px` — default initial width of the main `atc` desktop window.
+    MainWindowW,
+    /// `860px` — default initial height of the main `atc` desktop window.
+    MainWindowH,
+    /// `960px` — minimum width of the main `atc` desktop window.
+    MainWindowMinW,
+    /// `600px` — minimum height of the main `atc` desktop window.
+    MainWindowMinH,
+    /// `240px` — default bottom `Agents` section height in the left-hand sidebar.
+    AgentsSectionH,
+    /// `64px` (`UI/TabStripOverflowFade`) — scrollable tab-strip right-edge fade width.
+    TabStripFadeW,
+    /// `4px` (`UI/TabStripOverflowFade`) — width of each of the `16` fade slices.
+    TabStripFadeSliceW,
+    /// `66px` (`UI/WorkspaceContextMenu`) — estimated context menu height for viewport clamping.
+    ContextMenuEstH,
     /// `6px` (`UI/Tab`) — unsaved dirty-file dot diameter.
     DirtyDotSize,
     /// `6px` (`Scale/ShadowY`) — floating drop-shadow vertical offset.
@@ -252,7 +272,7 @@ pub enum LayoutMetric {
 
 impl LayoutMetric {
     /// All sealed layout metrics.
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 47] = [
         Self::HeaderH,
         Self::SidebarW,
         Self::FileTreeW,
@@ -282,6 +302,16 @@ impl LayoutMetric {
         Self::TabMaxW,
         Self::TabCloseSize,
         Self::TrafficDotSize,
+        Self::TrafficLightInset,
+        Self::TrafficLightReservedW,
+        Self::MainWindowW,
+        Self::MainWindowH,
+        Self::MainWindowMinW,
+        Self::MainWindowMinH,
+        Self::AgentsSectionH,
+        Self::TabStripFadeW,
+        Self::TabStripFadeSliceW,
+        Self::ContextMenuEstH,
         Self::DirtyDotSize,
         Self::ShadowY,
         Self::ShadowBlur,
@@ -324,6 +354,16 @@ impl LayoutMetric {
             Self::TabMaxW => 220,
             Self::TabCloseSize => 18,
             Self::TrafficDotSize => 12,
+            Self::TrafficLightInset => 12,
+            Self::TrafficLightReservedW => 68,
+            Self::MainWindowW => 1440,
+            Self::MainWindowH => 860,
+            Self::MainWindowMinW => 960,
+            Self::MainWindowMinH => 600,
+            Self::AgentsSectionH => 240,
+            Self::TabStripFadeW => 64,
+            Self::TabStripFadeSliceW => 4,
+            Self::ContextMenuEstH => 66,
             Self::DirtyDotSize => 6,
             Self::ShadowY => 6,
             Self::ShadowBlur => 20,
@@ -378,6 +418,53 @@ impl Elevation {
     }
 }
 
+/// Computes a viewport-clamped top-left origin for a floating popover of dimensions
+/// `(popover_w, popover_h)` anchored at runtime pointer coordinates `(anchor_x, anchor_y)`.
+///
+/// Keeps an `8px` ([`Space::Space2`]) inset from all four viewport edges whenever the viewport is
+/// large enough to accommodate the popover plus margins, and falls back smoothly to `0px` when the
+/// viewport is tighter than the popover. Feature modules use this helper instead of invoking
+/// `gpui::px` directly.
+pub fn clamp_popover_origin(
+    anchor_x: f32,
+    anchor_y: f32,
+    popover_w: LayoutMetric,
+    popover_h: LayoutMetric,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Point<Pixels> {
+    let margin = f32::from(Space::Space2.pixels_u16());
+    let x = clamp_axis(
+        anchor_x,
+        f32::from(popover_w.pixels_u16()),
+        viewport_w,
+        margin,
+    );
+    let y = clamp_axis(
+        anchor_y,
+        f32::from(popover_h.pixels_u16()),
+        viewport_h,
+        margin,
+    );
+    point(sealed_px(x), sealed_px(y))
+}
+
+fn clamp_axis(anchor: f32, size: f32, viewport: f32, margin: f32) -> f32 {
+    let anchor = if anchor.is_finite() {
+        anchor
+    } else {
+        0.0
+    };
+    let viewport = if viewport.is_finite() {
+        viewport.max(0.0)
+    } else {
+        0.0
+    };
+    let max_pos = (viewport - size - margin).max(0.0);
+    let min_pos = margin.min(max_pos);
+    anchor.clamp(min_pos, max_pos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,7 +505,7 @@ mod tests {
             assert!(pair[0].px() < pair[1].px());
         }
 
-        assert_eq!(LayoutMetric::ALL.len(), 37);
+        assert_eq!(LayoutMetric::ALL.len(), 47);
         assert_eq!(LayoutMetric::HeaderH.pixels_u16(), 36);
         assert_eq!(LayoutMetric::SidebarW.pixels_u16(), 220);
         assert_eq!(LayoutMetric::FileTreeW.pixels_u16(), 240);
@@ -448,6 +535,16 @@ mod tests {
         assert_eq!(LayoutMetric::TabMaxW.pixels_u16(), 220);
         assert_eq!(LayoutMetric::TabCloseSize.pixels_u16(), 18);
         assert_eq!(LayoutMetric::TrafficDotSize.pixels_u16(), 12);
+        assert_eq!(LayoutMetric::TrafficLightInset.pixels_u16(), 12);
+        assert_eq!(LayoutMetric::TrafficLightReservedW.pixels_u16(), 68);
+        assert_eq!(LayoutMetric::MainWindowW.pixels_u16(), 1440);
+        assert_eq!(LayoutMetric::MainWindowH.pixels_u16(), 860);
+        assert_eq!(LayoutMetric::MainWindowMinW.pixels_u16(), 960);
+        assert_eq!(LayoutMetric::MainWindowMinH.pixels_u16(), 600);
+        assert_eq!(LayoutMetric::AgentsSectionH.pixels_u16(), 240);
+        assert_eq!(LayoutMetric::TabStripFadeW.pixels_u16(), 64);
+        assert_eq!(LayoutMetric::TabStripFadeSliceW.pixels_u16(), 4);
+        assert_eq!(LayoutMetric::ContextMenuEstH.pixels_u16(), 66);
         assert_eq!(LayoutMetric::DirtyDotSize.pixels_u16(), 6);
         assert_eq!(LayoutMetric::ShadowY.pixels_u16(), 6);
         assert_eq!(LayoutMetric::ShadowBlur.pixels_u16(), 20);
@@ -460,5 +557,47 @@ mod tests {
             assert!(metric.pixels_u16() > 0);
             assert!(metric.px() > Space::Zero.px());
         }
+    }
+
+    #[test]
+    fn clamp_popover_origin_clamps_all_four_edges_and_degenerate_viewports() {
+        let vw = 1440.0;
+        let vh = 860.0;
+        let w = LayoutMetric::ContextMenuW;
+        let h = LayoutMetric::ContextMenuEstH;
+
+        // Interior point stays unchanged.
+        let interior = clamp_popover_origin(180.0, 220.0, w, h, vw, vh);
+        assert_eq!(f32::from(interior.x), 180.0);
+        assert_eq!(f32::from(interior.y), 220.0);
+
+        // Top-left overflow clamps to the 8px inset.
+        let top_left = clamp_popover_origin(-20.0, 0.0, w, h, vw, vh);
+        assert_eq!(f32::from(top_left.x), 8.0);
+        assert_eq!(f32::from(top_left.y), 8.0);
+
+        // Bottom-right overflow clamps to `viewport - popover - 8px`.
+        let bottom_right = clamp_popover_origin(1430.0, 855.0, w, h, vw, vh);
+        assert_eq!(f32::from(bottom_right.x), 1440.0 - 276.0 - 8.0);
+        assert_eq!(f32::from(bottom_right.y), 860.0 - 66.0 - 8.0);
+
+        // Right edge with valid Y, and bottom edge with valid X.
+        let right_edge = clamp_popover_origin(1300.0, 120.0, w, h, vw, vh);
+        assert_eq!(f32::from(right_edge.x), 1440.0 - 276.0 - 8.0);
+        assert_eq!(f32::from(right_edge.y), 120.0);
+
+        let bottom_edge = clamp_popover_origin(120.0, 840.0, w, h, vw, vh);
+        assert_eq!(f32::from(bottom_edge.x), 120.0);
+        assert_eq!(f32::from(bottom_edge.y), 860.0 - 66.0 - 8.0);
+
+        // Viewport narrower/shorter than popover falls back cleanly to 0px without panicking.
+        let tiny = clamp_popover_origin(50.0, 50.0, w, h, 200.0, 40.0);
+        assert_eq!(f32::from(tiny.x), 0.0);
+        assert_eq!(f32::from(tiny.y), 0.0);
+
+        // Non-finite inputs sanitize to bounded non-negative coordinates.
+        let nan_origin = clamp_popover_origin(f32::NAN, f32::INFINITY, w, h, vw, vh);
+        assert_eq!(f32::from(nan_origin.x), 8.0);
+        assert_eq!(f32::from(nan_origin.y), 8.0);
     }
 }

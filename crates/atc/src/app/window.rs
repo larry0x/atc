@@ -1,0 +1,1296 @@
+//! GPUI main desktop window shell (`AtcWindow`) wiring [`AppState`] to the multi-machine
+//! [`BridgeHandle`], left-hand `Spaces`/`Agents` sidebar, split/merged session tab strip,
+//! structural Phase 7 Code & Diff placeholders, workspace context menu, and single-slot passive
+//! notification banner.
+
+use {
+    crate::{
+        app::{AppState, OverlayState, WorkspaceKey},
+        bridge::{BridgeCallError, BridgeChannels, BridgeHandle},
+        components::{
+            AgentRow, Banner, BannerKind, Button, ButtonTone, ColorToken,
+            DROPDOWN_OVERLAY_PRIORITY, DirectoryMode, Elevation, FontRole, IconButton,
+            LayoutMetric, ModeToggler, Pill, Radius, SidebarTopBar, SortButton, Space, SplitMode,
+            Stroke, Tab, TabKind, TabStripOverflowFade, Theme, TypeScale, TypeWeight,
+            WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
+            clamp_popover_origin,
+        },
+        config::MachineConfig,
+    },
+    atc_protocol::{
+        ActivityStatus, MachineName, RequestOp, TabDetails, TabRecord, WorkspaceGitSummary,
+    },
+    gpui::{
+        Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+        MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+        Task, Window, WindowControlArea, deferred, div,
+    },
+    std::time::Instant,
+};
+
+/// Maximum consecutive inline snapshot-resync attempts for a single lag/mismatch trigger.
+const MAX_INLINE_RESYNC_ATTEMPTS: usize = 3;
+
+/// GPUI deferred overlay priority for the floating passive notification [`Banner`].
+const BANNER_OVERLAY_PRIORITY: usize = 2;
+
+/// GPUI deferred overlay priority for modal dialogs over the backdrop scrim.
+const MODAL_OVERLAY_PRIORITY: usize = 3;
+
+/// Resolves the Git branch subtitle rendered on [`WorkspaceRow`].
+///
+/// - Returns `None` when the workspace is not inside a Git working tree (`git_summary == None`) so
+///   `WorkspaceRow` omits the branch row and collapses to its `34px` compact height.
+/// - Returns `Some(branch)` when `head_branch` is present and non-empty, or `Some("HEAD")` for a
+///   detached `HEAD` / unborn repository inside a Git working tree.
+pub fn resolve_workspace_branch_label(git_summary: Option<&WorkspaceGitSummary>) -> Option<&str> {
+    let summary = git_summary?;
+    let branch = summary
+        .head_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("HEAD");
+    Some(branch)
+}
+
+/// Coerces the requested [`DirectoryMode`] to [`DirectoryMode::Code`] when the selected workspace
+/// is not a Git repository per Section `5.4.4` of `docs/spec.md`.
+pub const fn effective_directory_mode(
+    requested: DirectoryMode,
+    is_git_repo: bool,
+) -> DirectoryMode {
+    if is_git_repo {
+        requested
+    } else {
+        DirectoryMode::Code
+    }
+}
+
+/// Maps a persisted session [`TabRecord`] to its corresponding close RPC [`RequestOp`].
+pub const fn close_tab_request_op(tab: &TabRecord) -> RequestOp {
+    match &tab.details {
+        TabDetails::Terminal => RequestOp::CloseTerminalTab { tab_id: tab.tab_id },
+        TabDetails::Agent(_) => RequestOp::CloseAgentTab { tab_id: tab.tab_id },
+    }
+}
+
+/// Maps a persisted session [`TabRecord`] to its visual [`TabKind`].
+pub const fn tab_kind_for_record(tab: &TabRecord) -> TabKind {
+    match &tab.details {
+        TabDetails::Terminal => TabKind::Terminal,
+        TabDetails::Agent(_) => TabKind::Agent,
+    }
+}
+
+/// Returns the spec-defined empty-state copy when a selected workspace has zero open tabs.
+pub const fn empty_tab_strip_message(split_mode: SplitMode) -> &'static str {
+    match split_mode {
+        SplitMode::Split => "No open tabs",
+        SplitMode::Merged => "No open tabs or files",
+    }
+}
+
+/// Formats an asynchronous RPC failure into a concise passive [`BannerKind::Error`] message.
+pub fn format_rpc_error_banner(action: &str, err: &BridgeCallError) -> String {
+    match err {
+        BridgeCallError::Rpc(rpc_err) => format!("Failed to {action}: {}", rpc_err.message),
+        other => format!("Failed to {action}: {other}"),
+    }
+}
+
+/// Applies ATC's sealed typography role, scale, and weight to a GPUI [`Styled`] container.
+fn styled_text<E: Styled>(
+    element: E,
+    theme: &Theme,
+    role: FontRole,
+    scale: TypeScale,
+    weight: TypeWeight,
+) -> E {
+    element
+        .font_family(theme.typography().family(role))
+        .text_size(scale.font_size())
+        .line_height(scale.line_height())
+        .font_weight(weight.font_weight())
+}
+
+/// Root GPUI desktop window entity for `atc`.
+pub struct AtcWindow {
+    state: AppState,
+    bridge: BridgeHandle,
+    focus_handle: FocusHandle,
+    directory_mode: DirectoryMode,
+    _bridge_updates_task: Task<()>,
+    // TODO(PR 6.5): Replace this drain task with live `alacritty_terminal` GPU cell feeding.
+    _terminal_output_drain_task: Task<()>,
+}
+
+impl AtcWindow {
+    /// Constructs [`AtcWindow`] from configured `machines` and a spawned bridge pair, starting
+    /// event-driven GPUI tasks to consume [`BridgeChannels::updates`] and drain
+    /// [`BridgeChannels::terminal_output`].
+    pub fn new(
+        machines: &[MachineConfig],
+        bridge: BridgeHandle,
+        channels: BridgeChannels,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = AppState::from_machines(machines);
+        let focus_handle = cx.focus_handle();
+
+        let bridge_for_updates = bridge.clone();
+        let bridge_updates_task = cx.spawn(async move |this, cx| {
+            let mut updates_rx = channels.updates;
+            while let Some(envelope) = updates_rx.recv().await {
+                let needs_resync = match this.update(cx, |window_state, cx| {
+                    let effects = window_state
+                        .state
+                        .apply_bridge_update(&envelope, Instant::now());
+                    cx.notify();
+                    effects.needs_snapshot_resync
+                }) {
+                    Ok(flag) => flag,
+                    Err(_) => break,
+                };
+
+                if needs_resync {
+                    for attempt in 0..MAX_INLINE_RESYNC_ATTEMPTS {
+                        match bridge_for_updates.snapshot_view().await {
+                            Ok(view) => {
+                                match this.update(cx, |window_state, cx| {
+                                    let effects = window_state.state.apply_view_snapshot(&view);
+                                    cx.notify();
+                                    effects.needs_snapshot_resync
+                                }) {
+                                    Ok(false) => break,
+                                    Ok(true) => {
+                                        if attempt + 1 == MAX_INLINE_RESYNC_ATTEMPTS {
+                                            tracing::warn!(
+                                                "bridge snapshot resync remained stale after {MAX_INLINE_RESYNC_ATTEMPTS} attempts"
+                                            );
+                                        }
+                                    },
+                                    Err(_) => return,
+                                }
+                            },
+                            Err(err) => {
+                                tracing::warn!("bridge snapshot resync failed: {err}");
+                                if this
+                                    .update(cx, |window_state, cx| {
+                                        let msg = format_rpc_error_banner("resync daemon state", &err);
+                                        window_state.push_banner(BannerKind::Error, &msg, cx);
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                break;
+                            },
+                        }
+                    }
+                }
+            }
+        });
+
+        // TODO(PR 6.5): Drain terminal output chunks until PR 6.5 wires `alacritty_terminal`
+        // rendering so the bridge worker never observes a closed or saturated receiver.
+        let terminal_output_drain_task = cx.spawn(async move |_this, _cx| {
+            let mut terminal_rx = channels.terminal_output;
+            while terminal_rx.recv().await.is_some() {}
+        });
+
+        Self {
+            state,
+            bridge,
+            focus_handle,
+            directory_mode: DirectoryMode::Code,
+            _bridge_updates_task: bridge_updates_task,
+            _terminal_output_drain_task: terminal_output_drain_task,
+        }
+    }
+
+    /// Returns the root window [`FocusHandle`].
+    pub const fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    fn push_banner(&mut self, kind: BannerKind, text: &str, cx: &mut Context<Self>) {
+        let id = self.state.push_banner(kind, text, Instant::now());
+        let delay = kind.auto_dismiss_duration();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            if this
+                .update(cx, |window_state, cx| {
+                    if window_state.state.dismiss_banner_if_id(id) {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                // Window closed before passive banner timer elapsed.
+            }
+        })
+        .detach();
+    }
+
+    fn request_close_tab(&mut self, machine: MachineName, op: RequestOp, cx: &mut Context<Self>) {
+        let bridge = self.bridge.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = bridge.call(&machine, op).await {
+                let msg = format_rpc_error_banner("close tab", &err);
+                if this
+                    .update(cx, |window_state, cx| {
+                        window_state.push_banner(BannerKind::Error, &msg, cx);
+                    })
+                    .is_err()
+                {
+                    // Window closed before RPC completed.
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn request_close_workspace(&mut self, workspace: WorkspaceKey, cx: &mut Context<Self>) {
+        self.state.close_overlay();
+        cx.notify();
+
+        let bridge = self.bridge.clone();
+        cx.spawn(async move |this, cx| {
+            let op = RequestOp::CloseWorkspace {
+                workspace_id: workspace.workspace_id,
+            };
+            if let Err(err) = bridge.call(&workspace.machine, op).await {
+                let msg = format_rpc_error_banner("close workspace", &err);
+                if this
+                    .update(cx, |window_state, cx| {
+                        window_state.push_banner(BannerKind::Error, &msg, cx);
+                    })
+                    .is_err()
+                {
+                    // Window closed before RPC completed.
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn selected_workspace_is_git_repo(&self, key: &WorkspaceKey) -> bool {
+        self.state
+            .machine(&key.machine)
+            .and_then(|replica| replica.snapshot())
+            .and_then(|snapshot| {
+                snapshot
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.workspace_id == key.workspace_id)
+            })
+            .is_some_and(|ws| ws.git_summary.is_some())
+    }
+
+    fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let top_bar = SidebarTopBar::new("sidebar-top-bar", self.state.split_mode())
+            .split_toggle_visible(self.state.is_split_toggle_visible())
+            .on_toggle_split(cx.listener(|this, _event, _window, cx| {
+                this.state.toggle_split_mode();
+                cx.notify();
+            }));
+
+        // Spaces section header + scrollable flat multi-machine list.
+        let spaces_header = div()
+            .w_full()
+            .px(Space::Space2.px())
+            .pt(Space::Space2.px())
+            .pb(Space::Space1.px())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                styled_text(
+                    div(),
+                    theme,
+                    FontRole::Ui,
+                    TypeScale::Sm,
+                    TypeWeight::Semibold,
+                )
+                .pl(Space::Space1.px())
+                .text_color(theme.color(ColorToken::InkMuted))
+                .child("Spaces"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(Space::Space1.px())
+                    .child(
+                        SortButton::for_workspaces("spaces-sort", self.state.spaces_sort())
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.state.cycle_spaces_sort();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        IconButton::plus("spaces-new-workspace").on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.state.open_new_workspace_modal();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+
+        let mut spaces_list = div()
+            .id("spaces-scroll-list")
+            .flex_1()
+            .w_full()
+            .min_h(Space::Zero.px())
+            .overflow_y_scroll()
+            .px(Space::Space2.px())
+            .pb(Space::Space2.px())
+            .flex()
+            .flex_col()
+            .gap(Space::Space1.px());
+
+        for item in self.state.sorted_workspaces() {
+            let ws_key = WorkspaceKey {
+                machine: item.machine_name.clone(),
+                workspace_id: item.workspace.workspace_id,
+            };
+            let selected = self.state.selected_workspace() == Some(&ws_key);
+            let status = self
+                .state
+                .workspace_activity_status(&ws_key)
+                .unwrap_or(ActivityStatus::Idle);
+            let title = AppState::workspace_display_title(&item.workspace.sub_path).to_owned();
+            let row_id = SharedString::from(format!(
+                "ws-row-{}-{}",
+                item.machine_name, item.workspace.workspace_id
+            ));
+            let ws_for_click = ws_key.clone();
+            let ws_for_ctx = ws_key;
+
+            let mut row = WorkspaceRow::new(row_id, item.machine_name.as_str().to_owned(), title)
+                .full_width(true)
+                .status(status)
+                .state(if selected {
+                    WorkspaceRowState::Selected
+                } else {
+                    WorkspaceRowState::Default
+                })
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.state.select_workspace(ws_for_click.clone());
+                    cx.notify();
+                }))
+                .on_secondary_click(cx.listener(
+                    move |this, event: &MouseDownEvent, _window, cx| {
+                        this.state.open_workspace_context_menu(
+                            ws_for_ctx.clone(),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                        );
+                        cx.notify();
+                    },
+                ));
+
+            if let Some(branch) =
+                resolve_workspace_branch_label(item.workspace.git_summary.as_ref())
+            {
+                let ahead = item
+                    .workspace
+                    .git_summary
+                    .as_ref()
+                    .and_then(|summary| summary.ahead_of_default);
+                let behind = item
+                    .workspace
+                    .git_summary
+                    .as_ref()
+                    .and_then(|summary| summary.behind_default);
+                row = row.branch(branch.to_owned()).ahead_behind(ahead, behind);
+            }
+
+            spaces_list = spaces_list.child(row);
+        }
+
+        for machine_name in self.state.offline_or_connecting_machines() {
+            let row_id = SharedString::from(format!("offline-machine-{machine_name}"));
+            spaces_list = spaces_list.child(
+                WorkspaceRow::new(row_id, machine_name.as_str().to_owned(), "(offline)")
+                    .full_width(true)
+                    .state(WorkspaceRowState::Offline),
+            );
+        }
+
+        let spaces_section = div()
+            .flex_1()
+            .w_full()
+            .min_h(Space::Zero.px())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(spaces_header)
+            .child(spaces_list);
+
+        // Agents section header + scrollable flat list across all online workspaces.
+        let agents_header = div()
+            .w_full()
+            .px(Space::Space2.px())
+            .pt(Space::Space2.px())
+            .pb(Space::Space1.px())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                styled_text(
+                    div(),
+                    theme,
+                    FontRole::Ui,
+                    TypeScale::Sm,
+                    TypeWeight::Semibold,
+                )
+                .pl(Space::Space1.px())
+                .text_color(theme.color(ColorToken::InkMuted))
+                .child("Agents"),
+            )
+            .child(
+                SortButton::for_agents("agents-sort", self.state.agents_sort()).on_click(
+                    cx.listener(|this, _event, _window, cx| {
+                        this.state.cycle_agents_sort();
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let mut agents_list = div()
+            .id("agents-scroll-list")
+            .flex_1()
+            .w_full()
+            .min_h(Space::Zero.px())
+            .overflow_y_scroll()
+            .px(Space::Space2.px())
+            .pb(Space::Space2.px())
+            .flex()
+            .flex_col()
+            .gap(Space::Space1.px());
+
+        for item in self.state.sorted_agents() {
+            let TabDetails::Agent(meta) = &item.tab.details else {
+                continue;
+            };
+            let ws_key = WorkspaceKey {
+                machine: item.machine_name.clone(),
+                workspace_id: item.tab.workspace_id,
+            };
+            let selected = self.state.selected_workspace() == Some(&ws_key)
+                && self.state.active_tab_id(&ws_key) == Some(item.tab.tab_id);
+            let ws_label = AppState::workspace_display_title(item.workspace_sub_path).to_owned();
+            let row_id = SharedString::from(format!(
+                "agent-row-{}-{}",
+                item.machine_name, item.tab.tab_id
+            ));
+            let machine_for_click = item.machine_name.clone();
+            let tab_id = item.tab.tab_id;
+
+            agents_list = agents_list.child(
+                AgentRow::new(row_id, ws_label, item.tab.title.clone(), meta.harness)
+                    .full_width(true)
+                    .status(meta.status)
+                    .selected(selected)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.state.focus_agent(&machine_for_click, tab_id);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let agents_section = div()
+            .w_full()
+            .h(LayoutMetric::AgentsSectionH.px())
+            .flex_shrink_0()
+            .border_t(Stroke::Thin.px())
+            .border_color(theme.color(ColorToken::Border))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(agents_header)
+            .child(agents_list);
+
+        div()
+            .w(LayoutMetric::SidebarW.px())
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme.color(ColorToken::Chrome))
+            .border_r(Stroke::Thin.px())
+            .border_color(theme.color(ColorToken::Border))
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(spaces_section)
+            .child(agents_section)
+    }
+
+    fn render_tab_strip(
+        &self,
+        theme: &Theme,
+        selected_ws: &WorkspaceKey,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tabs = self.state.workspace_tabs(selected_ws);
+        let active_tab_id = self.state.active_tab_id(selected_ws);
+        let has_tabs = !tabs.is_empty();
+
+        let mut scroll_row = div()
+            .id("tab-strip-scroll")
+            .w_full()
+            .h_full()
+            .overflow_x_scroll()
+            .pr(LayoutMetric::TabStripFadeW.px())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(Space::Space1.px());
+
+        for tab in tabs {
+            let tab_id = tab.tab_id;
+            let kind = tab_kind_for_record(tab);
+            let is_selected = active_tab_id == Some(tab_id);
+            let id_prefix = SharedString::from(format!("tab-{}-{}", selected_ws.machine, tab_id));
+            let ws_for_select = selected_ws.clone();
+            let machine_for_close = selected_ws.machine.clone();
+            let close_op = close_tab_request_op(tab);
+
+            let tab_el = Tab::new(id_prefix, kind, tab.title.clone())
+                .selected(is_selected)
+                .on_select(cx.listener(move |this, _event, _window, cx| {
+                    this.state.select_tab(ws_for_select.clone(), tab_id);
+                    cx.notify();
+                }))
+                .on_close(cx.listener(move |this, _event, _window, cx| {
+                    this.request_close_tab(machine_for_close.clone(), close_op.clone(), cx);
+                }));
+
+            scroll_row = scroll_row.child(
+                div()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(tab_el),
+            );
+        }
+
+        let mut tabs_viewport = div()
+            .relative()
+            .flex_1()
+            .min_w(Space::Zero.px())
+            .h_full()
+            .overflow_hidden()
+            .child(scroll_row);
+
+        if has_tabs {
+            tabs_viewport = tabs_viewport.child(TabStripOverflowFade::new());
+        }
+
+        let ws_for_new_tab = selected_ws.clone();
+        let add_button = div()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(IconButton::plus("tab-strip-new-tab").on_click(cx.listener(
+                move |this, _event, _window, cx| {
+                    this.state.open_new_tab_modal(ws_for_new_tab.clone());
+                    cx.notify();
+                },
+            )));
+
+        let mut strip = div()
+            .w_full()
+            .h(LayoutMetric::HeaderH.px())
+            .flex_shrink_0()
+            .px(Space::Space2.px())
+            .gap(Space::Space1.px())
+            .bg(theme.color(ColorToken::Chrome))
+            .border_b(Stroke::Thin.px())
+            .border_color(theme.color(ColorToken::Border))
+            .window_control_area(WindowControlArea::Drag)
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(tabs_viewport)
+            .child(add_button);
+
+        if !cfg!(target_os = "macos") {
+            strip = strip.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+                window.start_window_move();
+            });
+        }
+
+        strip
+    }
+
+    fn render_session_body(&self, theme: &Theme, selected_ws: &WorkspaceKey) -> impl IntoElement {
+        let Some(active_tab) = self.state.active_tab() else {
+            return div()
+                .flex_1()
+                .w_full()
+                .min_h(Space::Zero.px())
+                .bg(theme.color(ColorToken::Canvas))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    styled_text(
+                        div(),
+                        theme,
+                        FontRole::Ui,
+                        TypeScale::Md,
+                        TypeWeight::Regular,
+                    )
+                    .text_color(theme.color(ColorToken::InkSubtle))
+                    .child(empty_tab_strip_message(self.state.split_mode())),
+                );
+        };
+
+        let workspace_label = self
+            .state
+            .machine(&selected_ws.machine)
+            .and_then(|replica| replica.snapshot())
+            .and_then(|snapshot| {
+                snapshot
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.workspace_id == selected_ws.workspace_id)
+            })
+            .map_or_else(|| "~".to_owned(), |ws| ws.sub_path.to_tilde_string());
+
+        // TODO(PR 6.5 / PR 6.7): Replace these session-surface placeholders with the live
+        // `alacritty_terminal` GPU cell renderer (PR 6.5) and ACP chat timeline view (PR 6.7).
+        let (kind_label, detail_note, harness_pill) = match &active_tab.details {
+            TabDetails::Terminal => ("Terminal", "GPU terminal renderer — coming in PR 6.5", None),
+            TabDetails::Agent(meta) => (
+                "Agent",
+                "ACP chat timeline — coming in PR 6.7",
+                Some(Pill::harness(meta.harness)),
+            ),
+        };
+
+        let mut header_badges = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(Space::Space2.px())
+            .child(Pill::machine(selected_ws.machine.as_str()))
+            .child(Pill::workspace(&workspace_label));
+        if let Some(pill) = harness_pill {
+            header_badges = header_badges.child(pill);
+        }
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_h(Space::Zero.px())
+            .bg(theme.color(ColorToken::Canvas))
+            .p(Space::Space6.px())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .p(Space::Space4.px())
+                    .gap(Space::Space2.px())
+                    .rounded(Radius::Default.px())
+                    .border(Stroke::Thin.px())
+                    .border_color(theme.color(ColorToken::Border))
+                    .bg(theme.color(ColorToken::Surface))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(header_badges)
+                    .child(
+                        styled_text(
+                            div(),
+                            theme,
+                            FontRole::Ui,
+                            TypeScale::Lg,
+                            TypeWeight::Medium,
+                        )
+                        .text_color(theme.color(ColorToken::Ink))
+                        .child(format!("{kind_label}: {}", active_tab.title)),
+                    )
+                    .child(
+                        styled_text(
+                            div(),
+                            theme,
+                            FontRole::Ui,
+                            TypeScale::Sm,
+                            TypeWeight::Regular,
+                        )
+                        .text_color(theme.color(ColorToken::InkSubtle))
+                        .child(detail_note),
+                    ),
+            )
+    }
+
+    fn render_main_area(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(selected_ws) = self.state.selected_workspace().cloned() else {
+            let mut top_bar = div()
+                .w_full()
+                .h(LayoutMetric::HeaderH.px())
+                .flex_shrink_0()
+                .bg(theme.color(ColorToken::Chrome))
+                .border_b(Stroke::Thin.px())
+                .border_color(theme.color(ColorToken::Border))
+                .window_control_area(WindowControlArea::Drag);
+            if !cfg!(target_os = "macos") {
+                top_bar = top_bar.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+                    window.start_window_move();
+                });
+            }
+
+            return div()
+                .flex_1()
+                .min_w(Space::Zero.px())
+                .h_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(top_bar)
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .bg(theme.color(ColorToken::Canvas))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            styled_text(
+                                div(),
+                                theme,
+                                FontRole::Ui,
+                                TypeScale::Md,
+                                TypeWeight::Regular,
+                            )
+                            .text_color(theme.color(ColorToken::InkSubtle))
+                            .child("No open workspaces"),
+                        ),
+                );
+        };
+
+        let is_git_repo = self.selected_workspace_is_git_repo(&selected_ws);
+        let effective_mode = effective_directory_mode(self.directory_mode, is_git_repo);
+        let tab_strip = self.render_tab_strip(theme, &selected_ws, cx);
+        let session_body = self.render_session_body(theme, &selected_ws);
+
+        match self.state.split_mode() {
+            SplitMode::Split => {
+                let left_half = div()
+                    .flex_1()
+                    .min_w(Space::Zero.px())
+                    .h_full()
+                    .border_r(Stroke::Thin.px())
+                    .border_color(theme.color(ColorToken::Border))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(tab_strip)
+                    .child(session_body);
+
+                let mode_toggler = ModeToggler::new("split-mode-toggler", effective_mode)
+                    .diff_disabled(!is_git_repo)
+                    .on_change(cx.listener(|this, mode: &DirectoryMode, _window, cx| {
+                        this.directory_mode = *mode;
+                        cx.notify();
+                    }));
+
+                let mut right_top_bar = div()
+                    .w_full()
+                    .h(LayoutMetric::HeaderH.px())
+                    .flex_shrink_0()
+                    .bg(theme.color(ColorToken::Chrome))
+                    .border_b(Stroke::Thin.px())
+                    .border_color(theme.color(ColorToken::Border))
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .w(LayoutMetric::FileTreeW.px())
+                            .h_full()
+                            .flex_shrink_0()
+                            .border_l(Stroke::Thin.px())
+                            .border_color(theme.color(ColorToken::Border))
+                            .px(Space::Space2.px())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(mode_toggler),
+                    );
+                if !cfg!(target_os = "macos") {
+                    right_top_bar =
+                        right_top_bar.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
+                            window.start_window_move();
+                        });
+                }
+
+                // TODO(Phase 7): Replace right-half placeholder with the Code editor and Git diff pane.
+                let right_half = div()
+                    .flex_1()
+                    .min_w(Space::Zero.px())
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(right_top_bar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .bg(theme.color(ColorToken::Canvas))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                styled_text(
+                                    div(),
+                                    theme,
+                                    FontRole::Ui,
+                                    TypeScale::Md,
+                                    TypeWeight::Regular,
+                                )
+                                .text_color(theme.color(ColorToken::InkSubtle))
+                                .child("Code & Diff pane — coming in Phase 7"),
+                            ),
+                    );
+
+                div()
+                    .flex_1()
+                    .min_w(Space::Zero.px())
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .child(left_half)
+                    .child(right_half)
+            },
+
+            SplitMode::Merged => {
+                let center_pane = div()
+                    .flex_1()
+                    .min_w(Space::Zero.px())
+                    .h_full()
+                    .border_r(Stroke::Thin.px())
+                    .border_color(theme.color(ColorToken::Border))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(tab_strip)
+                    .child(session_body);
+
+                let mode_toggler = ModeToggler::new("merged-mode-toggler", effective_mode)
+                    .diff_disabled(!is_git_repo)
+                    .on_change(cx.listener(|this, mode: &DirectoryMode, _window, cx| {
+                        this.directory_mode = *mode;
+                        cx.notify();
+                    }));
+
+                let right_header = div()
+                    .w_full()
+                    .h(LayoutMetric::HeaderH.px())
+                    .flex_shrink_0()
+                    .px(Space::Space2.px())
+                    .bg(theme.color(ColorToken::Chrome))
+                    .border_b(Stroke::Thin.px())
+                    .border_color(theme.color(ColorToken::Border))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mode_toggler);
+
+                let column_placeholder = match effective_mode {
+                    DirectoryMode::Code => "File tree — coming in Phase 7",
+                    DirectoryMode::Diff => "Git changes — coming in Phase 7",
+                };
+
+                // TODO(Phase 7): Replace 240px directory-column placeholder with live file tree / Git changes.
+                let directory_column = div()
+                    .w(LayoutMetric::FileTreeW.px())
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(theme.color(ColorToken::Surface))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(right_header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .p(Space::Space3.px())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                styled_text(
+                                    div(),
+                                    theme,
+                                    FontRole::Ui,
+                                    TypeScale::Sm,
+                                    TypeWeight::Regular,
+                                )
+                                .text_color(theme.color(ColorToken::InkSubtle))
+                                .child(column_placeholder),
+                            ),
+                    );
+
+                div()
+                    .flex_1()
+                    .min_w(Space::Zero.px())
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_row()
+                    .child(center_pane)
+                    .child(directory_column)
+            },
+        }
+    }
+
+    fn render_placeholder_modal(
+        &self,
+        theme: &Theme,
+        id_prefix: &'static str,
+        title: &'static str,
+        body: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let header = div()
+            .w_full()
+            .h(LayoutMetric::ControlH.px())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                styled_text(
+                    div(),
+                    theme,
+                    FontRole::Ui,
+                    TypeScale::Lg,
+                    TypeWeight::Medium,
+                )
+                .text_color(theme.color(ColorToken::Ink))
+                .child(title),
+            )
+            .child(
+                IconButton::close(SharedString::from(format!("{id_prefix}-close"))).on_click(
+                    cx.listener(|this, _event, _window, cx| {
+                        this.state.close_overlay();
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let card = div()
+            .id(SharedString::from(format!("{id_prefix}-card")))
+            .w(LayoutMetric::ConfirmModalW.px())
+            .p(Space::Space4.px())
+            .gap(Space::Space4.px())
+            .rounded(Radius::Default.px())
+            .border(Stroke::Thin.px())
+            .border_color(theme.color(ColorToken::Border))
+            .bg(theme.color(ColorToken::SurfaceRaised))
+            .shadow(theme.elevation(Elevation::Floating))
+            .flex()
+            .flex_col()
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
+            .child(
+                styled_text(
+                    div(),
+                    theme,
+                    FontRole::Ui,
+                    TypeScale::Md,
+                    TypeWeight::Regular,
+                )
+                .line_height(TypeScale::Md.relaxed_line_height())
+                .text_color(theme.color(ColorToken::InkMuted))
+                .child(body),
+            )
+            .child(
+                div().w_full().flex().flex_row().justify_end().child(
+                    Button::new(SharedString::from(format!("{id_prefix}-dismiss")), "Close")
+                        .tone(ButtonTone::Secondary)
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.state.close_overlay();
+                            cx.notify();
+                        })),
+                ),
+            );
+
+        let scrim = div()
+            .id(SharedString::from(format!("{id_prefix}-scrim")))
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(theme.scrim_backdrop())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.state.close_overlay();
+                cx.notify();
+            }))
+            .child(card);
+
+        deferred(scrim).with_priority(MODAL_OVERLAY_PRIORITY)
+    }
+}
+
+impl Render for AtcWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.try_global::<Theme>().cloned().unwrap_or_default();
+
+        let mut root = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if event.keystroke.key == "escape" && this.state.dismiss_topmost_overlay() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .bg(theme.color(ColorToken::Canvas))
+            .text_color(theme.color(ColorToken::Ink))
+            .flex()
+            .flex_row()
+            .child(self.render_sidebar(&theme, cx))
+            .child(self.render_main_area(&theme, cx));
+
+        match self.state.overlay() {
+            Some(OverlayState::WorkspaceContextMenu {
+                workspace,
+                anchor_x,
+                anchor_y,
+            }) => {
+                let viewport = window.viewport_size();
+                let origin = clamp_popover_origin(
+                    *anchor_x,
+                    *anchor_y,
+                    LayoutMetric::ContextMenuW,
+                    LayoutMetric::ContextMenuEstH,
+                    f32::from(viewport.width),
+                    f32::from(viewport.height),
+                );
+                let close_state = WorkspaceCloseState::from_open_tabs(
+                    self.state.workspace_open_tab_count(workspace),
+                );
+                let ws_for_close = workspace.clone();
+
+                let menu = WorkspaceContextMenu::new("workspace-context-menu", close_state)
+                    .on_close_workspace(cx.listener(move |this, _event, _window, cx| {
+                        this.request_close_workspace(ws_for_close.clone(), cx);
+                    }));
+
+                let popover = div()
+                    .absolute()
+                    .left(origin.x)
+                    .top(origin.y)
+                    .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _event, _window, cx| {
+                        this.state.close_overlay();
+                        cx.notify();
+                    }))
+                    .child(menu);
+
+                root = root.child(deferred(popover).with_priority(DROPDOWN_OVERLAY_PRIORITY));
+            },
+            // TODO(PR 6.3): Wire the full interactive New Workspace modal (host picker + ~/ wildcard completion).
+            Some(OverlayState::NewWorkspace(_)) => {
+                root = root.child(self.render_placeholder_modal(
+                    &theme,
+                    "new-workspace-placeholder",
+                    "New Workspace",
+                    "Interactive New Workspace modal with host selector and ~/ wildcard folder completion lands in PR 6.3.",
+                    cx,
+                ));
+            },
+            // TODO(PR 6.3): Wire the full interactive New Tab modal (Terminal + configured ACP harnesses).
+            Some(OverlayState::NewTab(_)) => {
+                root = root.child(self.render_placeholder_modal(
+                    &theme,
+                    "new-tab-placeholder",
+                    "New Tab",
+                    "Interactive New Tab modal for Terminal and configured ACP harnesses lands in PR 6.3.",
+                    cx,
+                ));
+            },
+            None => {},
+        }
+
+        if let Some(active_banner) = self.state.active_banner() {
+            let banner = Banner::from_message("atc-passive-banner", active_banner).on_dismiss(
+                cx.listener(|this, _event, _window, cx| {
+                    this.state.dismiss_banner();
+                    cx.notify();
+                }),
+            );
+            let banner_overlay = div()
+                .absolute()
+                .bottom(Space::Space4.px())
+                .left(Space::Zero.px())
+                .right(Space::Zero.px())
+                .flex()
+                .justify_center()
+                .child(div().occlude().child(banner));
+            root = root.child(deferred(banner_overlay).with_priority(BANNER_OVERLAY_PRIORITY));
+        }
+
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        atc_protocol::{
+            AgentTabMeta, HarnessKind, RpcError, RpcErrorCode, SeqNo, TabId, UtcTimestamp,
+            WorkspaceId,
+        },
+    };
+
+    fn sample_tab(details: TabDetails) -> Result<TabRecord, atc_protocol::ProtocolError> {
+        let stamp = UtcTimestamp::from_unix_millis(1_798_600_000_000)?;
+        Ok(TabRecord {
+            tab_id: TabId::from_bytes([42; 16]),
+            workspace_id: WorkspaceId::from_bytes([7; 16]),
+            title: "Sample".to_owned(),
+            details,
+            created_at_utc: stamp.clone(),
+            updated_at_utc: stamp,
+        })
+    }
+
+    #[test]
+    fn workspace_branch_label_handles_non_git_detached_head_and_named_branches() {
+        assert_eq!(resolve_workspace_branch_label(None), None);
+
+        let detached = WorkspaceGitSummary {
+            head_branch: None,
+            ahead_of_default: Some(1),
+            behind_default: Some(0),
+        };
+        assert_eq!(
+            resolve_workspace_branch_label(Some(&detached)),
+            Some("HEAD")
+        );
+
+        let blank_branch = WorkspaceGitSummary {
+            head_branch: Some("   ".to_owned()),
+            ahead_of_default: None,
+            behind_default: None,
+        };
+        assert_eq!(
+            resolve_workspace_branch_label(Some(&blank_branch)),
+            Some("HEAD")
+        );
+
+        let main_branch = WorkspaceGitSummary {
+            head_branch: Some("main".to_owned()),
+            ahead_of_default: Some(2),
+            behind_default: Some(1),
+        };
+        assert_eq!(
+            resolve_workspace_branch_label(Some(&main_branch)),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn directory_mode_coerces_non_git_workspaces_to_code() {
+        assert_eq!(
+            effective_directory_mode(DirectoryMode::Code, true),
+            DirectoryMode::Code
+        );
+        assert_eq!(
+            effective_directory_mode(DirectoryMode::Diff, true),
+            DirectoryMode::Diff
+        );
+        assert_eq!(
+            effective_directory_mode(DirectoryMode::Code, false),
+            DirectoryMode::Code
+        );
+        assert_eq!(
+            effective_directory_mode(DirectoryMode::Diff, false),
+            DirectoryMode::Code
+        );
+    }
+
+    #[test]
+    fn close_tab_request_op_and_tab_kind_dispatch_terminal_and_agent_tabs()
+    -> Result<(), atc_protocol::ProtocolError> {
+        let term = sample_tab(TabDetails::Terminal)?;
+        assert_eq!(close_tab_request_op(&term), RequestOp::CloseTerminalTab {
+            tab_id: term.tab_id,
+        });
+        assert_eq!(tab_kind_for_record(&term), TabKind::Terminal);
+
+        let stamp = UtcTimestamp::from_unix_millis(1_798_600_000_000)?;
+        let agent = sample_tab(TabDetails::Agent(AgentTabMeta {
+            harness: HarnessKind::Agy,
+            acp_session_id: Some("sess-1".to_owned()),
+            status: ActivityStatus::Idle,
+            prompt_count: 0,
+            status_updated_seq: SeqNo::ZERO,
+            status_updated_at_utc: stamp,
+        }))?;
+        assert_eq!(close_tab_request_op(&agent), RequestOp::CloseAgentTab {
+            tab_id: agent.tab_id,
+        });
+        assert_eq!(tab_kind_for_record(&agent), TabKind::Agent);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_tab_strip_messages_and_rpc_error_formatting_match_spec() {
+        assert_eq!(empty_tab_strip_message(SplitMode::Split), "No open tabs");
+        assert_eq!(
+            empty_tab_strip_message(SplitMode::Merged),
+            "No open tabs or files"
+        );
+
+        let rpc_msg = format_rpc_error_banner(
+            "close workspace",
+            &BridgeCallError::Rpc(RpcError {
+                code: RpcErrorCode::WorkspaceHasOpenTabs,
+                message: "workspace has 2 open tabs".to_owned(),
+                open_tabs: Some(2),
+            }),
+        );
+        assert_eq!(
+            rpc_msg,
+            "Failed to close workspace: workspace has 2 open tabs"
+        );
+
+        let stopped_msg = format_rpc_error_banner("close tab", &BridgeCallError::WorkerStopped);
+        assert_eq!(
+            stopped_msg,
+            "Failed to close tab: bridge worker has stopped"
+        );
+    }
+}
