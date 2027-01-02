@@ -161,6 +161,11 @@ impl TerminalAttachmentGeneration {
         Self(raw)
     }
 
+    #[cfg(test)]
+    pub(crate) const fn new_for_test(raw: u64) -> Self {
+        Self(raw)
+    }
+
     /// Returns the underlying monotonic generation number.
     pub const fn get(self) -> u64 {
         self.0

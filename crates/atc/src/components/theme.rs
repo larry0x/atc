@@ -450,6 +450,52 @@ impl TerminalPalette {
     pub fn selection_foreground_hsla(&self) -> Hsla {
         self.selection_foreground.to_hsla()
     }
+
+    /// Resolves any xterm `256`-color palette index (`0..=255`) into a sealed opaque [`RgbaColor`]:
+    ///
+    /// - `0..=15`: the theme's `16` Ghostty-aligned ANSI slots;
+    /// - `16..=231`: standard `6×6×6` xterm color cube with channel levels `[0, 95, 135, 175, 215, 255]`;
+    /// - `232..=255`: standard `24`-step xterm grayscale ramp (`v = 8 + 10 * (index - 232)`).
+    pub const fn resolve_ansi_index(&self, index: u8) -> RgbaColor {
+        const XTERM_CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+        if index < 16 {
+            self.ansi[index as usize]
+        } else if index < 232 {
+            let cube = index - 16;
+            let r = XTERM_CUBE_LEVELS[(cube / 36) as usize];
+            let g = XTERM_CUBE_LEVELS[((cube / 6) % 6) as usize];
+            let b = XTERM_CUBE_LEVELS[(cube % 6) as usize];
+            Self::resolve_truecolor(r, g, b)
+        } else {
+            let v = 8 + 10 * (index - 232);
+            Self::resolve_truecolor(v, v, v)
+        }
+    }
+
+    /// Resolves any xterm `256`-color palette index (`0..=255`) as a GPUI [`Hsla`] color.
+    pub fn resolve_ansi_index_hsla(&self, index: u8) -> Hsla {
+        self.resolve_ansi_index(index).to_hsla()
+    }
+
+    /// Constructs a sealed opaque (`0xff` alpha) [`RgbaColor`] from a `24`-bit truecolor RGB triple.
+    pub const fn resolve_truecolor(r: u8, g: u8, b: u8) -> RgbaColor {
+        RgbaColor([r, g, b, 0xff])
+    }
+
+    /// Resolves a `24`-bit truecolor RGB triple as an opaque GPUI [`Hsla`] color.
+    pub fn resolve_truecolor_hsla(r: u8, g: u8, b: u8) -> Hsla {
+        Self::resolve_truecolor(r, g, b).to_hsla()
+    }
+
+    /// Computes the dimmed (`SGR 2` / `Flags::DIM` / `NamedColor::Dim*`) variant of `color`,
+    /// scaling each RGB channel by `2 / 3` while preserving alpha.
+    pub const fn resolve_dim_color(color: RgbaColor) -> RgbaColor {
+        let r = ((color.r() as u16) * 2 / 3) as u8;
+        let g = ((color.g() as u16) * 2 / 3) as u8;
+        let b = ((color.b() as u16) * 2 / 3) as u8;
+        RgbaColor([r, g, b, color.a()])
+    }
 }
 
 /// Complete ATC theme combining semantic UI tokens (`design/atc.fig`), Ghostty
@@ -1422,5 +1468,109 @@ mod tests {
             assert!(names.insert(token.name()), "duplicate ColorToken name");
         }
         Ok(())
+    }
+
+    #[test]
+    fn resolve_ansi_index_covers_16_ansi_216_cube_and_24_grayscale_across_all_themes() {
+        for theme in Theme::all_presets() {
+            let palette = theme.terminal();
+
+            // 0..=15 match the theme's 16 Ghostty-aligned ANSI slots verbatim.
+            for idx in 0u8..16 {
+                let slot = AnsiColor::from_index(idx);
+                assert!(slot.is_some());
+                if let Some(slot) = slot {
+                    assert_eq!(palette.resolve_ansi_index(idx), palette.ansi(slot));
+                    assert_eq!(
+                        palette.resolve_ansi_index_hsla(idx),
+                        palette.ansi_hsla(slot)
+                    );
+                }
+            }
+
+            // Standard 6x6x6 xterm color cube corners and midpoints.
+            let cube_cases: [(u8, [u8; 4]); 8] = [
+                (16, [0, 0, 0, 0xff]),
+                (21, [0, 0, 255, 0xff]),
+                (46, [0, 255, 0, 0xff]),
+                (51, [0, 255, 255, 0xff]),
+                (145, [175, 175, 175, 0xff]),
+                (196, [255, 0, 0, 0xff]),
+                (226, [255, 255, 0, 0xff]),
+                (231, [255, 255, 255, 0xff]),
+            ];
+            for (idx, expected) in cube_cases {
+                let color = palette.resolve_ansi_index(idx);
+                assert_eq!(color.rgba_bytes(), expected, "cube index {idx}");
+                assert_eq!(palette.resolve_ansi_index_hsla(idx), color.to_hsla());
+            }
+
+            // Standard 24-step xterm grayscale ramp (232 -> 8, 255 -> 238, step +10).
+            assert_eq!(palette.resolve_ansi_index(232).rgba_bytes(), [
+                8, 8, 8, 0xff
+            ]);
+            assert_eq!(palette.resolve_ansi_index(255).rgba_bytes(), [
+                238, 238, 238, 0xff
+            ]);
+            for idx in 232u8..=255 {
+                let expected_v = 8 + 10 * (idx - 232);
+                let color = palette.resolve_ansi_index(idx);
+                assert_eq!(
+                    color.rgba_bytes(),
+                    [expected_v, expected_v, expected_v, 0xff],
+                    "grayscale index {idx}"
+                );
+                assert_eq!(palette.resolve_ansi_index_hsla(idx), color.to_hsla());
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_truecolor_and_resolve_dim_color_preserve_invariants_across_all_themes() {
+        let tc = TerminalPalette::resolve_truecolor(0x12, 0x34, 0x56);
+        assert_eq!(tc.rgba_bytes(), [0x12, 0x34, 0x56, 0xff]);
+        assert_eq!(
+            TerminalPalette::resolve_truecolor_hsla(0x12, 0x34, 0x56),
+            tc.to_hsla()
+        );
+
+        assert_eq!(
+            TerminalPalette::resolve_dim_color(TerminalPalette::resolve_truecolor(0, 0, 0))
+                .rgba_bytes(),
+            [0, 0, 0, 0xff]
+        );
+        assert_eq!(
+            TerminalPalette::resolve_dim_color(TerminalPalette::resolve_truecolor(255, 255, 255))
+                .rgba_bytes(),
+            [170, 170, 170, 0xff]
+        );
+        assert_eq!(
+            TerminalPalette::resolve_dim_color(TerminalPalette::resolve_truecolor(150, 90, 30))
+                .rgba_bytes(),
+            [100, 60, 20, 0xff]
+        );
+
+        // Alpha is preserved on translucent colors and RGB channels strictly scale by 2/3.
+        for theme in Theme::all_presets() {
+            let translucent = theme.color_rgba(ColorToken::SidebarTagBg);
+            let dimmed_translucent = TerminalPalette::resolve_dim_color(translucent);
+            assert_eq!(dimmed_translucent.a(), translucent.a());
+            assert_eq!(
+                dimmed_translucent.r(),
+                ((u16::from(translucent.r()) * 2) / 3) as u8
+            );
+
+            for slot in AnsiColor::ALL {
+                let base = theme.terminal().ansi(slot);
+                let dimmed = TerminalPalette::resolve_dim_color(base);
+                assert_eq!(dimmed.a(), 0xff);
+                assert!(dimmed.r() <= base.r());
+                assert!(dimmed.g() <= base.g());
+                assert!(dimmed.b() <= base.b());
+                assert_eq!(dimmed.r(), ((u16::from(base.r()) * 2) / 3) as u8);
+                assert_eq!(dimmed.g(), ((u16::from(base.g()) * 2) / 3) as u8);
+                assert_eq!(dimmed.b(), ((u16::from(base.b()) * 2) / 3) as u8);
+            }
+        }
     }
 }
