@@ -27,8 +27,9 @@ use {
     atc_protocol::{ActivityStatus, HarnessKind},
     gpui::{
         App, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-        TitlebarOptions, Window, WindowBounds, WindowOptions, div, size,
+        KeyDownEvent, MouseDownEvent, ParentElement, Render, SharedString,
+        StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
+        div, size,
     },
     std::time::Instant,
 };
@@ -661,7 +662,7 @@ impl DesignSystemGallery {
             (
                 "workstation",
                 "atc",
-                "main",
+                Some("main"),
                 Some(2),
                 Some(0),
                 ActivityStatus::Idle,
@@ -670,7 +671,7 @@ impl DesignSystemGallery {
             (
                 "host-alpha",
                 "kernel-lab",
-                "feat/acp",
+                Some("feat/acp"),
                 Some(5),
                 Some(1),
                 ActivityStatus::Working,
@@ -679,7 +680,7 @@ impl DesignSystemGallery {
             (
                 "workstation",
                 "dotfiles",
-                "main",
+                Some("main"),
                 Some(0),
                 Some(0),
                 ActivityStatus::Done,
@@ -688,16 +689,25 @@ impl DesignSystemGallery {
             (
                 "host-alpha",
                 "infra",
-                "release",
+                Some("release"),
                 Some(0),
                 Some(3),
                 ActivityStatus::NeedsInput,
                 false,
             ),
             (
+                "workstation",
+                "notes",
+                None,
+                None,
+                None,
+                ActivityStatus::Idle,
+                false,
+            ),
+            (
                 "host-beta",
                 "offline",
-                "",
+                None,
                 None,
                 None,
                 ActivityStatus::Idle,
@@ -729,17 +739,26 @@ impl DesignSystemGallery {
                 WorkspaceRow::new(SharedString::from(format!("ws-row-{idx}")), host, title)
                     .status(status)
                     .state(state)
-                    .ahead_behind(ahead, behind);
-            if !branch.is_empty() {
+                    .ahead_behind(ahead, behind)
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.selected_workspace = idx;
+                        this.last_action =
+                            SharedString::from(format!("Selected workspace [{host}] {title}"));
+                        cx.notify();
+                    }))
+                    .on_secondary_click(cx.listener(
+                        move |this, event: &MouseDownEvent, _w, cx| {
+                            let pos = event.position;
+                            this.last_action = SharedString::from(format!(
+                                "Right-clicked workspace [{host}] {title} at ({:.0}, {:.0})",
+                                f32::from(pos.x),
+                                f32::from(pos.y),
+                            ));
+                            cx.notify();
+                        },
+                    ));
+            if let Some(branch) = branch {
                 row = row.branch(branch);
-            }
-            if !offline {
-                row = row.on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.selected_workspace = idx;
-                    this.last_action =
-                        SharedString::from(format!("Selected workspace [{host}] {title}"));
-                    cx.notify();
-                }));
             }
             ws_col = ws_col.child(row);
         }
@@ -797,7 +816,7 @@ impl DesignSystemGallery {
         Self::section_card(
             theme,
             "5. Sidebar List Rows",
-            "Flat multi-machine UI/WorkspaceRow (all 4 activity states + offline machine) and UI/AgentRow",
+            "Flat multi-machine UI/WorkspaceRow (Git, 34px single-line non-Git, offline; click + right-click) and UI/AgentRow",
         )
         .child(
             div()

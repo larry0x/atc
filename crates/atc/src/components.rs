@@ -46,7 +46,7 @@ pub mod theme;
 pub mod tokens;
 pub mod typography;
 
-use gpui::{App, ClickEvent, Hsla, Styled, Svg, Window, svg};
+use gpui::{App, ClickEvent, Hsla, MouseDownEvent, Styled, Svg, Window, svg};
 pub use {
     badge::{
         ActivityStatusIndicator, ActivityStatusVisual, CodeTag, CodeTagStyle, CodeTagTone, Pill,
@@ -94,6 +94,10 @@ pub use {
 
 /// Shared boxed click handler signature used across interactive primitive components.
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// Shared boxed secondary-click (right-click) handler signature used across
+/// interactive primitive components that open context menus.
+pub type SecondaryClickHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 
 /// Resolves the active [`Theme`] from GPUI globals, falling back to [`Theme::default`]
 /// if no global theme has been installed yet.

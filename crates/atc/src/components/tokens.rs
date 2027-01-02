@@ -204,8 +204,8 @@ pub enum LayoutMetric {
     SidebarRowW,
     /// `51px` (`UI/WorkspaceRow`, `UI/AgentRow`) — two-line sidebar list row height.
     SidebarRowH,
-    /// `34px` (`UI/WorkspaceRow` offline variant) — single-line offline machine row height.
-    OfflineRowH,
+    /// `34px` (`UI/WorkspaceRow` non-Git and offline variants) — single-line sidebar list row height.
+    CompactSidebarRowH,
     /// `15px` (`UI/WorkspaceRow`, `UI/AgentRow`) — leading activity-status icon slot width.
     StatusIconSlotW,
     /// `18px` (`UI/WorkspaceRow`, `UI/AgentRow`) — leading activity-status icon slot height aligned with the title row.
@@ -268,7 +268,7 @@ impl LayoutMetric {
         Self::BannerH,
         Self::SidebarRowW,
         Self::SidebarRowH,
-        Self::OfflineRowH,
+        Self::CompactSidebarRowH,
         Self::StatusIconSlotW,
         Self::StatusIconSlotH,
         Self::CodeTagH,
@@ -310,7 +310,7 @@ impl LayoutMetric {
             Self::BannerH => 32,
             Self::SidebarRowW => 204,
             Self::SidebarRowH => 51,
-            Self::OfflineRowH => 34,
+            Self::CompactSidebarRowH => 34,
             Self::StatusIconSlotW => 15,
             Self::StatusIconSlotH => 18,
             Self::CodeTagH => 18,
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(LayoutMetric::BannerH.pixels_u16(), 32);
         assert_eq!(LayoutMetric::SidebarRowW.pixels_u16(), 204);
         assert_eq!(LayoutMetric::SidebarRowH.pixels_u16(), 51);
-        assert_eq!(LayoutMetric::OfflineRowH.pixels_u16(), 34);
+        assert_eq!(LayoutMetric::CompactSidebarRowH.pixels_u16(), 34);
         assert_eq!(LayoutMetric::StatusIconSlotW.pixels_u16(), 15);
         assert_eq!(LayoutMetric::StatusIconSlotH.pixels_u16(), 18);
         assert_eq!(LayoutMetric::CodeTagH.pixels_u16(), 18);
