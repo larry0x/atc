@@ -205,6 +205,14 @@ pub fn classify_host_dropdown_key(key: &str) -> HostDropdownKeyOutcome {
     }
 }
 
+/// Returns `true` when clicking the folder input or pressing an arrow key should immediately
+/// fetch (or retry after a transient completion error) `MatchWorkspacePaths`.
+pub fn should_fetch_workspace_paths(modal: &NewWorkspaceModalState) -> bool {
+    !modal.is_submitting()
+        && modal.target_sub_path().is_ok()
+        && (modal.latest_matches().is_none() || modal.match_error().is_some())
+}
+
 /// Applies a `MatchWorkspacePaths` response strictly when `current_generation == captured_generation`
 /// and `(host, seq)` still match the active `New Workspace` modal.
 pub fn apply_match_response_if_current(
@@ -714,7 +722,7 @@ impl AtcWindow {
                 } else {
                     modal.highlight_prev()
                 };
-                let needs_fetch = modal.latest_matches().is_none() && modal.match_error().is_none();
+                let needs_fetch = should_fetch_workspace_paths(modal);
                 (highlighted, needs_fetch)
             };
             if let Some(idx) = highlighted {
@@ -1055,7 +1063,7 @@ impl AtcWindow {
                     return;
                 }
                 modal.open_path_dropdown();
-                modal.latest_matches().is_none() && modal.match_error().is_none()
+                should_fetch_workspace_paths(modal)
             };
             if needs_fetch {
                 this.match_debounce_task = None;
@@ -2038,6 +2046,51 @@ mod tests {
             Ok(fresh_payload.clone()),
         ));
         assert_eq!(new_modal.latest_matches(), Some(&fresh_payload));
+        Ok(())
+    }
+
+    #[test]
+    fn should_fetch_workspace_paths_retries_transient_errors_and_respects_loaded_invalid_and_submitting_states()
+    -> Result<(), ProtocolError> {
+        let a = host("host-a")?;
+        let mut modal = NewWorkspaceModalState::new(Some(&a), &[&a]);
+
+        // Fresh modal with valid empty path (`~`) should fetch immediately.
+        assert!(should_fetch_workspace_paths(&modal));
+
+        // Transient completion error must remain retryable on click or arrow navigation.
+        let Some((_, seq1, _)) = modal.begin_match_request() else {
+            panic!("expected match request 1");
+        };
+        assert!(modal.apply_match_response(&a, seq1, Err("rpc timeout".to_owned())));
+        assert!(should_fetch_workspace_paths(&modal));
+
+        // Successful completion suppresses redundant refetch until edited or host switched.
+        let Some((_, seq2, _)) = modal.begin_match_request() else {
+            panic!("expected match request 2");
+        };
+        assert!(modal.apply_match_response(
+            &a,
+            seq2,
+            Ok(WorkspacePathMatches {
+                normalized_sub_path: sub("")?,
+                exact_status: ExactPathStatus::ExistingDirectory,
+                matches: Vec::new(),
+            }),
+        ));
+        assert!(!should_fetch_workspace_paths(&modal));
+
+        // Invalid lexical HomeSubPath does not trigger an unnecessary RPC.
+        modal.set_path_text("../escape");
+        assert!(!should_fetch_workspace_paths(&modal));
+        modal.set_path_text("/absolute");
+        assert!(!should_fetch_workspace_paths(&modal));
+
+        // Valid edit resets matches and becomes fetchable again, until submission locks the modal.
+        modal.set_path_text("workspace/atc");
+        assert!(should_fetch_workspace_paths(&modal));
+        assert!(modal.begin_submit(&[&a]).is_some());
+        assert!(!should_fetch_workspace_paths(&modal));
         Ok(())
     }
 }
