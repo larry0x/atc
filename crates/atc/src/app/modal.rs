@@ -71,10 +71,7 @@ impl NewWorkspaceModalState {
     pub fn select_host(&mut self, host: MachineName) {
         self.selected_host = Some(host);
         self.open_dropdown = NewWorkspaceDropdown::None;
-        self.latest_matches = None;
-        self.match_error = None;
-        self.highlighted_index = None;
-        self.match_request_seq = self.match_request_seq.wrapping_add(1);
+        self.invalidate_path_matches();
     }
 
     /// Reconciles `selected_host` against the current `online_hosts` list, preserving the selected
@@ -90,10 +87,7 @@ impl NewWorkspaceModalState {
         let next = online_hosts.first().copied().cloned();
         if next != self.selected_host {
             self.selected_host = next;
-            self.latest_matches = None;
-            self.match_error = None;
-            self.highlighted_index = None;
-            self.match_request_seq = self.match_request_seq.wrapping_add(1);
+            self.invalidate_path_matches();
         }
     }
 
@@ -102,9 +96,38 @@ impl NewWorkspaceModalState {
         &self.path_input
     }
 
-    /// Returns a mutable reference to the single-line `~/` suffix text input state.
-    pub fn path_input_mut(&mut self) -> &mut TextInputState {
-        &mut self.path_input
+    /// Applies an edit closure to `path_input`; if the input text changed, immediately clears
+    /// stale `latest_matches`, `match_error`, and `highlighted_index` and bumps
+    /// `match_request_seq` so pre-edit in-flight responses are discarded.
+    ///
+    /// Cursor-only edits leave completion state intact.
+    pub fn edit_path<R>(&mut self, edit: impl FnOnce(&mut TextInputState) -> R) -> R {
+        let before = self.path_input.text().to_owned();
+        let result = edit(&mut self.path_input);
+        if self.path_input.text() != before {
+            self.invalidate_path_matches();
+        }
+        result
+    }
+
+    /// Applies one keystroke to the `~/` path input, invalidating completion state whenever text
+    /// changes while preserving completion state across cursor-only movements.
+    pub fn apply_path_keystroke(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        has_platform_or_ctrl: bool,
+    ) -> bool {
+        self.edit_path(|input| input.apply_keystroke(key, key_char, has_platform_or_ctrl))
+    }
+
+    /// Replaces the `~/` path input text (sanitizing embedded line breaks via [`TextInputState`]),
+    /// invalidating completion state if the resulting text changed.
+    pub fn set_path_text(&mut self, text: &str) {
+        self.edit_path(|input| {
+            input.clear();
+            input.insert_str(text);
+        });
     }
 
     /// Returns whichever joined dropdown is currently open (`None`, `Host`, or `Path`).
@@ -286,8 +309,8 @@ impl NewWorkspaceModalState {
         None
     }
 
-    /// Applies the selectable suggestion at `index` into `path_input`, bumps `match_request_seq`,
-    /// clears highlight, and closes the dropdown.
+    /// Applies the selectable suggestion at `index` into `path_input`, clears stale completion
+    /// state and highlight, bumps `match_request_seq`, and closes the dropdown.
     pub fn apply_suggestion_at(&mut self, index: usize) -> bool {
         let rows = self.suggestion_rows();
         let Some(item) = rows.get(index) else {
@@ -297,10 +320,8 @@ impl NewWorkspaceModalState {
             return false;
         }
         self.path_input = TextInputState::new(item.sub_path.as_str());
-        self.highlighted_index = None;
-        self.match_error = None;
         self.open_dropdown = NewWorkspaceDropdown::None;
-        self.match_request_seq = self.match_request_seq.wrapping_add(1);
+        self.invalidate_path_matches();
         true
     }
 
@@ -380,6 +401,13 @@ impl NewWorkspaceModalState {
     /// Unlocks the modal after a failed `CreateWorkspace` RPC so the user can retry or adjust input.
     pub fn finish_submit_error(&mut self) {
         self.submitting = false;
+    }
+
+    fn invalidate_path_matches(&mut self) {
+        self.latest_matches = None;
+        self.match_error = None;
+        self.highlighted_index = None;
+        self.match_request_seq = self.match_request_seq.wrapping_add(1);
     }
 }
 
@@ -545,20 +573,15 @@ mod tests {
         let b = host("host-b")?;
         let mut modal = NewWorkspaceModalState::new(Some(&a), &[&a, &b]);
 
-        modal.path_input_mut().insert_str("work");
+        modal.set_path_text("work");
         let Some((h1, seq1, p1)) = modal.begin_match_request() else {
             panic!("expected req 1");
         };
         assert_eq!((&h1, p1.as_str()), (&a, "work"));
 
-        modal.path_input_mut().insert_str("space");
-        let Some((h2, seq2, p2)) = modal.begin_match_request() else {
-            panic!("expected req 2");
-        };
-        assert_eq!((&h2, p2.as_str()), (&a, "workspace"));
-        assert!(seq2 > seq1);
-
-        // Late reply for seq1 must be discarded.
+        // Editing the path immediately bumps seq so an in-flight reply for seq1 is rejected
+        // even before begin_match_request is called again.
+        assert!(modal.apply_path_keystroke("s", Some("space"), false));
         let stale = WorkspacePathMatches {
             normalized_sub_path: sub("work")?,
             exact_status: ExactPathStatus::NewFolder,
@@ -566,6 +589,12 @@ mod tests {
         };
         assert!(!modal.apply_match_response(&a, seq1, Ok(stale)));
         assert_eq!(modal.latest_matches(), None);
+
+        let Some((h2, seq2, p2)) = modal.begin_match_request() else {
+            panic!("expected req 2");
+        };
+        assert_eq!((&h2, p2.as_str()), (&a, "workspace"));
+        assert!(seq2 > seq1);
 
         // Reply with current seq2 but wrong host must be discarded.
         let wrong_host = WorkspacePathMatches {
@@ -576,9 +605,24 @@ mod tests {
         assert!(!modal.apply_match_response(&b, seq2, Ok(wrong_host.clone())));
         assert_eq!(modal.latest_matches(), None);
 
-        // Matching host and seq is accepted.
+        // Matching host and seq is accepted; cursor-only moves preserve matches and seq.
         assert!(modal.apply_match_response(&a, seq2, Ok(wrong_host)));
         assert!(modal.latest_matches().is_some());
+        assert!(modal.apply_path_keystroke("left", None, false));
+        assert_eq!(modal.match_request_seq(), seq2);
+        assert!(modal.latest_matches().is_some());
+
+        // A failed match sets match_error and blocks submit; editing text clears it immediately.
+        let Some((_, seq3, _)) = modal.begin_match_request() else {
+            panic!("expected req 3");
+        };
+        assert!(modal.apply_match_response(&a, seq3, Err("rpc timeout".to_owned())));
+        assert!(modal.has_path_error());
+        assert!(!modal.can_submit(&[&a]));
+        assert!(modal.apply_path_keystroke("backspace", None, false));
+        assert_eq!(modal.match_error(), None);
+        assert!(!modal.has_path_error());
+        assert!(modal.can_submit(&[&a]));
         Ok(())
     }
 
@@ -587,7 +631,7 @@ mod tests {
     -> Result<(), ProtocolError> {
         let a = host("host-a")?;
         let mut modal = NewWorkspaceModalState::new(Some(&a), &[&a]);
-        modal.path_input_mut().insert_str("workspace/");
+        modal.set_path_text("workspace/");
         modal.open_path_dropdown();
 
         let Some((_, seq, _)) = modal.begin_match_request() else {
@@ -636,11 +680,13 @@ mod tests {
         assert_eq!(modal.highlight_prev(), Some(3));
         assert_eq!(modal.highlighted_index(), Some(3));
 
-        // Applying highlighted row updates path_input, bumps seq, and re-enables submit.
+        // Applying highlighted row updates path_input, clears stale matches, bumps seq, and re-enables submit.
         let before_seq = modal.match_request_seq();
         assert!(modal.apply_highlighted_suggestion());
         assert_eq!(modal.path_input().text(), "workspace/gamma");
         assert!(modal.match_request_seq() > before_seq);
+        assert_eq!(modal.latest_matches(), None);
+        assert!(modal.suggestion_rows().is_empty());
         assert_eq!(modal.highlighted_index(), None);
         assert_eq!(modal.open_dropdown(), NewWorkspaceDropdown::None);
         assert!(modal.can_submit(&[&a]));
@@ -663,8 +709,7 @@ mod tests {
         assert!(!modal.can_submit(&[&a]));
 
         // NewFolder includes exact row with NewFolder kind and allows submit + submit lock.
-        modal.path_input_mut().clear();
-        modal.path_input_mut().insert_str("workspace/brand-new");
+        modal.set_path_text("workspace/brand-new");
         let Some((_, seq_nf, _)) = modal.begin_match_request() else {
             panic!("expected request");
         };
@@ -696,8 +741,7 @@ mod tests {
         assert!(modal.can_submit(&[&a]));
 
         // Invalid prefix (e.g. parent traversal) flags error and blocks submit.
-        modal.path_input_mut().clear();
-        modal.path_input_mut().insert_str("../escape");
+        modal.set_path_text("../escape");
         assert!(modal.has_path_error());
         assert!(!modal.can_submit(&[&a]));
         Ok(())

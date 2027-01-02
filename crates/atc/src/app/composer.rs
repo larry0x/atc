@@ -327,6 +327,9 @@ impl MultiLineTextState {
         platform: bool,
     ) -> ComposerKeyOutcome {
         if ctrl || platform {
+            if shift {
+                return ComposerKeyOutcome::Ignored;
+            }
             return match key {
                 "a" | "A" => {
                     self.select_all();
@@ -613,6 +616,21 @@ mod tests {
             state.apply_keystroke("enter", None, false, true, false),
             ComposerKeyOutcome::Ignored
         );
+
+        // Shifted Ctrl/Platform chords must be ignored rather than triggering SelectAll/Copy/Cut/Paste.
+        state.clear_selection();
+        for (key, ctrl, platform) in [
+            ("a", false, true),
+            ("c", true, false),
+            ("x", false, true),
+            ("v", true, false),
+        ] {
+            assert_eq!(
+                state.apply_keystroke(key, Some(key), true, ctrl, platform),
+                ComposerKeyOutcome::Ignored
+            );
+        }
+        assert_eq!(state.selection_range(), None);
 
         // Control chars other than `\n` are filtered out.
         state.clear_selection();

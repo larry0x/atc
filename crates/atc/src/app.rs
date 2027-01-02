@@ -98,7 +98,8 @@ mod tests {
             },
             t0,
         );
-        assert_eq!(effects.machine_reconnected, Some(host_a.clone()));
+        assert_eq!(effects.reconnected_machines, vec![host_a.clone()]);
+        assert!(effects.offline_machines.is_empty());
         assert_eq!(app.offline_or_connecting_machines(), vec![&host_b]);
         assert!(app.is_split_toggle_visible());
 

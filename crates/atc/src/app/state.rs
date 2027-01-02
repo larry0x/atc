@@ -107,8 +107,8 @@ pub enum OverlayState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppUpdateEffects {
     pub needs_snapshot_resync: bool,
-    pub machine_reconnected: Option<MachineName>,
-    pub machine_went_offline: Option<MachineName>,
+    pub reconnected_machines: Vec<MachineName>,
+    pub offline_machines: Vec<MachineName>,
     pub removed_tabs: Vec<TabKey>,
     pub removed_workspaces: Vec<WorkspaceKey>,
 }
@@ -233,7 +233,7 @@ impl AppState {
                         seq: *seq,
                         snapshot: snapshot.clone(),
                     };
-                    effects.machine_reconnected = Some(machine.clone());
+                    effects.reconnected_machines.push(machine.clone());
                 }
             },
 
@@ -286,7 +286,7 @@ impl AppState {
                     replica.phase = MachineReplicaPhase::Offline {
                         reason: reason.clone(),
                     };
-                    effects.machine_went_offline = Some(machine.clone());
+                    effects.offline_machines.push(machine.clone());
                 }
             },
 
@@ -333,6 +333,18 @@ impl AppState {
                 next_snapshot,
                 &mut effects,
             );
+            match &next_phase {
+                MachineReplicaPhase::Online { .. } => {
+                    if replica.phase != next_phase {
+                        effects.reconnected_machines.push(replica.name.clone());
+                    }
+                },
+                MachineReplicaPhase::Connecting | MachineReplicaPhase::Offline { .. } => {
+                    if replica.is_online() {
+                        effects.offline_machines.push(replica.name.clone());
+                    }
+                },
+            }
             replica.phase = next_phase;
         }
 
@@ -945,7 +957,8 @@ mod tests {
         };
 
         let fx_a = state.apply_bridge_update(&online_update(&host_a, 2, snap_a)?, t0);
-        assert_eq!(fx_a.machine_reconnected, Some(host_a.clone()));
+        assert_eq!(fx_a.reconnected_machines, vec![host_a.clone()]);
+        assert!(fx_a.offline_machines.is_empty());
         assert!(!fx_a.needs_snapshot_resync);
         assert!(state.is_split_toggle_visible());
 
@@ -1045,7 +1058,8 @@ mod tests {
             },
             t0,
         );
-        assert_eq!(fx_off.machine_went_offline, Some(host_a.clone()));
+        assert_eq!(fx_off.offline_machines, vec![host_a.clone()]);
+        assert!(fx_off.reconnected_machines.is_empty());
         assert_eq!(fx_off.removed_workspaces, vec![ws_a.clone()]);
         assert_eq!(fx_off.removed_tabs, vec![TabKey {
             machine: host_a.clone(),
@@ -1092,7 +1106,7 @@ mod tests {
             },
             t0,
         );
-        assert_eq!(fx_empty.machine_reconnected, Some(host_b));
+        assert_eq!(fx_empty.reconnected_machines, vec![host_b]);
         assert_eq!(fx_empty.removed_workspaces, vec![ws_b]);
         assert_eq!(state.selected_workspace(), None);
         assert!(!state.is_split_toggle_visible());
@@ -1224,11 +1238,20 @@ mod tests {
 
         let view = BridgeViewSnapshot::from_state_and_attachments(&bridge, &BTreeMap::new());
         let fx = app.apply_view_snapshot(&view);
+        assert_eq!(fx.reconnected_machines, vec![host_a.clone()]);
+        assert!(fx.offline_machines.is_empty());
         assert_eq!(fx.removed_workspaces, vec![ws1]);
         assert_eq!(fx.removed_tabs, vec![TabKey {
             machine: host_a.clone(),
             tab_id: TabId::from_bytes([10; 16]),
         }]);
+        // Re-applying an unchanged snapshot emits zero transitions.
+        let fx_noop = app.apply_view_snapshot(&view);
+        assert!(fx_noop.reconnected_machines.is_empty());
+        assert!(fx_noop.offline_machines.is_empty());
+        assert!(fx_noop.removed_workspaces.is_empty());
+        assert!(fx_noop.removed_tabs.is_empty());
+
         // NewTab modal targeting removed ws1 is dismissed; selection falls back to ws2.
         assert!(app.overlay().is_none());
         assert_eq!(app.selected_workspace(), Some(&ws2));
@@ -1240,9 +1263,52 @@ mod tests {
             })
         );
 
+        // Simultaneously transition host-a Online -> Offline and host-b Offline -> Online.
+        let _ = bridge.on_transport_disconnected(&host_a, "lost", t0)?;
+        let _ = bridge.poll_retries(t0 + Duration::from_secs(1));
+        let _ = bridge.on_transport_connected(&host_b)?;
+        let hello_b = bridge.on_server_frame(
+            &host_b,
+            ServerFrame::Control(ServerControl::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                machine_name: host_b.clone(),
+                boot_id: BootId::try_new("boot-b")?,
+            }),
+            t0 + Duration::from_secs(1),
+        )?;
+        let Some(crate::bridge::BridgeAction {
+            action:
+                crate::bridge::MachineAction::SendFrame(ClientFrame::Control(ClientControl::Request {
+                    id: snap_id_b,
+                    op: RequestOp::GetSnapshot,
+                })),
+            ..
+        }) = hello_b.actions.first()
+        else {
+            return Err("expected GetSnapshot request for host-b".into());
+        };
+        let _ = bridge.on_server_frame(
+            &host_b,
+            ServerFrame::Control(ServerControl::Response {
+                id: *snap_id_b,
+                result: Ok(ResponseBody::Snapshot {
+                    seq: SeqNo::new(1),
+                    snapshot: DaemonSnapshot::default(),
+                }),
+            }),
+            t0 + Duration::from_secs(1),
+        )?;
+        let view_swapped =
+            BridgeViewSnapshot::from_state_and_attachments(&bridge, &BTreeMap::new());
+        let fx_swapped = app.apply_view_snapshot(&view_swapped);
+        assert_eq!(fx_swapped.offline_machines, vec![host_a.clone()]);
+        assert_eq!(fx_swapped.reconnected_machines, vec![host_b]);
+        assert_eq!(fx_swapped.removed_workspaces, vec![ws2]);
+        assert_eq!(app.selected_workspace(), None);
+
         // Offline/unknown workspace actions return false.
         let offline_ws = WorkspaceKey {
-            machine: host_b,
+            machine: host_a,
             workspace_id: WorkspaceId::from_bytes([9; 16]),
         };
         assert!(!app.select_workspace(offline_ws.clone()));
