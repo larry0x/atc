@@ -30,6 +30,7 @@ pub struct InputFieldStyle {
     pub bg: ColorToken,
     pub border: ColorToken,
     pub round_bottom: bool,
+    pub bottom_border: bool,
     pub show_caret: bool,
 }
 
@@ -40,24 +41,28 @@ pub const fn resolve_input_field_style(state: InputFieldState) -> InputFieldStyl
             bg: ColorToken::SurfaceRaised,
             border: ColorToken::Border,
             round_bottom: true,
+            bottom_border: true,
             show_caret: false,
         },
         InputFieldState::Focused => InputFieldStyle {
             bg: ColorToken::SurfaceRaised,
             border: ColorToken::Accent,
             round_bottom: true,
+            bottom_border: true,
             show_caret: true,
         },
         InputFieldState::DropdownOpen => InputFieldStyle {
             bg: ColorToken::SurfaceRaised,
             border: ColorToken::Accent,
             round_bottom: false,
+            bottom_border: false,
             show_caret: true,
         },
         InputFieldState::Error => InputFieldStyle {
             bg: ColorToken::SurfaceRaised,
             border: ColorToken::Danger,
             round_bottom: true,
+            bottom_border: true,
             show_caret: false,
         },
     }
@@ -352,8 +357,16 @@ impl RenderOnce for InputField {
         .flex_row()
         .items_center()
         .bg(theme.color(style.bg))
-        .border(Stroke::Thin.px())
         .border_color(theme.color(style.border));
+
+        root = if style.bottom_border {
+            root.border(Stroke::Thin.px())
+        } else {
+            root.border_t(Stroke::Thin.px())
+                .border_l(Stroke::Thin.px())
+                .border_r(Stroke::Thin.px())
+                .pb(Stroke::Thin.px())
+        };
 
         root = if self.full_width {
             root.w_full()
@@ -511,6 +524,7 @@ pub struct SelectTriggerStyle {
     pub hover_bg: Option<ColorToken>,
     pub border: ColorToken,
     pub round_bottom: bool,
+    pub bottom_border: bool,
 }
 
 /// Resolves semantic tokens for `UI/SelectTrigger` matching `design/atc.fig`.
@@ -521,18 +535,21 @@ pub const fn resolve_select_trigger_style(state: SelectTriggerState) -> SelectTr
             hover_bg: Some(ColorToken::Hover),
             border: ColorToken::Border,
             round_bottom: true,
+            bottom_border: true,
         },
         SelectTriggerState::Hover => SelectTriggerStyle {
             bg: ColorToken::Hover,
             hover_bg: Some(ColorToken::Hover),
             border: ColorToken::Border,
             round_bottom: true,
+            bottom_border: true,
         },
         SelectTriggerState::Open => SelectTriggerStyle {
             bg: ColorToken::SurfaceRaised,
             hover_bg: None,
             border: ColorToken::Accent,
             round_bottom: false,
+            bottom_border: false,
         },
     }
 }
@@ -625,7 +642,6 @@ impl RenderOnce for SelectTrigger {
         .items_center()
         .justify_between()
         .bg(theme.color(style.bg))
-        .border(Stroke::Thin.px())
         .border_color(theme.color(style.border))
         .cursor_pointer()
         .child(left)
@@ -633,6 +649,15 @@ impl RenderOnce for SelectTrigger {
             IconName::ChevronDown,
             theme.color(ColorToken::InkMuted),
         ));
+
+        root = if style.bottom_border {
+            root.border(Stroke::Thin.px())
+        } else {
+            root.border_t(Stroke::Thin.px())
+                .border_l(Stroke::Thin.px())
+                .border_r(Stroke::Thin.px())
+                .pb(Stroke::Thin.px())
+        };
 
         root = if self.full_width {
             root.w_full()
@@ -892,21 +917,25 @@ mod tests {
         let default = resolve_input_field_style(InputFieldState::Default);
         assert_eq!(default.border, ColorToken::Border);
         assert!(default.round_bottom);
+        assert!(default.bottom_border);
         assert!(!default.show_caret);
 
         let focused = resolve_input_field_style(InputFieldState::Focused);
         assert_eq!(focused.border, ColorToken::Accent);
         assert!(focused.round_bottom);
+        assert!(focused.bottom_border);
         assert!(focused.show_caret);
 
         let dropdown = resolve_input_field_style(InputFieldState::DropdownOpen);
         assert_eq!(dropdown.border, ColorToken::Accent);
         assert!(!dropdown.round_bottom);
+        assert!(!dropdown.bottom_border);
         assert!(dropdown.show_caret);
 
         let error = resolve_input_field_style(InputFieldState::Error);
         assert_eq!(error.border, ColorToken::Danger);
         assert!(error.round_bottom);
+        assert!(error.bottom_border);
         assert!(!error.show_caret);
     }
 
@@ -915,11 +944,18 @@ mod tests {
         let closed = resolve_select_trigger_style(SelectTriggerState::Closed);
         assert_eq!(closed.border, ColorToken::Border);
         assert!(closed.round_bottom);
+        assert!(closed.bottom_border);
         assert_eq!(closed.hover_bg, Some(ColorToken::Hover));
+
+        let hover = resolve_select_trigger_style(SelectTriggerState::Hover);
+        assert_eq!(hover.border, ColorToken::Border);
+        assert!(hover.round_bottom);
+        assert!(hover.bottom_border);
 
         let open = resolve_select_trigger_style(SelectTriggerState::Open);
         assert_eq!(open.border, ColorToken::Accent);
         assert!(!open.round_bottom);
+        assert!(!open.bottom_border);
         assert_eq!(open.hover_bg, None);
 
         let radio_unselected = resolve_radio_card_style(false, false);
