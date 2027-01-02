@@ -903,6 +903,12 @@ impl DesignSystemGallery {
         if show_path_dropdown {
             interactive_input = interactive_input.dropdown(
                 DropdownMenu::joined()
+                    .on_dismiss(cx.listener(|this, _e, _w, cx| {
+                        if this.path_dropdown_open {
+                            this.path_dropdown_open = false;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         PathSuggestionRow::new("path-opened", "~/workspace/local/atc")
                             .kind(PathSuggestionKind::AlreadyOpened),
@@ -978,7 +984,12 @@ impl DesignSystemGallery {
             }));
 
         if host_dropdown_open {
-            let mut menu = DropdownMenu::joined();
+            let mut menu = DropdownMenu::joined().on_dismiss(cx.listener(|this, _e, _w, cx| {
+                if this.host_dropdown_open {
+                    this.host_dropdown_open = false;
+                    cx.notify();
+                }
+            }));
             for (idx, (name, endpoint, online)) in SAMPLE_HOSTS.into_iter().enumerate() {
                 let state = if !online {
                     HostOptionState::Offline

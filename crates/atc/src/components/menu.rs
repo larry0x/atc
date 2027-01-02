@@ -9,19 +9,39 @@ use {
     },
     gpui::{
         AnyElement, App, ClickEvent, Deferred, ElementId, InteractiveElement, IntoElement,
-        ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
-        deferred, div,
+        MouseDownEvent, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement,
+        Styled, Window, deferred, div, relative,
     },
+    std::{cell::Cell, rc::Rc},
 };
 
 /// GPUI deferred draw priority for floating [`DropdownMenu`] overlays.
 pub const DROPDOWN_OVERLAY_PRIORITY: usize = 1;
+
+/// Maximum share of [`HostOptionRow`] width reserved for the left-hand host
+/// name cluster on online rows before truncating with an ellipsis so the
+/// trailing endpoint always retains room.
+pub const HOST_NAME_MAX_WIDTH_FRACTION: f32 = 0.55;
+
+/// Boxed outside-click dismissal handler attached to a floating [`DropdownMenu`].
+type DismissHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+
+/// Pure predicate deciding whether a capture-phase `mouse_down` outside the
+/// floating dropdown overlay should dismiss the menu.
+///
+/// Returns `false` when the mouse-down landed on the attached trigger/input
+/// (so clicking the trigger keeps the dropdown open) and `true` for any click
+/// outside the combined `{trigger + dropdown}` area.
+pub const fn should_dismiss_dropdown_on_mouse_down_out(clicked_trigger: bool) -> bool {
+    !clicked_trigger
+}
 
 /// Floating dropdown menu surface implementing the joined and standalone floating menus on `Page 2` of `design/atc.fig`.
 #[derive(IntoElement)]
 pub struct DropdownMenu {
     joined_to_trigger: bool,
     full_width: bool,
+    on_dismiss: Option<DismissHandler>,
     children: Vec<AnyElement>,
 }
 
@@ -31,6 +51,7 @@ impl DropdownMenu {
         Self {
             joined_to_trigger: true,
             full_width: false,
+            on_dismiss: None,
             children: Vec::new(),
         }
     }
@@ -40,6 +61,7 @@ impl DropdownMenu {
         Self {
             joined_to_trigger: false,
             full_width: false,
+            on_dismiss: None,
             children: Vec::new(),
         }
     }
@@ -47,6 +69,17 @@ impl DropdownMenu {
     /// Expands to fill parent width instead of default `DropdownW` (`380px`).
     pub const fn full_width(mut self, full_width: bool) -> Self {
         self.full_width = full_width;
+        self
+    }
+
+    /// Registers a handler invoked on a capture-phase `mouse_down` outside the
+    /// combined `{trigger + dropdown}` area so callers can explicitly close the
+    /// menu even when clicking blank space or non-focusable controls.
+    pub fn on_dismiss(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_dismiss = Some(Box::new(handler));
         self
     }
 
@@ -72,16 +105,41 @@ impl DropdownMenu {
     /// overlay positioned flush beneath a `32px` ([`LayoutMetric::InputH`])
     /// trigger inside a `.relative()` anchor container.
     pub fn into_floating_overlay(self) -> Deferred {
-        deferred(
-            div()
-                .absolute()
-                .top(LayoutMetric::InputH.px())
-                .left(Space::Zero.px())
-                .right(Space::Zero.px())
-                .occlude()
-                .child(self.full_width(true)),
+        let (_trigger_guard, overlay) = self.into_floating_overlay_attached();
+        overlay
+    }
+
+    /// Wraps this [`DropdownMenu`] in a deferred floating overlay and, when
+    /// [`Self::on_dismiss`] is set, returns a per-frame trigger-hit guard for
+    /// the attached [`super::InputField`] or [`super::SelectTrigger`] to mark
+    /// during `capture_any_mouse_down`.
+    pub(super) fn into_floating_overlay_attached(mut self) -> (Option<Rc<Cell<bool>>>, Deferred) {
+        let on_dismiss = self.on_dismiss.take();
+        let mut container = div()
+            .absolute()
+            .top(LayoutMetric::InputH.px())
+            .left(Space::Zero.px())
+            .right(Space::Zero.px())
+            .occlude()
+            .child(self.full_width(true));
+
+        let trigger_guard = if let Some(handler) = on_dismiss {
+            let clicked_trigger = Rc::new(Cell::new(false));
+            let clicked_trigger_out = clicked_trigger.clone();
+            container = container.on_mouse_down_out(move |event, window, cx| {
+                if should_dismiss_dropdown_on_mouse_down_out(clicked_trigger_out.replace(false)) {
+                    handler(event, window, cx);
+                }
+            });
+            Some(clicked_trigger)
+        } else {
+            None
+        };
+
+        (
+            trigger_guard,
+            deferred(container).with_priority(DROPDOWN_OVERLAY_PRIORITY),
         )
-        .with_priority(DROPDOWN_OVERLAY_PRIORITY)
     }
 }
 
@@ -177,6 +235,7 @@ pub struct HostOptionStyle {
     pub trailing_font: FontRole,
     pub show_check: bool,
     pub truncate_trailing: bool,
+    pub name_max_width_fraction: Option<f32>,
     pub opacity: f32,
     pub selectable: bool,
 }
@@ -192,6 +251,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             trailing_font: FontRole::Mono,
             show_check: false,
             truncate_trailing: true,
+            name_max_width_fraction: Some(HOST_NAME_MAX_WIDTH_FRACTION),
             opacity: 1.0,
             selectable: true,
         },
@@ -203,6 +263,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             trailing_font: FontRole::Mono,
             show_check: true,
             truncate_trailing: false,
+            name_max_width_fraction: None,
             opacity: 1.0,
             selectable: true,
         },
@@ -214,6 +275,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             trailing_font: FontRole::Ui,
             show_check: false,
             truncate_trailing: false,
+            name_max_width_fraction: None,
             opacity: 0.55,
             selectable: false,
         },
@@ -287,35 +349,34 @@ impl RenderOnce for HostOptionRow {
         let style = resolve_host_option_style(self.state);
         let trailing_font = self.effective_trailing_font();
 
-        let mut name_el = apply_text_style(
+        let name_el = apply_text_style(
             div(),
             &theme,
             FontRole::Mono,
             TypeScale::Md,
             style.name_weight,
         )
-        .text_color(theme.color(style.name_color));
-        name_el = if style.truncate_trailing {
-            name_el.whitespace_nowrap()
-        } else {
-            name_el.min_w(Space::Zero.px()).truncate()
-        };
+        .min_w(Space::Zero.px())
+        .text_color(theme.color(style.name_color))
+        .truncate()
+        .child(self.machine_name);
 
         let mut left = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(Space::Space2.px())
+            .min_w(Space::Zero.px())
             .child(render_icon(
                 IconName::Server,
                 theme.color(ColorToken::InkMuted),
             ))
-            .child(name_el.child(self.machine_name));
+            .child(name_el);
 
-        left = if style.truncate_trailing {
-            left.flex_shrink_0()
+        left = if let Some(max_fraction) = style.name_max_width_fraction {
+            left.flex_shrink_0().max_w(relative(max_fraction))
         } else {
-            left.flex_1().min_w(Space::Zero.px())
+            left.flex_1()
         };
 
         let mut root = div()
@@ -830,6 +891,10 @@ mod tests {
         assert!(online.selectable);
         assert!(!online.show_check);
         assert!(online.truncate_trailing);
+        assert_eq!(
+            online.name_max_width_fraction,
+            Some(HOST_NAME_MAX_WIDTH_FRACTION)
+        );
         assert_eq!(online.hover_bg, Some(ColorToken::Hover));
         assert_eq!(online.trailing_font, FontRole::Mono);
 
@@ -837,6 +902,7 @@ mod tests {
         assert!(selected.selectable);
         assert!(selected.show_check);
         assert!(!selected.truncate_trailing);
+        assert_eq!(selected.name_max_width_fraction, None);
         assert_eq!(selected.bg, Some(ColorToken::Selection));
         assert_eq!(selected.name_weight, TypeWeight::Medium);
         assert_eq!(selected.trailing_font, FontRole::Mono);
@@ -844,6 +910,7 @@ mod tests {
         let offline = resolve_host_option_style(HostOptionState::Offline);
         assert!(!offline.selectable);
         assert!(!offline.truncate_trailing);
+        assert_eq!(offline.name_max_width_fraction, None);
         assert_eq!(offline.opacity, 0.55);
         assert_eq!(offline.name_color, ColorToken::InkSubtle);
         assert_eq!(offline.trailing_font, FontRole::Ui);
@@ -920,8 +987,11 @@ mod tests {
     }
 
     #[test]
-    fn dropdown_overlay_priority_is_above_default_deferred_layer() {
+    fn dropdown_overlay_priority_and_outside_click_dismissal_invariants() {
         const { assert!(DROPDOWN_OVERLAY_PRIORITY > 0) };
+        const { assert!(HOST_NAME_MAX_WIDTH_FRACTION > 0.0 && HOST_NAME_MAX_WIDTH_FRACTION < 1.0) };
+        assert!(should_dismiss_dropdown_on_mouse_down_out(false));
+        assert!(!should_dismiss_dropdown_on_mouse_down_out(true));
     }
 
     #[test]

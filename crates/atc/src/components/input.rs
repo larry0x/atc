@@ -524,14 +524,26 @@ impl RenderOnce for InputField {
             });
         }
 
+        let overlay = if let Some(menu) = self.dropdown {
+            let (trigger_guard, overlay) = menu.into_floating_overlay_attached();
+            if let Some(clicked_trigger) = trigger_guard {
+                root = root.capture_any_mouse_down(move |_event, _window, _cx| {
+                    clicked_trigger.set(true);
+                });
+            }
+            Some(overlay)
+        } else {
+            None
+        };
+
         let mut wrapper = div().relative().h(LayoutMetric::InputH.px()).child(root);
         wrapper = if self.full_width {
             wrapper.w_full()
         } else {
             wrapper.w(LayoutMetric::DropdownW.px())
         };
-        if let Some(menu) = self.dropdown {
-            wrapper = wrapper.child(menu.into_floating_overlay());
+        if let Some(overlay) = overlay {
+            wrapper = wrapper.child(overlay);
         }
         wrapper
     }
@@ -759,14 +771,26 @@ impl RenderOnce for SelectTrigger {
             });
         }
 
+        let overlay = if let Some(menu) = self.dropdown {
+            let (trigger_guard, overlay) = menu.into_floating_overlay_attached();
+            if let Some(clicked_trigger) = trigger_guard {
+                root = root.capture_any_mouse_down(move |_event, _window, _cx| {
+                    clicked_trigger.set(true);
+                });
+            }
+            Some(overlay)
+        } else {
+            None
+        };
+
         let mut wrapper = div().relative().h(LayoutMetric::InputH.px()).child(root);
         wrapper = if self.full_width {
             wrapper.w_full()
         } else {
             wrapper.w(LayoutMetric::DropdownW.px())
         };
-        if let Some(menu) = self.dropdown {
-            wrapper = wrapper.child(menu.into_floating_overlay());
+        if let Some(overlay) = overlay {
+            wrapper = wrapper.child(overlay);
         }
         wrapper
     }

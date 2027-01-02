@@ -76,10 +76,10 @@ pub use {
         resolve_tab_style, resolve_workspace_row_style,
     },
     menu::{
-        DROPDOWN_OVERLAY_PRIORITY, DropdownMenu, HostOptionRow, HostOptionState, HostOptionStyle,
-        MenuActionItem, PathSuggestionKind, PathSuggestionRow, PathSuggestionStyle,
-        WorkspaceCloseState, WorkspaceContextMenu, resolve_host_option_style,
-        resolve_path_suggestion_style,
+        DROPDOWN_OVERLAY_PRIORITY, DropdownMenu, HOST_NAME_MAX_WIDTH_FRACTION, HostOptionRow,
+        HostOptionState, HostOptionStyle, MenuActionItem, PathSuggestionKind, PathSuggestionRow,
+        PathSuggestionStyle, WorkspaceCloseState, WorkspaceContextMenu, resolve_host_option_style,
+        resolve_path_suggestion_style, should_dismiss_dropdown_on_mouse_down_out,
     },
     modal::{ConfirmationModal, ModalTone},
     theme::{
