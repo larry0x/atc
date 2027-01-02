@@ -18,7 +18,10 @@ use {
             engine::{TerminalEngine, TerminalGridSize, TerminalSelectionSide},
         },
     },
-    std::collections::{BTreeMap, VecDeque},
+    std::{
+        collections::{BTreeMap, VecDeque},
+        time::Duration,
+    },
 };
 
 /// Maximum queued early `0x02` chunks retained per `(TabKey, TerminalAttachmentGeneration)` while
@@ -34,6 +37,119 @@ const MAX_EARLY_GENERATIONS_PER_TAB: usize = 4;
 
 /// Upper magnitude bound on signed scroll lines emitted from a single scroll event.
 pub const MAX_SCROLL_LINES_PER_EVENT: i32 = 10_000;
+
+/// Maximum coalesced payload byte length per queued `0x03` terminal input chunk (`4 KiB`).
+pub const TERMINAL_INPUT_COALESCE_CAP_BYTES: usize = 4_096;
+
+/// Last-resort total buffered byte ceiling (`1 MiB`) for a single tab's pending `0x03` input queue.
+pub const MAX_TERMINAL_INPUT_QUEUE_BYTES: usize = 1_024 * 1_024;
+
+/// Bounded exponential retry delay after [`crate::bridge::BridgeCallError::TerminalInputQueueFull`]:
+/// `5ms`, `10ms`, `20ms`, `40ms`, capped at `50ms`.
+pub const fn input_queue_retry_delay(attempt: u32) -> Duration {
+    let millis = match attempt {
+        0 => 5,
+        1 => 10,
+        2 => 20,
+        3 => 40,
+        _ => 50,
+    };
+    Duration::from_millis(millis)
+}
+
+/// Pure ordered FIFO queue of pending `0x03` PTY input chunks for one Terminal tab.
+///
+/// Preserves strict byte ordering while coalescing newly enqueued bytes onto a waiting back chunk
+/// up to [`TERMINAL_INPUT_COALESCE_CAP_BYTES`] (`4,096` bytes). Never mutates the front chunk when
+/// `chunks.len() == 1`, guaranteeing that an active `peek_front()` -> async send -> `pop_front()`
+/// retry loop can never lose or duplicate bytes typed while a send is in flight.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalInputQueue {
+    chunks: VecDeque<Vec<u8>>,
+    total_bytes: usize,
+}
+
+impl TerminalInputQueue {
+    /// Creates an empty [`TerminalInputQueue`].
+    pub const fn new() -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    /// Enqueues non-empty PTY input `bytes`, coalescing onto the back chunk up to
+    /// [`TERMINAL_INPUT_COALESCE_CAP_BYTES`] when a waiting chunk already sits behind the front
+    /// chunk.
+    ///
+    /// Returns `true` if all bytes were accepted, or `false` if accepting `bytes` would exceed
+    /// [`MAX_TERMINAL_INPUT_QUEUE_BYTES`] (preserving already queued bytes and the front chunk).
+    pub fn enqueue(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let Some(next_total) = self.total_bytes.checked_add(bytes.len()) else {
+            return false;
+        };
+        if next_total > MAX_TERMINAL_INPUT_QUEUE_BYTES {
+            return false;
+        }
+
+        let mut remaining = bytes;
+        if self.chunks.len() >= 2
+            && let Some(back) = self.chunks.back_mut()
+            && back.len() < TERMINAL_INPUT_COALESCE_CAP_BYTES
+        {
+            let space = TERMINAL_INPUT_COALESCE_CAP_BYTES - back.len();
+            let take = remaining.len().min(space);
+            back.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+        }
+
+        while !remaining.is_empty() {
+            let take = remaining.len().min(TERMINAL_INPUT_COALESCE_CAP_BYTES);
+            self.chunks.push_back(remaining[..take].to_vec());
+            remaining = &remaining[take..];
+        }
+
+        self.total_bytes = next_total;
+        true
+    }
+
+    /// Peeks the front chunk to transmit next without removing it, allowing lossless retry on
+    /// backpressure.
+    pub fn peek_front(&self) -> Option<&[u8]> {
+        self.chunks.front().map(Vec::as_slice)
+    }
+
+    /// Removes and returns the front chunk after transmission succeeds.
+    pub fn pop_front(&mut self) -> Option<Vec<u8>> {
+        let popped = self.chunks.pop_front()?;
+        self.total_bytes = self.total_bytes.saturating_sub(popped.len());
+        Some(popped)
+    }
+
+    /// Returns `true` when zero bytes are queued.
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Returns the total queued byte count across all chunks.
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Returns the number of queued chunks.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Discards all queued chunks and resets byte accounting to zero.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+    }
+}
 
 /// Stateful fractional-line scroll accumulator for smooth trackpad pixel scrolling and discrete
 /// wheel scrolling.
@@ -1365,6 +1481,72 @@ mod tests {
             -MAX_SCROLL_LINES_PER_EVENT
         );
         assert_eq!(acc.accumulate(16.0, 16.0, false), 1);
+    }
+
+    #[test]
+    fn terminal_input_queue_preserves_fifo_coalesces_retries_caps_and_clears() {
+        let mut queue = TerminalInputQueue::new();
+        assert!(queue.is_empty());
+        assert_eq!(queue.peek_front(), None);
+        assert_eq!(queue.total_bytes(), 0);
+
+        // Empty slice is a no-op.
+        assert!(queue.enqueue(b""));
+        assert!(queue.is_empty());
+
+        // First chunk sits at front; subsequent chunks coalesce onto chunk #2 (never mutating the
+        // potentially in-flight front chunk) up to TERMINAL_INPUT_COALESCE_CAP_BYTES.
+        assert!(queue.enqueue(b"a"));
+        assert!(queue.enqueue(b"b"));
+        assert!(queue.enqueue(b"cd"));
+        assert_eq!(queue.chunk_count(), 2);
+        assert_eq!(queue.peek_front(), Some(&b"a"[..]));
+        assert_eq!(queue.total_bytes(), 4);
+
+        // Simulated retry on TerminalInputQueueFull: peeking does not consume the front chunk,
+        // and additional input typed while retrying coalesces behind it without loss.
+        assert_eq!(queue.peek_front(), Some(&b"a"[..]));
+        assert!(queue.enqueue(b"ef"));
+        assert_eq!(queue.peek_front(), Some(&b"a"[..]));
+        assert_eq!(queue.pop_front().as_deref(), Some(&b"a"[..]));
+        assert_eq!(queue.peek_front(), Some(&b"bcdef"[..]));
+        assert_eq!(queue.pop_front().as_deref(), Some(&b"bcdef"[..]));
+        assert!(queue.is_empty());
+
+        // Coalescing respects the 4096-byte chunk cap and splits large payloads cleanly.
+        assert!(queue.enqueue(b"head"));
+        let fill = vec![b'x'; TERMINAL_INPUT_COALESCE_CAP_BYTES - 2];
+        assert!(queue.enqueue(&fill));
+        assert!(queue.enqueue(b"1234"));
+        assert_eq!(queue.chunk_count(), 3);
+        assert_eq!(queue.pop_front().as_deref(), Some(&b"head"[..]));
+        let Some(second) = queue.pop_front() else {
+            panic!("expected coalesced second chunk");
+        };
+        assert_eq!(second.len(), TERMINAL_INPUT_COALESCE_CAP_BYTES);
+        assert!(second.ends_with(b"12"));
+        assert_eq!(queue.pop_front().as_deref(), Some(&b"34"[..]));
+        assert!(queue.is_empty());
+
+        // 1 MiB memory cap rejects overflow while keeping queued chunks intact.
+        let half_meg = vec![b'z'; MAX_TERMINAL_INPUT_QUEUE_BYTES / 2];
+        assert!(queue.enqueue(&half_meg));
+        assert!(queue.enqueue(&half_meg));
+        assert_eq!(queue.total_bytes(), MAX_TERMINAL_INPUT_QUEUE_BYTES);
+        assert!(!queue.enqueue(b"!"));
+        assert_eq!(queue.total_bytes(), MAX_TERMINAL_INPUT_QUEUE_BYTES);
+
+        queue.clear();
+        assert!(queue.is_empty());
+        assert_eq!(queue.total_bytes(), 0);
+
+        // Retry backoff schedule: 5ms, 10ms, 20ms, 40ms, capped at 50ms.
+        assert_eq!(input_queue_retry_delay(0), Duration::from_millis(5));
+        assert_eq!(input_queue_retry_delay(1), Duration::from_millis(10));
+        assert_eq!(input_queue_retry_delay(2), Duration::from_millis(20));
+        assert_eq!(input_queue_retry_delay(3), Duration::from_millis(40));
+        assert_eq!(input_queue_retry_delay(4), Duration::from_millis(50));
+        assert_eq!(input_queue_retry_delay(99), Duration::from_millis(50));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use {
     crate::{
         app::{
-            MachineReplica, TabKey, WorkspaceKey,
+            AppUpdateEffects, MachineReplica, TabKey, WorkspaceKey,
             window::{
                 AtcWindow, PendingWindowFocus, format_rpc_error_banner,
                 should_record_terminal_generation, styled_text,
@@ -23,7 +23,7 @@ use {
             TerminalMouseEventKind, TerminalMouseModifiers, TerminalMouseReporting,
             TerminalPlatform, TerminalRenderSnapshot, TerminalSelectionKind, TerminalSelectionSide,
             TerminalViewportMetrics, encode_bracketed_paste, encode_key_input, encode_mouse_event,
-            viewport_point_to_cell,
+            input_queue_retry_delay, viewport_point_to_cell,
         },
     },
     atc_protocol::{RequestOp, TabDetails, TabRecord},
@@ -293,40 +293,30 @@ impl AtcWindow {
     }
 
     fn dispatch_terminal_feed_summary(
-        &self,
+        &mut self,
         tab_key: &TabKey,
         summary: TerminalFeedSummary,
         cx: &mut Context<Self>,
     ) {
-        if summary.pty_write.is_empty() && summary.consumed_offset.is_none() {
-            return;
+        if !summary.pty_write.is_empty() {
+            self.send_terminal_pty_bytes(tab_key, summary.pty_write, cx);
         }
+        let Some(consumed_offset) = summary.consumed_offset else {
+            return;
+        };
         let bridge = self.bridge.clone();
         let machine = tab_key.machine.clone();
         let tab_id = tab_key.tab_id;
         cx.spawn(async move |_this, _cx| {
-            if !summary.pty_write.is_empty()
-                && let Err(err) = bridge
-                    .send_terminal_input(&machine, tab_id, summary.pty_write)
-                    .await
-            {
-                tracing::debug!(
-                    machine = %machine,
-                    tab_id = %tab_id,
-                    error = %err,
-                    "failed to send buffered terminal query reply"
-                );
-            }
-            if let Some(consumed_offset) = summary.consumed_offset
-                && let Err(err) = bridge
-                    .record_terminal_consumed(
-                        &machine,
-                        tab_id,
-                        summary.generation,
-                        consumed_offset,
-                        false,
-                    )
-                    .await
+            if let Err(err) = bridge
+                .record_terminal_consumed(
+                    &machine,
+                    tab_id,
+                    summary.generation,
+                    consumed_offset,
+                    false,
+                )
+                .await
             {
                 match err {
                     BridgeCallError::StaleTerminalAttachment { .. } => {},
@@ -409,7 +399,52 @@ impl AtcWindow {
         .detach();
     }
 
-    fn send_terminal_pty_bytes(&self, tab_key: &TabKey, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    /// Cancels in-flight input drain tasks and clears queued `0x03` bytes for tabs removed or
+    /// belonging to offline/reconnected machines.
+    pub(super) fn purge_terminal_inputs(&mut self, effects: &AppUpdateEffects) {
+        for tab_key in &effects.removed_tabs {
+            let _ = self.pending_terminal_inputs.remove(tab_key);
+            let _ = self.terminal_input_tasks.remove(tab_key);
+        }
+
+        if !effects.offline_machines.is_empty() || !effects.reconnected_machines.is_empty() {
+            let affected = |key: &TabKey| {
+                effects.offline_machines.contains(&key.machine)
+                    || effects.reconnected_machines.contains(&key.machine)
+            };
+            self.pending_terminal_inputs.retain(|key, _| !affected(key));
+            self.terminal_input_tasks.retain(|key, _| !affected(key));
+        }
+
+        if !effects.removed_workspaces.is_empty() {
+            let retain_for_removed_ws = |key: &TabKey| {
+                let affected_machine = effects
+                    .removed_workspaces
+                    .iter()
+                    .any(|ws| ws.machine == key.machine);
+                if !affected_machine {
+                    return true;
+                }
+                self.state
+                    .machine(&key.machine)
+                    .and_then(MachineReplica::snapshot)
+                    .is_some_and(|snapshot| {
+                        snapshot.tabs.iter().any(|tab| tab.tab_id == key.tab_id)
+                    })
+            };
+            self.pending_terminal_inputs
+                .retain(|key, _| retain_for_removed_ws(key));
+            self.terminal_input_tasks
+                .retain(|key, _| retain_for_removed_ws(key));
+        }
+    }
+
+    pub(super) fn send_terminal_pty_bytes(
+        &mut self,
+        tab_key: &TabKey,
+        bytes: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
         if bytes.is_empty() {
             return;
         }
@@ -420,20 +455,119 @@ impl AtcWindow {
         if !is_online {
             return;
         }
+        let queue = self
+            .pending_terminal_inputs
+            .entry(tab_key.clone())
+            .or_default();
+        if !queue.enqueue(&bytes) {
+            tracing::warn!(
+                machine = %tab_key.machine,
+                tab_id = %tab_key.tab_id,
+                queued_bytes = queue.total_bytes(),
+                "terminal input queue reached capacity; dropping overflow bytes"
+            );
+        }
+        self.ensure_terminal_input_drain_task(tab_key, cx);
+    }
+
+    fn ensure_terminal_input_drain_task(&mut self, tab_key: &TabKey, cx: &mut Context<Self>) {
+        if self.terminal_input_tasks.contains_key(tab_key) {
+            return;
+        }
         let bridge = self.bridge.clone();
-        let machine = tab_key.machine.clone();
-        let tab_id = tab_key.tab_id;
-        cx.spawn(async move |_this, _cx| {
-            if let Err(err) = bridge.send_terminal_input(&machine, tab_id, bytes).await {
-                tracing::debug!(
-                    machine = %machine,
-                    tab_id = %tab_id,
-                    error = %err,
-                    "failed to send terminal input frame"
-                );
+        let tab_key_for_task = tab_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let mut retry_attempt: u32 = 0;
+            loop {
+                let next_chunk = match this.update(cx, |window_state, _cx| {
+                    let is_online = window_state
+                        .state
+                        .machine(&tab_key_for_task.machine)
+                        .is_some_and(MachineReplica::is_online);
+                    if !is_online {
+                        let _ = window_state
+                            .pending_terminal_inputs
+                            .remove(&tab_key_for_task);
+                        let _ = window_state.terminal_input_tasks.remove(&tab_key_for_task);
+                        return None;
+                    }
+                    let front = window_state
+                        .pending_terminal_inputs
+                        .get(&tab_key_for_task)
+                        .and_then(|queue| queue.peek_front().map(ToOwned::to_owned));
+                    if front.is_none() {
+                        let _ = window_state
+                            .pending_terminal_inputs
+                            .remove(&tab_key_for_task);
+                        let _ = window_state.terminal_input_tasks.remove(&tab_key_for_task);
+                    }
+                    front
+                }) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) | Err(_) => break,
+                };
+
+                match bridge
+                    .send_terminal_input(
+                        &tab_key_for_task.machine,
+                        tab_key_for_task.tab_id,
+                        next_chunk,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        retry_attempt = 0;
+                        let has_more = this
+                            .update(cx, |window_state, _cx| {
+                                if let Some(queue) = window_state
+                                    .pending_terminal_inputs
+                                    .get_mut(&tab_key_for_task)
+                                {
+                                    let _ = queue.pop_front();
+                                    if !queue.is_empty() {
+                                        return true;
+                                    }
+                                }
+                                let _ = window_state
+                                    .pending_terminal_inputs
+                                    .remove(&tab_key_for_task);
+                                let _ = window_state.terminal_input_tasks.remove(&tab_key_for_task);
+                                false
+                            })
+                            .unwrap_or_default();
+                        if !has_more {
+                            break;
+                        }
+                    },
+                    Err(BridgeCallError::TerminalInputQueueFull { .. }) => {
+                        let delay = input_queue_retry_delay(retry_attempt);
+                        retry_attempt = retry_attempt.saturating_add(1);
+                        cx.background_executor().timer(delay).await;
+                    },
+                    Err(err) => {
+                        tracing::debug!(
+                            machine = %tab_key_for_task.machine,
+                            tab_id = %tab_key_for_task.tab_id,
+                            error = %err,
+                            "stopping terminal input drain after bridge error"
+                        );
+                        if this
+                            .update(cx, |window_state, _cx| {
+                                let _ = window_state
+                                    .pending_terminal_inputs
+                                    .remove(&tab_key_for_task);
+                                let _ = window_state.terminal_input_tasks.remove(&tab_key_for_task);
+                            })
+                            .is_err()
+                        {
+                            // Window closed while draining terminal input.
+                        }
+                        break;
+                    },
+                }
             }
-        })
-        .detach();
+        });
+        let _ = self.terminal_input_tasks.insert(tab_key.clone(), task);
     }
 
     fn copy_terminal_selection(&mut self, tab_key: &TabKey, cx: &mut Context<Self>) -> bool {

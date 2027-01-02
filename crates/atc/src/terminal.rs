@@ -28,9 +28,11 @@ pub use {
     },
     store::{
         MAX_EARLY_BYTES_PER_GENERATION, MAX_EARLY_CHUNKS_PER_GENERATION,
-        MAX_SCROLL_LINES_PER_EVENT, OutputIngestOutcome, TerminalFeedSummary,
+        MAX_SCROLL_LINES_PER_EVENT, MAX_TERMINAL_INPUT_QUEUE_BYTES, OutputIngestOutcome,
+        TERMINAL_INPUT_COALESCE_CAP_BYTES, TerminalFeedSummary, TerminalInputQueue,
         TerminalScrollAccumulator, TerminalSessionStore, TerminalTabSession,
-        calculate_terminal_pixel_size, scroll_delta_to_lines, viewport_point_to_cell,
+        calculate_terminal_pixel_size, input_queue_retry_delay, scroll_delta_to_lines,
+        viewport_point_to_cell,
     },
     view::{TerminalCanvasElement, TerminalCanvasPrepaint, TerminalViewportMetrics},
 };

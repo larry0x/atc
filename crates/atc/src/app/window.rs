@@ -20,8 +20,8 @@ use {
         },
         config::MachineConfig,
         terminal::{
-            OutputIngestOutcome, TerminalMouseButton, TerminalScrollAccumulator,
-            TerminalSessionStore, TerminalViewportMetrics,
+            OutputIngestOutcome, TerminalInputQueue, TerminalMouseButton,
+            TerminalScrollAccumulator, TerminalSessionStore, TerminalViewportMetrics,
         },
     },
     atc_protocol::{
@@ -180,6 +180,8 @@ pub struct AtcWindow {
     terminal_selecting: Option<TabKey>,
     terminal_reported_buttons: Vec<(TabKey, TerminalMouseButton)>,
     terminal_scroll: TerminalScrollAccumulator,
+    pending_terminal_inputs: BTreeMap<TabKey, TerminalInputQueue>,
+    terminal_input_tasks: BTreeMap<TabKey, Task<()>>,
     _bridge_updates_task: Task<()>,
     _terminal_output_task: Task<()>,
 }
@@ -280,39 +282,36 @@ impl AtcWindow {
             while let Some(chunk) = terminal_rx.recv().await {
                 let machine = chunk.machine.clone();
                 let tab_id = chunk.tab_id;
-                let outcome = match this.update(cx, |window_state, cx| {
+                let tab_key = TabKey {
+                    machine: machine.clone(),
+                    tab_id,
+                };
+                let ack_target = match this.update(cx, |window_state, cx| {
                     let theme = cx.try_global::<Theme>().cloned().unwrap_or_default();
                     let outcome = window_state
                         .terminals
                         .ingest_output_chunk(chunk, theme.terminal());
-                    if matches!(outcome, OutputIngestOutcome::Fed { .. }) {
+                    if let OutputIngestOutcome::Fed {
+                        pty_write,
+                        consumed_offset,
+                        generation,
+                    } = outcome
+                    {
+                        if !pty_write.is_empty() {
+                            window_state.send_terminal_pty_bytes(&tab_key, pty_write, cx);
+                        }
                         cx.notify();
+                        Some((consumed_offset, generation))
+                    } else {
+                        None
                     }
-                    outcome
                 }) {
-                    Ok(outcome) => outcome,
+                    Ok(target) => target,
                     Err(_) => break,
                 };
 
-                if let OutputIngestOutcome::Fed {
-                    pty_write,
-                    consumed_offset,
-                    generation,
-                } = outcome
-                {
-                    if !pty_write.is_empty()
-                        && let Err(err) = bridge_for_terminal
-                            .send_terminal_input(&machine, tab_id, pty_write)
-                            .await
-                    {
-                        tracing::debug!(
-                            machine = %machine,
-                            tab_id = %tab_id,
-                            error = %err,
-                            "failed to send terminal query reply"
-                        );
-                    }
-                    if let Err(err) = bridge_for_terminal
+                if let Some((consumed_offset, generation)) = ack_target
+                    && let Err(err) = bridge_for_terminal
                         .record_terminal_consumed(
                             &machine,
                             tab_id,
@@ -321,18 +320,17 @@ impl AtcWindow {
                             false,
                         )
                         .await
-                    {
-                        match err {
-                            BridgeCallError::StaleTerminalAttachment { .. } => {},
-                            other => {
-                                tracing::debug!(
-                                    machine = %machine,
-                                    tab_id = %tab_id,
-                                    error = %other,
-                                    "failed to record terminal consumed offset"
-                                );
-                            },
-                        }
+                {
+                    match err {
+                        BridgeCallError::StaleTerminalAttachment { .. } => {},
+                        other => {
+                            tracing::debug!(
+                                machine = %machine,
+                                tab_id = %tab_id,
+                                error = %other,
+                                "failed to record terminal consumed offset"
+                            );
+                        },
                     }
                 }
             }
@@ -358,6 +356,8 @@ impl AtcWindow {
             terminal_selecting: None,
             terminal_reported_buttons: Vec::new(),
             terminal_scroll: TerminalScrollAccumulator::new(),
+            pending_terminal_inputs: BTreeMap::new(),
+            terminal_input_tasks: BTreeMap::new(),
             _bridge_updates_task: bridge_updates_task,
             _terminal_output_task: terminal_output_task,
         }
@@ -391,6 +391,7 @@ impl AtcWindow {
     ) {
         advance_machine_session_epochs(&mut self.machine_session_epochs, effects);
         self.terminals.reconcile_effects(effects, &self.state);
+        self.purge_terminal_inputs(effects);
         let _ = self
             .pending_selection
             .reconcile_after_effects(&mut self.state, effects);
