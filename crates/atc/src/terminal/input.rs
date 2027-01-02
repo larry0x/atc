@@ -226,10 +226,10 @@ pub fn encode_key_input(
     }
 
     // Alt+<char> -> ESC + UTF-8 bytes.
+    // On macOS, Option+<key> populates `key_char` with composed Option glyphs (e.g. Option+b -> "∫");
+    // prefer the logical single-character `key` before falling back to `key_char`.
     if input.alt {
-        if let Some(text) =
-            resolve_printable_text(&input.key, input.key_char.as_deref(), input.shift)
-        {
+        if let Some(text) = resolve_alt_text(&input.key, input.key_char.as_deref(), input.shift) {
             let mut bytes = Vec::with_capacity(1 + text.len());
             bytes.push(0x1b);
             bytes.extend_from_slice(text.as_bytes());
@@ -311,6 +311,36 @@ fn resolve_ctrl_byte(key_lower: &str, key_char: Option<&str>, shift: bool) -> Op
         '?' | '8' => Some(0x7f),
         _ => None,
     }
+}
+
+/// Resolves the payload for `Alt+<key>` / macOS `Option+<key>` chords.
+///
+/// Prefers a single non-control character from logical `key` (applying `shift` to ASCII letters)
+/// so macOS Option-composed glyphs in `key_char` (e.g. `Option+b` -> `"∫"`, `Option+.` -> `"≥"`)
+/// emit canonical Meta sequences (`\x1bb`, `\x1b.`) instead of `\x1b∫`, falling back to `key_char`
+/// only when `key` is not a single printable character.
+fn resolve_alt_text(key: &str, key_char: Option<&str>, shift: bool) -> Option<String> {
+    let mut key_chars = key.chars();
+    if let Some(first) = key_chars.next()
+        && key_chars.next().is_none()
+        && !first.is_control()
+    {
+        let ch = if shift && first.is_ascii_lowercase() {
+            first.to_ascii_uppercase()
+        } else {
+            first
+        };
+        return Some(ch.to_string());
+    }
+
+    if let Some(text) = key_char
+        && !text.is_empty()
+        && !text.chars().any(char::is_control)
+    {
+        return Some(text.to_owned());
+    }
+
+    None
 }
 
 fn resolve_printable_text(key: &str, key_char: Option<&str>, shift: bool) -> Option<String> {
@@ -780,13 +810,36 @@ mod tests {
             TerminalKeyAction::SendPty(b"\x1b[24;5~".to_vec())
         );
 
-        // Alt+<char> and printable UTF-8.
-        let mut alt_b = key_with_char("b", "b");
-        alt_b.alt = true;
+        // Alt+<char> (Linux and macOS Option-composed `key_char`) and printable UTF-8.
+        let mut linux_alt_b = key_with_char("b", "b");
+        linux_alt_b.alt = true;
         assert_eq!(
-            encode_key_input(&alt_b, TerminalPlatform::Linux, normal),
+            encode_key_input(&linux_alt_b, TerminalPlatform::Linux, normal),
             TerminalKeyAction::SendPty(b"\x1bb".to_vec())
         );
+
+        let mut mac_opt_b = key_with_char("b", "∫");
+        mac_opt_b.alt = true;
+        assert_eq!(
+            encode_key_input(&mac_opt_b, TerminalPlatform::MacOs, normal),
+            TerminalKeyAction::SendPty(b"\x1bb".to_vec())
+        );
+
+        let mut mac_opt_shift_b = key_with_char("b", "ı");
+        mac_opt_shift_b.alt = true;
+        mac_opt_shift_b.shift = true;
+        assert_eq!(
+            encode_key_input(&mac_opt_shift_b, TerminalPlatform::MacOs, normal),
+            TerminalKeyAction::SendPty(b"\x1bB".to_vec())
+        );
+
+        let mut mac_opt_dot = key_with_char(".", "≥");
+        mac_opt_dot.alt = true;
+        assert_eq!(
+            encode_key_input(&mac_opt_dot, TerminalPlatform::MacOs, normal),
+            TerminalKeyAction::SendPty(b"\x1b.".to_vec())
+        );
+
         assert_eq!(
             encode_key_input(&key_with_char("n", "你好"), TerminalPlatform::Linux, normal),
             TerminalKeyAction::SendPty("你好".as_bytes().to_vec())

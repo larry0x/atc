@@ -11,10 +11,11 @@ pub mod input;
 pub use {
     attachment::TerminalTabAttachment,
     engine::{
-        DEFAULT_SCROLLBACK_HISTORY, TerminalBgRun, TerminalCursorRender, TerminalCursorShape,
-        TerminalEngine, TerminalEngineEvents, TerminalGridSize, TerminalModeSnapshot,
-        TerminalMouseReporting, TerminalRenderSnapshot, TerminalSelectionKind,
-        TerminalSelectionSide, TerminalTextRow, TerminalTextRun, calculate_terminal_grid,
+        DEFAULT_SCROLLBACK_HISTORY, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, TerminalBgRun,
+        TerminalCursorRender, TerminalCursorShape, TerminalEngine, TerminalEngineEvents,
+        TerminalGridSize, TerminalModeSnapshot, TerminalMouseReporting, TerminalRenderSnapshot,
+        TerminalSelectionKind, TerminalSelectionSide, TerminalTextRow, TerminalTextRun,
+        calculate_terminal_grid,
     },
     input::{
         TerminalKeyAction, TerminalKeyInput, TerminalMouseButton, TerminalMouseEvent,

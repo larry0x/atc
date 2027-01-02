@@ -26,7 +26,15 @@ use {
 /// Default scrollback history depth retained per Terminal tab (`10,000` lines).
 pub const DEFAULT_SCROLLBACK_HISTORY: usize = 10_000;
 
-/// Character-cell grid dimensions (`cols × rows`), always clamped to at least `1 × 1`.
+/// Minimum terminal grid width in columns, matching [`alacritty_terminal::term::MIN_COLUMNS`] (`2`)
+/// so full-width Unicode glyphs always fit within a row and PTY dimensions match the emulator.
+pub const MIN_TERMINAL_COLS: u16 = 2;
+
+/// Minimum terminal grid height in rows, matching [`alacritty_terminal::term::MIN_SCREEN_LINES`] (`1`).
+pub const MIN_TERMINAL_ROWS: u16 = 1;
+
+/// Character-cell grid dimensions (`cols × rows`), always clamped to at least
+/// [`MIN_TERMINAL_COLS`] × [`MIN_TERMINAL_ROWS`] (`2 × 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TerminalGridSize {
     pub cols: u16,
@@ -34,16 +42,17 @@ pub struct TerminalGridSize {
 }
 
 impl TerminalGridSize {
-    /// Constructs a [`TerminalGridSize`], clamping both `cols` and `rows` to `>= 1`.
+    /// Constructs a [`TerminalGridSize`], clamping `cols >= MIN_TERMINAL_COLS` (`2`) and
+    /// `rows >= MIN_TERMINAL_ROWS` (`1`).
     pub const fn new(cols: u16, rows: u16) -> Self {
         Self {
-            cols: if cols == 0 {
-                1
+            cols: if cols < MIN_TERMINAL_COLS {
+                MIN_TERMINAL_COLS
             } else {
                 cols
             },
-            rows: if rows == 0 {
-                1
+            rows: if rows < MIN_TERMINAL_ROWS {
+                MIN_TERMINAL_ROWS
             } else {
                 rows
             },
@@ -62,8 +71,9 @@ impl Default for TerminalGridSize {
 /// `padding_x_px` is the horizontal inset applied on **each** side (left and right, subtracting
 /// `2.0 * padding_x_px`), and `padding_y_px` is the vertical inset applied on **each** side (top
 /// and bottom, subtracting `2.0 * padding_y_px`). Negative padding values are treated as `0.0`.
-/// Non-finite (`NaN`, `±inf`), zero, or non-positive viewport/cell metrics safely fall back to `1`,
-/// and both axes are clamped to `[1, u16::MAX]`.
+/// Non-finite (`NaN`, `±inf`), zero, or non-positive viewport/cell metrics safely fall back to
+/// [`MIN_TERMINAL_COLS`] (`2`) and [`MIN_TERMINAL_ROWS`] (`1`), clamping columns to
+/// `[MIN_TERMINAL_COLS, u16::MAX]` and rows to `[MIN_TERMINAL_ROWS, u16::MAX]`.
 pub fn calculate_terminal_grid(
     viewport_w_px: f32,
     viewport_h_px: f32,
@@ -73,30 +83,35 @@ pub fn calculate_terminal_grid(
     padding_y_px: f32,
 ) -> TerminalGridSize {
     TerminalGridSize {
-        cols: compute_axis_cells(viewport_w_px, cell_w_px, padding_x_px),
-        rows: compute_axis_cells(viewport_h_px, cell_h_px, padding_y_px),
+        cols: compute_axis_cells(viewport_w_px, cell_w_px, padding_x_px, MIN_TERMINAL_COLS),
+        rows: compute_axis_cells(viewport_h_px, cell_h_px, padding_y_px, MIN_TERMINAL_ROWS),
     }
 }
 
-fn compute_axis_cells(viewport_px: f32, cell_px: f32, padding_each_side_px: f32) -> u16 {
+fn compute_axis_cells(
+    viewport_px: f32,
+    cell_px: f32,
+    padding_each_side_px: f32,
+    min_cells: u16,
+) -> u16 {
     if !viewport_px.is_finite()
         || !cell_px.is_finite()
         || !padding_each_side_px.is_finite()
         || viewport_px <= 0.0
         || cell_px <= 0.0
     {
-        return 1;
+        return min_cells;
     }
 
     let padding = padding_each_side_px.max(0.0);
     let usable = viewport_px - 2.0 * padding;
     if !usable.is_finite() || usable <= 0.0 {
-        return 1;
+        return min_cells;
     }
 
     let cells = (usable / cell_px).floor();
-    if !cells.is_finite() || cells < 1.0 {
-        1
+    if !cells.is_finite() || cells < f32::from(min_cells) {
+        min_cells
     } else if cells >= f32::from(u16::MAX) {
         u16::MAX
     } else {
@@ -374,8 +389,10 @@ impl TerminalEngine {
     /// Creates a new headless terminal initialized with `size` and [`DEFAULT_SCROLLBACK_HISTORY`]
     /// (`10,000`) lines of scrollback history.
     ///
-    /// Note: `alacritty_terminal` enforces a minimum of `2` columns (`MIN_COLUMNS`) to accommodate
-    /// full-width Unicode glyphs safely, so `cols == 1` is clamped up to `2` internally.
+    /// Both [`TerminalGridSize::new`] and [`calculate_terminal_grid`] enforce
+    /// `cols >= MIN_TERMINAL_COLS` (`2`) and `rows >= MIN_TERMINAL_ROWS` (`1`), matching
+    /// `alacritty_terminal`'s minimum grid bounds so PTY resize dimensions and emulator dimensions
+    /// always agree identically.
     pub fn new(size: TerminalGridSize) -> Self {
         let listener = EngineEventListener::default();
         let config = Config {
@@ -916,18 +933,25 @@ mod tests {
     }
 
     #[test]
-    fn terminal_grid_size_clamps_zero_axes_to_one() {
+    fn terminal_grid_size_clamps_to_alacritty_minimums() {
+        assert_eq!(usize::from(MIN_TERMINAL_COLS), MIN_COLUMNS);
+        assert_eq!(usize::from(MIN_TERMINAL_ROWS), MIN_SCREEN_LINES);
+
         assert_eq!(TerminalGridSize::new(0, 0), TerminalGridSize {
-            cols: 1,
-            rows: 1,
+            cols: MIN_TERMINAL_COLS,
+            rows: MIN_TERMINAL_ROWS,
+        });
+        assert_eq!(TerminalGridSize::new(1, 0), TerminalGridSize {
+            cols: MIN_TERMINAL_COLS,
+            rows: MIN_TERMINAL_ROWS,
         });
         assert_eq!(TerminalGridSize::new(0, 24), TerminalGridSize {
-            cols: 1,
+            cols: MIN_TERMINAL_COLS,
             rows: 24,
         });
         assert_eq!(TerminalGridSize::new(80, 0), TerminalGridSize {
             cols: 80,
-            rows: 1,
+            rows: MIN_TERMINAL_ROWS,
         });
         assert_eq!(TerminalGridSize::new(120, 40), TerminalGridSize {
             cols: 120,
@@ -942,28 +966,39 @@ mod tests {
             calculate_terminal_grid(800.0, 600.0, 8.0, 20.0, 12.0, 10.0),
             TerminalGridSize { cols: 97, rows: 29 }
         );
-        // Padding larger than viewport falls back to 1x1.
+        // Padding larger than viewport falls back to MIN_TERMINAL_COLS x MIN_TERMINAL_ROWS (2x1).
         assert_eq!(
             calculate_terminal_grid(20.0, 20.0, 8.0, 16.0, 15.0, 15.0),
-            TerminalGridSize { cols: 1, rows: 1 }
+            TerminalGridSize {
+                cols: MIN_TERMINAL_COLS,
+                rows: MIN_TERMINAL_ROWS,
+            }
         );
-        // Non-finite, zero, and negative inputs never panic and clamp to >= 1.
+        // Narrow 1-column viewport clamps up to MIN_TERMINAL_COLS (2), matching TerminalEngine.
+        let narrow = calculate_terminal_grid(12.0, 20.0, 8.0, 16.0, 0.0, 0.0);
+        assert_eq!(narrow, TerminalGridSize {
+            cols: MIN_TERMINAL_COLS,
+            rows: MIN_TERMINAL_ROWS,
+        });
+        assert_eq!(TerminalEngine::new(narrow).grid_size(), narrow);
+
+        // Non-finite, zero, and negative inputs never panic and clamp to minimums.
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -50.0] {
             assert_eq!(
                 calculate_terminal_grid(bad, 500.0, 8.0, 16.0, 4.0, 4.0).cols,
-                1
+                MIN_TERMINAL_COLS
             );
             assert_eq!(
                 calculate_terminal_grid(500.0, bad, 8.0, 16.0, 4.0, 4.0).rows,
-                1
+                MIN_TERMINAL_ROWS
             );
             assert_eq!(
                 calculate_terminal_grid(500.0, 500.0, bad, 16.0, 4.0, 4.0).cols,
-                1
+                MIN_TERMINAL_COLS
             );
             assert_eq!(
                 calculate_terminal_grid(500.0, 500.0, 8.0, bad, 4.0, 4.0).rows,
-                1
+                MIN_TERMINAL_ROWS
             );
         }
         // Negative padding clamps to 0.0 (does not enlarge viewport).
@@ -1335,8 +1370,8 @@ mod tests {
             py in prop::num::f32::ANY,
         ) {
             let grid = calculate_terminal_grid(vw, vh, cw, ch, px, py);
-            prop_assert!(grid.cols >= 1);
-            prop_assert!(grid.rows >= 1);
+            prop_assert!(grid.cols >= MIN_TERMINAL_COLS);
+            prop_assert!(grid.rows >= MIN_TERMINAL_ROWS);
         }
 
         #[test]
