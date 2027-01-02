@@ -15,9 +15,9 @@ pub use {
         MarkdownSpan, markdown_document_plain_text, parse_markdown, prompt_blocks_to_markdown,
     },
     store::{
-        AgentEventOutcome, AgentLoadAttemptId, AgentLoadCompletion, AgentTabLoadPhase,
-        AgentTabSession, AgentTabStore, AgentTurnView, MAX_PENDING_AGENT_UPDATES,
-        project_agent_turns,
+        AgentEntryKey, AgentEventOutcome, AgentLoadAttemptId, AgentLoadCompletion,
+        AgentTabLoadPhase, AgentTabSession, AgentTabStore, AgentTurnView,
+        MAX_PENDING_AGENT_UPDATES, project_agent_turns,
     },
 };
 

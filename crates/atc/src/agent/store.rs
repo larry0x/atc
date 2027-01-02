@@ -116,12 +116,47 @@ enum LoadState {
     },
 }
 
+/// Typed key distinguishing expandable [`AgentTimelineEntry::Thought`] and
+/// [`AgentTimelineEntry::ToolCall`] rows even when a harness emits a `tool_call_id` that
+/// collides with a synthesized thought `entry_id`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AgentEntryKey {
+    Thought(String),
+    ToolCall(String),
+}
+
+impl AgentEntryKey {
+    /// Constructs a key targeting an [`AgentTimelineEntry::Thought`] row by `entry_id`.
+    pub fn thought(entry_id: impl Into<String>) -> Self {
+        Self::Thought(entry_id.into())
+    }
+
+    /// Constructs a key targeting an [`AgentTimelineEntry::ToolCall`] row by `tool_call_id`.
+    pub fn tool_call(tool_call_id: impl Into<String>) -> Self {
+        Self::ToolCall(tool_call_id.into())
+    }
+
+    /// Derives an [`AgentEntryKey`] for an expandable [`AgentTimelineEntry`], returning `None`
+    /// for non-collapsible entries (`UserPrompt` and `AssistantMessage`).
+    pub fn for_entry(entry: &AgentTimelineEntry) -> Option<Self> {
+        match entry {
+            AgentTimelineEntry::Thought { entry_id, .. } => Some(Self::Thought(entry_id.clone())),
+            AgentTimelineEntry::ToolCall { tool_call_id, .. } => {
+                Some(Self::ToolCall(tool_call_id.clone()))
+            },
+            AgentTimelineEntry::UserPrompt { .. } | AgentTimelineEntry::AssistantMessage { .. } => {
+                None
+            },
+        }
+    }
+}
+
 /// Per-tab Agent timeline load state, collapse state, composer draft, and scroll/submission flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTabSession {
     load_state: LoadState,
     next_attempt_id: u64,
-    expanded_entries: BTreeSet<String>,
+    expanded_entries: BTreeSet<AgentEntryKey>,
     composer_draft: MultiLineTextState,
     submitting_prompt: bool,
     cancelling_turn: bool,
@@ -195,33 +230,32 @@ impl AgentTabSession {
         }
     }
 
-    /// Returns `true` if `entry_key` (`entry_id` for `Thought` or `tool_call_id` for `ToolCall`)
-    /// is currently expanded. Entries default to collapsed (`false`).
-    pub fn is_entry_expanded(&self, entry_key: &str) -> bool {
+    /// Returns `true` if `entry_key` is currently expanded. Entries default to collapsed (`false`).
+    pub fn is_entry_expanded(&self, entry_key: &AgentEntryKey) -> bool {
         self.expanded_entries.contains(entry_key)
     }
 
     /// Toggles the expanded state of `entry_key` and returns its new state (`true` = expanded).
-    pub fn toggle_entry_expanded(&mut self, entry_key: &str) -> bool {
+    pub fn toggle_entry_expanded(&mut self, entry_key: &AgentEntryKey) -> bool {
         if self.expanded_entries.remove(entry_key) {
             false
         } else {
-            let _ = self.expanded_entries.insert(entry_key.to_owned());
+            let _ = self.expanded_entries.insert(entry_key.clone());
             true
         }
     }
 
     /// Explicitly sets whether `entry_key` is expanded.
-    pub fn set_entry_expanded(&mut self, entry_key: &str, expanded: bool) {
+    pub fn set_entry_expanded(&mut self, entry_key: &AgentEntryKey, expanded: bool) {
         if expanded {
-            let _ = self.expanded_entries.insert(entry_key.to_owned());
+            let _ = self.expanded_entries.insert(entry_key.clone());
         } else {
             let _ = self.expanded_entries.remove(entry_key);
         }
     }
 
-    /// Returns the set of currently expanded entry identifiers.
-    pub const fn expanded_entries(&self) -> &BTreeSet<String> {
+    /// Returns the set of currently expanded entry keys.
+    pub const fn expanded_entries(&self) -> &BTreeSet<AgentEntryKey> {
         &self.expanded_entries
     }
 
@@ -584,7 +618,7 @@ impl AgentTabStore {
     }
 
     /// Returns `true` if `entry_key` is expanded for `tab_key` (`false` by default).
-    pub fn is_entry_expanded(&self, tab_key: &TabKey, entry_key: &str) -> bool {
+    pub fn is_entry_expanded(&self, tab_key: &TabKey, entry_key: &AgentEntryKey) -> bool {
         self.sessions
             .get(tab_key)
             .is_some_and(|session| session.is_entry_expanded(entry_key))
@@ -592,7 +626,7 @@ impl AgentTabStore {
 
     /// Toggles the expanded state of `entry_key` for `tab_key` (creating a default session if
     /// absent) and returns the new expanded state.
-    pub fn toggle_entry_expanded(&mut self, tab_key: &TabKey, entry_key: &str) -> bool {
+    pub fn toggle_entry_expanded(&mut self, tab_key: &TabKey, entry_key: &AgentEntryKey) -> bool {
         self.sessions
             .entry(tab_key.clone())
             .or_default()
@@ -600,7 +634,12 @@ impl AgentTabStore {
     }
 
     /// Explicitly sets whether `entry_key` is expanded for `tab_key`.
-    pub fn set_entry_expanded(&mut self, tab_key: &TabKey, entry_key: &str, expanded: bool) {
+    pub fn set_entry_expanded(
+        &mut self,
+        tab_key: &TabKey,
+        entry_key: &AgentEntryKey,
+        expanded: bool,
+    ) {
         self.sessions
             .entry(tab_key.clone())
             .or_default()
@@ -830,7 +869,7 @@ mod tests {
         assert_eq!(store.phase(&key), AgentTabLoadPhase::Unloaded);
         assert!(store.snapshot(&key).is_none());
         assert!(store.sticky_bottom(&key));
-        assert!(!store.is_entry_expanded(&key, "t1"));
+        assert!(!store.is_entry_expanded(&key, &AgentEntryKey::thought("t1")));
 
         // Live event while Unloaded is ignored.
         assert_eq!(
@@ -1119,7 +1158,8 @@ mod tests {
             AgentLoadCompletion::Loaded
         );
         store.composer_draft_mut(&key10).insert_str("unsent draft");
-        assert!(store.toggle_entry_expanded(&key10, "tc-1"));
+        let tc1 = AgentEntryKey::tool_call("tc-1");
+        assert!(store.toggle_entry_expanded(&key10, &tc1));
         store.set_sticky_bottom(&key10, false);
         store.set_submitting_prompt(&key10, true);
         store.set_cancelling_turn(&key10, true);
@@ -1148,7 +1188,7 @@ mod tests {
         assert!(!store.submitting_prompt(&key10));
         assert!(!store.cancelling_turn(&key10));
         assert!(!store.sticky_bottom(&key10));
-        assert!(store.is_entry_expanded(&key10, "tc-1"));
+        assert!(store.is_entry_expanded(&key10, &tc1));
         assert_eq!(
             store.composer_draft(&key10).map(MultiLineTextState::text),
             Some("unsent draft")
@@ -1171,7 +1211,7 @@ mod tests {
             store.composer_draft(&key10).map(MultiLineTextState::text),
             Some("unsent draft")
         );
-        assert!(store.is_entry_expanded(&key10, "tc-1"));
+        assert!(store.is_entry_expanded(&key10, &tc1));
 
         // Explicit tab close on online machine removes the session immediately.
         let close_tab_effects = AppUpdateEffects {
@@ -1227,6 +1267,63 @@ mod tests {
             applied_seq: SeqNo::new(3),
         });
         assert!(store.submitting_prompt(&key_b));
+    }
+
+    #[test]
+    fn thought_and_tool_call_with_identical_ids_expand_independently() {
+        let mut store = AgentTabStore::new();
+        let key = tab_key("pc1", 8);
+
+        let thought_entry = AgentTimelineEntry::Thought {
+            entry_id: "entry-2".to_owned(),
+            text: "Thinking".to_owned(),
+            is_complete: true,
+        };
+        let tool_entry = AgentTimelineEntry::ToolCall {
+            tool_call_id: "entry-2".to_owned(),
+            title: "Run check".to_owned(),
+            detail: Some("ok".to_owned()),
+            status: ToolCallStatus::Completed,
+        };
+        let prompt_entry = AgentTimelineEntry::UserPrompt {
+            entry_id: "entry-1".to_owned(),
+            blocks: vec![PromptBlock::Text {
+                text: "hi".to_owned(),
+            }],
+            submitted_at_utc: ts(0),
+        };
+        let assistant_entry = AgentTimelineEntry::AssistantMessage {
+            entry_id: "entry-3".to_owned(),
+            markdown: "hello".to_owned(),
+        };
+
+        let thought_key =
+            AgentEntryKey::for_entry(&thought_entry).expect("thought entry should have key");
+        let tool_key = AgentEntryKey::for_entry(&tool_entry).expect("tool entry should have key");
+        assert_eq!(thought_key, AgentEntryKey::thought("entry-2"));
+        assert_eq!(tool_key, AgentEntryKey::tool_call("entry-2"));
+        assert_ne!(thought_key, tool_key);
+        assert_eq!(AgentEntryKey::for_entry(&prompt_entry), None);
+        assert_eq!(AgentEntryKey::for_entry(&assistant_entry), None);
+
+        // Expanding the thought must not expand the tool call with the same raw ID.
+        assert!(store.toggle_entry_expanded(&key, &thought_key));
+        assert!(store.is_entry_expanded(&key, &thought_key));
+        assert!(!store.is_entry_expanded(&key, &tool_key));
+
+        // Expanding the tool call and collapsing the thought leaves only the tool call expanded.
+        assert!(store.toggle_entry_expanded(&key, &tool_key));
+        assert!(store.is_entry_expanded(&key, &thought_key));
+        assert!(store.is_entry_expanded(&key, &tool_key));
+
+        store.set_entry_expanded(&key, &thought_key, false);
+        assert!(!store.is_entry_expanded(&key, &thought_key));
+        assert!(store.is_entry_expanded(&key, &tool_key));
+
+        // Collapsing the tool call leaves both collapsed.
+        assert!(!store.toggle_entry_expanded(&key, &tool_key));
+        assert!(!store.is_entry_expanded(&key, &thought_key));
+        assert!(!store.is_entry_expanded(&key, &tool_key));
     }
 
     #[test]
@@ -1388,7 +1485,10 @@ mod tests {
             seq: u64,
         },
         InvalidateMachine,
-        ToggleExpand(u8),
+        ToggleExpand {
+            is_tool: bool,
+            idx: u8,
+        },
         AppendDraft(String),
     }
 
@@ -1408,7 +1508,8 @@ mod tests {
                 .prop_map(|(seq, text)| TransitionOp::LiveAssistantDelta { seq, text }),
             (0u64..25u64).prop_map(|seq| TransitionOp::LiveTurnFinish { seq }),
             Just(TransitionOp::InvalidateMachine),
-            (0u8..4u8).prop_map(TransitionOp::ToggleExpand),
+            (any::<bool>(), 0u8..4u8)
+                .prop_map(|(is_tool, idx)| TransitionOp::ToggleExpand { is_tool, idx }),
             "[a-z ]{1,5}".prop_map(TransitionOp::AppendDraft),
         ]
     }
@@ -1422,7 +1523,7 @@ mod tests {
             let key = tab_key("pc1", 7);
             let mut highest_attempt: u64 = 0;
             let mut expected_draft = String::new();
-            let mut expected_expanded: BTreeSet<String> = BTreeSet::new();
+            let mut expected_expanded: BTreeSet<AgentEntryKey> = BTreeSet::new();
             let mut prompt_counter: u64 = 0;
 
             for op in ops {
@@ -1514,13 +1615,18 @@ mod tests {
                         prop_assert!(!store.submitting_prompt(&key));
                         prop_assert!(!store.cancelling_turn(&key));
                     },
-                    TransitionOp::ToggleExpand(idx) => {
-                        let id = format!("entry-{idx}");
-                        let now_expanded = store.toggle_entry_expanded(&key, &id);
-                        if expected_expanded.remove(&id) {
+                    TransitionOp::ToggleExpand { is_tool, idx } => {
+                        let raw = format!("entry-{idx}");
+                        let entry_key = if is_tool {
+                            AgentEntryKey::tool_call(raw)
+                        } else {
+                            AgentEntryKey::thought(raw)
+                        };
+                        let now_expanded = store.toggle_entry_expanded(&key, &entry_key);
+                        if expected_expanded.remove(&entry_key) {
                             prop_assert!(!now_expanded);
                         } else {
-                            let _ = expected_expanded.insert(id);
+                            let _ = expected_expanded.insert(entry_key);
                             prop_assert!(now_expanded);
                         }
                     },
@@ -1536,10 +1642,16 @@ mod tests {
                     .map_or("", MultiLineTextState::text);
                 prop_assert_eq!(actual_draft, expected_draft.as_str());
                 for idx in 0u8..4u8 {
-                    let id = format!("entry-{idx}");
+                    let raw = format!("entry-{idx}");
+                    let thought_key = AgentEntryKey::thought(raw.clone());
+                    let tool_key = AgentEntryKey::tool_call(raw);
                     prop_assert_eq!(
-                        store.is_entry_expanded(&key, &id),
-                        expected_expanded.contains(&id)
+                        store.is_entry_expanded(&key, &thought_key),
+                        expected_expanded.contains(&thought_key)
+                    );
+                    prop_assert_eq!(
+                        store.is_entry_expanded(&key, &tool_key),
+                        expected_expanded.contains(&tool_key)
                     );
                 }
                 if let Some(snap) = store.snapshot(&key) {
