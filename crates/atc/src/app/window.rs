@@ -137,9 +137,26 @@ pub(super) fn styled_text<E: Styled>(
 /// Deferred focus target applied on the next render frame when an asynchronous bridge update
 /// changes the active tab without direct `&mut Window` access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PendingWindowFocus {
+pub enum PendingWindowFocus {
     Terminal,
     Root,
+}
+
+/// Determines whether an asynchronous state update that changed the active Terminal tab should
+/// schedule a deferred focus handoff to the terminal surface or back to the window root.
+pub fn resolve_focus_transition_after_state_update(
+    prev_active_terminal: Option<&TabKey>,
+    next_active_terminal: Option<&TabKey>,
+    has_overlay: bool,
+) -> Option<PendingWindowFocus> {
+    if has_overlay || prev_active_terminal == next_active_terminal {
+        return None;
+    }
+    Some(if next_active_terminal.is_some() {
+        PendingWindowFocus::Terminal
+    } else {
+        PendingWindowFocus::Root
+    })
 }
 
 /// Root GPUI desktop window entity for `atc`.
@@ -189,10 +206,17 @@ impl AtcWindow {
                 let needs_resync = match this.update(cx, |window_state, cx| {
                     let had_overlay = window_state.state.overlay().is_some();
                     let prev_modal_host = window_state.new_workspace_modal_host();
+                    let prev_active_terminal = window_state.active_terminal_tab_key();
                     let effects = window_state
                         .state
                         .apply_bridge_update(&envelope, Instant::now());
-                    window_state.handle_state_effects(had_overlay, prev_modal_host, &effects, cx);
+                    window_state.handle_state_effects(
+                        had_overlay,
+                        prev_modal_host,
+                        prev_active_terminal,
+                        &effects,
+                        cx,
+                    );
                     cx.notify();
                     effects.needs_snapshot_resync
                 }) {
@@ -207,10 +231,13 @@ impl AtcWindow {
                                 match this.update(cx, |window_state, cx| {
                                     let had_overlay = window_state.state.overlay().is_some();
                                     let prev_modal_host = window_state.new_workspace_modal_host();
+                                    let prev_active_terminal =
+                                        window_state.active_terminal_tab_key();
                                     let effects = window_state.state.apply_view_snapshot(&view);
                                     window_state.handle_state_effects(
                                         had_overlay,
                                         prev_modal_host,
+                                        prev_active_terminal,
                                         &effects,
                                         cx,
                                     );
@@ -358,10 +385,10 @@ impl AtcWindow {
         &mut self,
         had_overlay: bool,
         prev_modal_host: Option<MachineName>,
+        prev_active_terminal: Option<TabKey>,
         effects: &AppUpdateEffects,
         cx: &mut Context<Self>,
     ) {
-        let prev_active_terminal = self.active_terminal_tab_key();
         advance_machine_session_epochs(&mut self.machine_session_epochs, effects);
         self.terminals.reconcile_effects(effects, &self.state);
         let _ = self
@@ -378,12 +405,12 @@ impl AtcWindow {
             self.terminal_scroll.reset();
         }
         self.ensure_active_terminal_attached(false, cx);
-        if next_active_terminal != prev_active_terminal && self.state.overlay().is_none() {
-            self.pending_focus = Some(if next_active_terminal.is_some() {
-                PendingWindowFocus::Terminal
-            } else {
-                PendingWindowFocus::Root
-            });
+        if let Some(target) = resolve_focus_transition_after_state_update(
+            prev_active_terminal.as_ref(),
+            next_active_terminal.as_ref(),
+            self.state.overlay().is_some(),
+        ) {
+            self.pending_focus = Some(target);
         }
 
         let next_modal_host = self.new_workspace_modal_host();
@@ -1425,5 +1452,62 @@ mod tests {
             stopped_msg,
             "Failed to close tab: bridge worker has stopped"
         );
+    }
+
+    #[test]
+    fn focus_transition_after_state_update_handles_startup_switches_leave_unchanged_and_overlays()
+    -> Result<(), atc_protocol::ProtocolError> {
+        let host = MachineName::try_new("host-a")?;
+        let tab_a = TabKey {
+            machine: host.clone(),
+            tab_id: TabId::from_bytes([1; 16]),
+        };
+        let tab_b = TabKey {
+            machine: host,
+            tab_id: TabId::from_bytes([2; 16]),
+        };
+
+        // Startup / initial online snapshot selecting a Terminal tab moves focus to Terminal.
+        assert_eq!(
+            resolve_focus_transition_after_state_update(None, Some(&tab_a), false),
+            Some(PendingWindowFocus::Terminal)
+        );
+
+        // Switching to a different Terminal tab ensures Terminal focus.
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&tab_a), Some(&tab_b), false),
+            Some(PendingWindowFocus::Terminal)
+        );
+
+        // Leaving a Terminal tab (e.g. closed or switched to Agent/empty) restores Root focus.
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&tab_a), None, false),
+            Some(PendingWindowFocus::Root)
+        );
+
+        // Unchanged active terminal state does not schedule redundant focus changes.
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&tab_a), Some(&tab_a), false),
+            None
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(None, None, false),
+            None
+        );
+
+        // Open overlays suppress focus hijacking for all transitions.
+        assert_eq!(
+            resolve_focus_transition_after_state_update(None, Some(&tab_a), true),
+            None
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&tab_a), Some(&tab_b), true),
+            None
+        );
+        assert_eq!(
+            resolve_focus_transition_after_state_update(Some(&tab_a), None, true),
+            None
+        );
+        Ok(())
     }
 }
