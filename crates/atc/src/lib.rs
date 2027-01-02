@@ -10,6 +10,7 @@
 
 //! Desktop GUI client (`atc`) library exports for `main.rs` and integration tests.
 
+pub mod agent;
 pub mod app;
 pub mod bridge;
 pub mod cli;
