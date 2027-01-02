@@ -9,7 +9,7 @@ pub mod engine;
 pub mod input;
 
 pub use {
-    attachment::TerminalTabAttachment,
+    attachment::{AttachAttemptId, TerminalAttachmentPhase, TerminalTabAttachment},
     engine::{
         DEFAULT_SCROLLBACK_HISTORY, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, TerminalBgRun,
         TerminalCursorRender, TerminalCursorShape, TerminalEngine, TerminalEngineEvents,
@@ -40,9 +40,12 @@ mod tests {
         assert_eq!(size, TerminalGridSize { cols: 98, rows: 29 });
 
         let mut attachment = TerminalTabAttachment::new_detached();
-        assert!(attachment.on_viewed());
+        let attempt = attachment.on_viewed();
+        assert!(attempt.is_some());
         let gen1 = TerminalAttachmentGeneration::new_for_test(1);
-        assert!(attachment.on_attached(gen1));
+        if let Some(attempt) = attempt {
+            assert!(attachment.on_attached(attempt, gen1));
+        }
         assert!(attachment.needs_resize(size));
         attachment.record_resize_sent(size);
         assert!(!attachment.needs_resize(size));

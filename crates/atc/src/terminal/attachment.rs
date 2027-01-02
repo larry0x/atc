@@ -1,22 +1,39 @@
-//! Pure generation-gated Terminal tab attachment state machine (**Policy 4A**).
+//! Pure generation- and attempt-gated Terminal tab attachment state machine (**Policy 4A**).
 //!
 //! Policy 4A lifecycle rules:
-//! - Pre-existing Terminal tabs discovered in `DaemonSnapshot` start [`TerminalTabAttachment::Detached`]
-//!   and lazily trigger `AttachTerminalTab` strictly on their first view (`on_viewed()`).
+//! - Pre-existing Terminal tabs discovered in `DaemonSnapshot` start
+//!   [`TerminalAttachmentPhase::Detached`] and lazily trigger `AttachTerminalTab` strictly on
+//!   their first view (`on_viewed()`), returning a strictly monotonic [`AttachAttemptId`].
 //! - Newly created Terminal tabs returned by `CreateTerminalTab` start immediately in
-//!   [`TerminalTabAttachment::Attached`] with the daemon-bound generation and initial size.
+//!   [`TerminalAttachmentPhase::Attached`] with the daemon-bound generation and initial size.
 //! - Once attached, the terminal stream remains attached and retained in client memory across tab
-//!   and workspace switches until the tab is closed or its host machine disconnects (`on_disconnected()`).
+//!   and workspace switches until the tab is closed or its host machine disconnects
+//!   (`on_disconnected()`).
+//! - Monotonic [`AttachAttemptId`] tokens are never reset by `on_disconnected()`, guaranteeing
+//!   that delayed `on_attached` or `on_attach_failed` completions from a pre-disconnect attach
+//!   cannot overwrite or fail a newer in-flight attach attempt.
 
 use crate::{bridge::TerminalAttachmentGeneration, terminal::engine::TerminalGridSize};
 
-/// Pure generation-gated attachment lifecycle state for one Terminal tab.
+/// Strictly monotonic identifier correlating one in-flight `AttachTerminalTab` RPC with its
+/// [`TerminalTabAttachment`] state transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AttachAttemptId(u64);
+
+impl AttachAttemptId {
+    /// Returns the underlying monotonic attempt number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Algebraic attachment lifecycle phase of one Terminal tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TerminalTabAttachment {
+pub enum TerminalAttachmentPhase {
     /// Pre-existing tab not yet viewed (or reset after host disconnect).
     Detached,
-    /// Single-flight `AttachTerminalTab` RPC is currently in flight.
-    Attaching,
+    /// Single-flight `AttachTerminalTab` RPC is currently in flight under `attempt`.
+    Attaching { attempt: AttachAttemptId },
     /// Actively attached to a daemon terminal stream identified by `generation`.
     Attached {
         generation: TerminalAttachmentGeneration,
@@ -26,132 +43,206 @@ pub enum TerminalTabAttachment {
     Failed { reason: String },
 }
 
+/// Pure generation- and attempt-gated attachment state machine for one Terminal tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalTabAttachment {
+    phase: TerminalAttachmentPhase,
+    next_attempt_id: u64,
+}
+
 impl TerminalTabAttachment {
-    /// Initializes a pre-existing Terminal tab in [`Self::Detached`] (lazy attach on first view).
+    /// Initializes a pre-existing Terminal tab in [`TerminalAttachmentPhase::Detached`]
+    /// (lazy attach on first view).
     pub const fn new_detached() -> Self {
-        Self::Detached
+        Self {
+            phase: TerminalAttachmentPhase::Detached,
+            next_attempt_id: 1,
+        }
     }
 
-    /// Initializes a newly created Terminal tab directly in [`Self::Attached`] with the
-    /// `generation` and `initial_size` sent in `CreateTerminalTab`.
+    /// Initializes a newly created Terminal tab directly in [`TerminalAttachmentPhase::Attached`]
+    /// with the `generation` and `initial_size` sent in `CreateTerminalTab`.
     pub const fn new_attached(
         generation: TerminalAttachmentGeneration,
         initial_size: TerminalGridSize,
     ) -> Self {
-        Self::Attached {
-            generation,
-            last_sent_size: Some(initial_size),
+        Self {
+            phase: TerminalAttachmentPhase::Attached {
+                generation,
+                last_sent_size: Some(initial_size),
+            },
+            next_attempt_id: 1,
+        }
+    }
+
+    /// Returns the current algebraic [`TerminalAttachmentPhase`].
+    pub const fn phase(&self) -> &TerminalAttachmentPhase {
+        &self.phase
+    }
+
+    /// Returns the active [`AttachAttemptId`] while in [`TerminalAttachmentPhase::Attaching`].
+    pub const fn active_attempt(&self) -> Option<AttachAttemptId> {
+        match self.phase {
+            TerminalAttachmentPhase::Attaching { attempt } => Some(attempt),
+            TerminalAttachmentPhase::Detached
+            | TerminalAttachmentPhase::Attached { .. }
+            | TerminalAttachmentPhase::Failed { .. } => None,
         }
     }
 
     /// Records that the user is viewing this Terminal tab.
     ///
-    /// Returns `true` **if and only if** the caller should now dispatch an `AttachTerminalTab` RPC
-    /// (transitioning `Detached` or `Failed` into `Attaching`). Repeated views while `Attaching`
-    /// or `Attached` return `false` without altering state.
-    pub fn on_viewed(&mut self) -> bool {
-        match self {
-            Self::Detached | Self::Failed { .. } => {
-                *self = Self::Attaching;
-                true
+    /// Returns `Some(attempt)` **if and only if** the caller should now dispatch an
+    /// `AttachTerminalTab` RPC (transitioning `Detached` or `Failed` into
+    /// `Attaching { attempt }`). Repeated views while `Attaching` or `Attached` return `None`
+    /// without altering state.
+    pub fn on_viewed(&mut self) -> Option<AttachAttemptId> {
+        match self.phase {
+            TerminalAttachmentPhase::Detached | TerminalAttachmentPhase::Failed { .. } => {
+                let attempt = AttachAttemptId(self.next_attempt_id);
+                self.next_attempt_id = self.next_attempt_id.wrapping_add(1);
+                self.phase = TerminalAttachmentPhase::Attaching { attempt };
+                Some(attempt)
             },
-            Self::Attaching | Self::Attached { .. } => false,
+            TerminalAttachmentPhase::Attaching { .. }
+            | TerminalAttachmentPhase::Attached { .. } => None,
         }
     }
 
-    /// Completes an in-flight `AttachTerminalTab` RPC with `generation`.
+    /// Completes the in-flight `AttachTerminalTab` RPC for `attempt` with `generation`.
     ///
-    /// Transitions `Attaching` -> `Attached { generation, last_sent_size: None }` and returns
-    /// `true`. Returns `false` and ignores stale completions arriving after `on_disconnected()`
-    /// or while already attached.
-    pub fn on_attached(&mut self, generation: TerminalAttachmentGeneration) -> bool {
-        if !matches!(self, Self::Attaching) {
+    /// Transitions `Attaching { attempt }` -> `Attached { generation, last_sent_size: None }`
+    /// strictly when `attempt` matches the currently active attempt, returning `true`. Stale
+    /// completions from pre-disconnect or superseded attempts return `false` without mutating
+    /// state.
+    pub fn on_attached(
+        &mut self,
+        attempt: AttachAttemptId,
+        generation: TerminalAttachmentGeneration,
+    ) -> bool {
+        if !matches!(
+            self.phase,
+            TerminalAttachmentPhase::Attaching { attempt: active } if active == attempt
+        ) {
             return false;
         }
-        *self = Self::Attached {
+        self.phase = TerminalAttachmentPhase::Attached {
             generation,
             last_sent_size: None,
         };
         true
     }
 
-    /// Records that an in-flight `AttachTerminalTab` RPC failed with `reason`.
+    /// Records that the in-flight `AttachTerminalTab` RPC for `attempt` failed with `reason`.
     ///
-    /// Transitions `Attaching` -> `Failed { reason }`. Stale failures arriving after
-    /// `on_disconnected()` or while already `Attached` are ignored.
-    pub fn on_attach_failed(&mut self, reason: impl Into<String>) {
-        if matches!(self, Self::Attaching) {
-            *self = Self::Failed {
-                reason: reason.into(),
-            };
+    /// Transitions `Attaching { attempt }` -> `Failed { reason }` strictly when `attempt` matches
+    /// the currently active attempt, returning `true`. Stale failures from superseded attempts
+    /// return `false` without mutating state.
+    pub fn on_attach_failed(
+        &mut self,
+        attempt: AttachAttemptId,
+        reason: impl Into<String>,
+    ) -> bool {
+        if !matches!(
+            self.phase,
+            TerminalAttachmentPhase::Attaching { attempt: active } if active == attempt
+        ) {
+            return false;
         }
+        self.phase = TerminalAttachmentPhase::Failed {
+            reason: reason.into(),
+        };
+        true
     }
 
-    /// Returns `true` **if and only if** this tab is currently [`Self::Attached`] with the exact
-    /// matching `generation`, rejecting stale chunks from prior connections or superseded attaches.
+    /// Returns `true` **if and only if** this tab is currently [`TerminalAttachmentPhase::Attached`]
+    /// with the exact matching `generation`, rejecting stale chunks from prior connections or
+    /// superseded attaches.
     pub const fn accepts_output(&self, generation: TerminalAttachmentGeneration) -> bool {
-        matches!(self, Self::Attached { generation: active, .. } if active.get() == generation.get())
+        matches!(
+            self.phase,
+            TerminalAttachmentPhase::Attached { generation: active, .. }
+                if active.get() == generation.get()
+        )
     }
 
-    /// Returns `true` **if and only if** this tab is [`Self::Attached`] and `size` differs from
-    /// the most recently sent `last_sent_size` (or no size has been sent yet for this attachment).
+    /// Returns `true` **if and only if** this tab is [`TerminalAttachmentPhase::Attached`] and
+    /// `size` differs from the most recently sent `last_sent_size` (or no size has been sent yet
+    /// for this attachment).
     pub const fn needs_resize(&self, size: TerminalGridSize) -> bool {
-        match self {
-            Self::Attached {
+        match self.phase {
+            TerminalAttachmentPhase::Attached {
                 last_sent_size: Some(prev),
                 ..
             } => prev.cols != size.cols || prev.rows != size.rows,
-            Self::Attached {
+            TerminalAttachmentPhase::Attached {
                 last_sent_size: None,
                 ..
             } => true,
-            Self::Detached | Self::Attaching | Self::Failed { .. } => false,
+            TerminalAttachmentPhase::Detached
+            | TerminalAttachmentPhase::Attaching { .. }
+            | TerminalAttachmentPhase::Failed { .. } => false,
         }
     }
 
-    /// Records that `ResizeTerminalTab` was dispatched for `size` while [`Self::Attached`].
+    /// Records that `ResizeTerminalTab` was dispatched for `size` while
+    /// [`TerminalAttachmentPhase::Attached`].
     pub fn record_resize_sent(&mut self, size: TerminalGridSize) {
-        if let Self::Attached { last_sent_size, .. } = self {
+        if let TerminalAttachmentPhase::Attached { last_sent_size, .. } = &mut self.phase {
             *last_sent_size = Some(size);
         }
     }
 
-    /// Resets any attachment state back to [`Self::Detached`] when the host machine disconnects.
+    /// Resets the attachment phase back to [`TerminalAttachmentPhase::Detached`] when the host
+    /// machine disconnects, preserving the monotonic [`AttachAttemptId`] counter.
     pub fn on_disconnected(&mut self) {
-        *self = Self::Detached;
+        self.phase = TerminalAttachmentPhase::Detached;
     }
 
-    /// Returns the active [`TerminalAttachmentGeneration`] when [`Self::Attached`].
+    /// Returns the active [`TerminalAttachmentGeneration`] when
+    /// [`TerminalAttachmentPhase::Attached`].
     pub const fn generation(&self) -> Option<TerminalAttachmentGeneration> {
-        match self {
-            Self::Attached { generation, .. } => Some(*generation),
-            Self::Detached | Self::Attaching | Self::Failed { .. } => None,
+        match self.phase {
+            TerminalAttachmentPhase::Attached { generation, .. } => Some(generation),
+            TerminalAttachmentPhase::Detached
+            | TerminalAttachmentPhase::Attaching { .. }
+            | TerminalAttachmentPhase::Failed { .. } => None,
         }
     }
 
-    /// Returns the most recently sent [`TerminalGridSize`] when [`Self::Attached`].
+    /// Returns the most recently sent [`TerminalGridSize`] when
+    /// [`TerminalAttachmentPhase::Attached`].
     pub const fn last_sent_size(&self) -> Option<TerminalGridSize> {
-        match self {
-            Self::Attached { last_sent_size, .. } => *last_sent_size,
-            Self::Detached | Self::Attaching | Self::Failed { .. } => None,
+        match self.phase {
+            TerminalAttachmentPhase::Attached { last_sent_size, .. } => last_sent_size,
+            TerminalAttachmentPhase::Detached
+            | TerminalAttachmentPhase::Attaching { .. }
+            | TerminalAttachmentPhase::Failed { .. } => None,
         }
     }
 
-    /// Returns `true` strictly when in [`Self::Attached`].
+    /// Returns `true` strictly when in [`TerminalAttachmentPhase::Attached`].
     pub const fn is_attached(&self) -> bool {
-        matches!(self, Self::Attached { .. })
+        matches!(self.phase, TerminalAttachmentPhase::Attached { .. })
     }
 
-    /// Returns `true` strictly when in [`Self::Attaching`].
+    /// Returns `true` strictly when in [`TerminalAttachmentPhase::Attaching`].
     pub const fn is_attaching(&self) -> bool {
-        matches!(self, Self::Attaching)
+        matches!(self.phase, TerminalAttachmentPhase::Attaching { .. })
     }
 
-    /// Returns the failure message when in [`Self::Failed`].
+    /// Returns `true` strictly when in [`TerminalAttachmentPhase::Detached`].
+    pub const fn is_detached(&self) -> bool {
+        matches!(self.phase, TerminalAttachmentPhase::Detached)
+    }
+
+    /// Returns the failure message when in [`TerminalAttachmentPhase::Failed`].
     pub fn failure_reason(&self) -> Option<&str> {
-        match self {
-            Self::Failed { reason } => Some(reason.as_str()),
-            Self::Detached | Self::Attaching | Self::Attached { .. } => None,
+        match &self.phase {
+            TerminalAttachmentPhase::Failed { reason } => Some(reason.as_str()),
+            TerminalAttachmentPhase::Detached
+            | TerminalAttachmentPhase::Attaching { .. }
+            | TerminalAttachmentPhase::Attached { .. } => None,
         }
     }
 }
@@ -170,31 +261,41 @@ mod tests {
         let size_a = TerminalGridSize::new(80, 24);
         let size_b = TerminalGridSize::new(120, 40);
 
+        assert!(att.is_detached());
         assert!(!att.is_attached());
         assert!(!att.is_attaching());
+        assert_eq!(att.active_attempt(), None);
         assert!(!att.accepts_output(generation(1)));
         assert!(!att.needs_resize(size_a));
-        assert!(!att.on_attached(generation(1)));
+        assert!(!att.on_attached(AttachAttemptId(1), generation(1)));
 
-        // First view starts single-flight AttachTerminalTab.
-        assert!(att.on_viewed());
+        // First view starts single-flight AttachTerminalTab with attempt #1.
+        let attempt_1 = att.on_viewed();
+        assert_eq!(attempt_1, Some(AttachAttemptId(1)));
+        let Some(attempt_1) = attempt_1 else {
+            return;
+        };
+        assert_eq!(attempt_1.get(), 1);
         assert!(att.is_attaching());
+        assert_eq!(att.active_attempt(), Some(attempt_1));
+
         // Second view while in flight does NOT duplicate RPC.
-        assert!(!att.on_viewed());
+        assert_eq!(att.on_viewed(), None);
         assert!(!att.accepts_output(generation(1)));
         assert!(!att.needs_resize(size_a));
 
         // Completion binds generation 1 with `last_sent_size: None`.
-        assert!(att.on_attached(generation(1)));
+        assert!(att.on_attached(attempt_1, generation(1)));
         assert!(att.is_attached());
+        assert_eq!(att.active_attempt(), None);
         assert_eq!(att.generation(), Some(generation(1)));
         assert_eq!(att.last_sent_size(), None);
         assert!(att.accepts_output(generation(1)));
         assert!(!att.accepts_output(generation(2)));
 
         // Viewing again stays attached (Policy 4A retention).
-        assert!(!att.on_viewed());
-        assert!(!att.on_attached(generation(2)));
+        assert_eq!(att.on_viewed(), None);
+        assert!(!att.on_attached(attempt_1, generation(2)));
 
         // Resize deduplication.
         assert!(att.needs_resize(size_a));
@@ -205,18 +306,61 @@ mod tests {
         assert!(!att.needs_resize(size_b));
         assert_eq!(att.last_sent_size(), Some(size_b));
 
-        // Disconnect resets cleanly and invalidates prior generation output.
+        // Disconnect resets phase to Detached without resetting monotonic attempt IDs.
         att.on_disconnected();
-        assert_eq!(att, TerminalTabAttachment::Detached);
+        assert_eq!(att.phase(), &TerminalAttachmentPhase::Detached);
         assert!(!att.accepts_output(generation(1)));
         assert!(!att.needs_resize(size_b));
 
-        // Re-viewing after disconnect re-enters Attaching and binds a newer generation.
-        assert!(att.on_viewed());
-        assert!(att.on_attached(generation(2)));
+        // Re-viewing after disconnect allocates a strictly newer attempt ID (#2).
+        let attempt_2 = att.on_viewed();
+        assert_eq!(attempt_2, Some(AttachAttemptId(2)));
+        let Some(attempt_2) = attempt_2 else {
+            return;
+        };
+        assert!(att.on_attached(attempt_2, generation(2)));
         assert!(!att.accepts_output(generation(1)));
         assert!(att.accepts_output(generation(2)));
         assert!(att.needs_resize(size_b));
+    }
+
+    #[test]
+    fn delayed_replies_from_pre_disconnect_attempt_cannot_clobber_new_attach() {
+        let mut att = TerminalTabAttachment::new_detached();
+
+        // Start attach A.
+        let Some(attempt_a) = att.on_viewed() else {
+            panic!("expected initial attach attempt A");
+        };
+        assert_eq!(att.active_attempt(), Some(attempt_a));
+
+        // Disconnect mid-flight, then reconnect and start attach B.
+        att.on_disconnected();
+        let Some(attempt_b) = att.on_viewed() else {
+            panic!("expected post-reconnect attach attempt B");
+        };
+        assert_ne!(attempt_a, attempt_b);
+        assert_eq!(att.active_attempt(), Some(attempt_b));
+
+        // Delayed success from A must be rejected and MUST NOT install A's generation.
+        assert!(!att.on_attached(attempt_a, generation(10)));
+        assert!(att.is_attaching());
+        assert_eq!(att.active_attempt(), Some(attempt_b));
+        assert_eq!(att.generation(), None);
+        assert!(!att.accepts_output(generation(10)));
+
+        // Delayed failure from A must be rejected and MUST NOT mark B as Failed.
+        assert!(!att.on_attach_failed(attempt_a, "old connection dropped"));
+        assert!(att.is_attaching());
+        assert_eq!(att.active_attempt(), Some(attempt_b));
+        assert_eq!(att.failure_reason(), None);
+
+        // B's completion succeeds, accepts B's output, and rejects A's output.
+        assert!(att.on_attached(attempt_b, generation(20)));
+        assert!(att.is_attached());
+        assert_eq!(att.generation(), Some(generation(20)));
+        assert!(att.accepts_output(generation(20)));
+        assert!(!att.accepts_output(generation(10)));
     }
 
     #[test]
@@ -229,7 +373,7 @@ mod tests {
         assert_eq!(att.last_sent_size(), Some(initial));
         assert!(att.accepts_output(generation(7)));
         assert!(!att.accepts_output(generation(6)));
-        assert!(!att.on_viewed());
+        assert_eq!(att.on_viewed(), None);
         assert!(!att.needs_resize(initial));
         assert!(att.needs_resize(TerminalGridSize::new(100, 31)));
     }
@@ -239,32 +383,44 @@ mod tests {
         let mut att = TerminalTabAttachment::new_detached();
 
         // Stale failure outside Attaching is ignored.
-        att.on_attach_failed("stale");
-        assert_eq!(att, TerminalTabAttachment::Detached);
+        assert!(!att.on_attach_failed(AttachAttemptId(1), "stale"));
+        assert!(att.is_detached());
 
-        assert!(att.on_viewed());
-        att.on_attach_failed("tab not found");
+        let Some(attempt_1) = att.on_viewed() else {
+            panic!("expected attempt 1");
+        };
+        assert!(att.on_attach_failed(attempt_1, "tab not found"));
         assert_eq!(att.failure_reason(), Some("tab not found"));
         assert!(!att.accepts_output(generation(1)));
         assert!(!att.needs_resize(TerminalGridSize::new(80, 24)));
 
-        // Re-viewing retries cleanly.
-        assert!(att.on_viewed());
+        // Re-viewing retries cleanly with a fresh attempt ID.
+        let Some(attempt_2) = att.on_viewed() else {
+            panic!("expected retry attempt 2");
+        };
+        assert!(attempt_2.get() > attempt_1.get());
         assert!(att.is_attaching());
         assert_eq!(att.failure_reason(), None);
 
-        // Disconnecting while Attaching discards any stale completion arriving afterward.
+        // Disconnecting while Attaching discards any late completion or failure for attempt_2.
         att.on_disconnected();
-        assert!(!att.on_attached(generation(5)));
-        att.on_attach_failed("late error");
-        assert_eq!(att, TerminalTabAttachment::Detached);
+        assert!(!att.on_attached(attempt_2, generation(5)));
+        assert!(!att.on_attach_failed(attempt_2, "late error"));
+        assert!(att.is_detached());
     }
 
     #[derive(Clone, Debug)]
     enum AttachmentAction {
         Viewed,
-        Attached(u64),
-        Failed,
+        /// Deliver `on_attached` using either the active attempt or a previously seen stale attempt.
+        Attached {
+            attempt_idx: usize,
+            gen_raw: u64,
+        },
+        /// Deliver `on_attach_failed` using either the active attempt or a stale attempt.
+        Failed {
+            attempt_idx: usize,
+        },
         RecordResize(u16, u16),
         Disconnected,
     }
@@ -272,8 +428,11 @@ mod tests {
     fn action_strategy() -> impl Strategy<Value = AttachmentAction> {
         prop_oneof![
             Just(AttachmentAction::Viewed),
-            (1u64..10).prop_map(AttachmentAction::Attached),
-            Just(AttachmentAction::Failed),
+            (0usize..8, 1u64..10).prop_map(|(attempt_idx, gen_raw)| AttachmentAction::Attached {
+                attempt_idx,
+                gen_raw,
+            }),
+            (0usize..8).prop_map(|attempt_idx| AttachmentAction::Failed { attempt_idx }),
             (1u16..200, 1u16..100).prop_map(|(c, r)| AttachmentAction::RecordResize(c, r)),
             Just(AttachmentAction::Disconnected),
         ]
@@ -281,7 +440,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn prop_attachment_invariants_hold_under_arbitrary_transition_sequences(
+        fn prop_attachment_invariants_and_attempt_isolation_hold_under_arbitrary_sequences(
             start_attached in any::<bool>(),
             actions in prop::collection::vec(action_strategy(), 0..64),
         ) {
@@ -290,31 +449,43 @@ mod tests {
             } else {
                 TerminalTabAttachment::new_detached()
             };
+            let mut seen_attempts: Vec<AttachAttemptId> = vec![AttachAttemptId(999)];
 
             for action in actions {
                 match action {
                     AttachmentAction::Viewed => {
                         let was_detached_or_failed = matches!(
-                            att,
-                            TerminalTabAttachment::Detached | TerminalTabAttachment::Failed { .. }
+                            att.phase(),
+                            TerminalAttachmentPhase::Detached
+                                | TerminalAttachmentPhase::Failed { .. }
                         );
                         let started = att.on_viewed();
-                        prop_assert_eq!(started, was_detached_or_failed);
+                        prop_assert_eq!(started.is_some(), was_detached_or_failed);
+                        if let Some(attempt) = started {
+                            prop_assert!(!seen_attempts.contains(&attempt));
+                            seen_attempts.push(attempt);
+                        }
                     },
-                    AttachmentAction::Attached(raw) => {
-                        let was_attaching = att.is_attaching();
-                        let accepted = att.on_attached(generation(raw));
-                        prop_assert_eq!(accepted, was_attaching);
+                    AttachmentAction::Attached {
+                        attempt_idx,
+                        gen_raw,
+                    } => {
+                        let target = seen_attempts[attempt_idx % seen_attempts.len()];
+                        let expected_accept = att.active_attempt() == Some(target);
+                        let accepted = att.on_attached(target, generation(gen_raw));
+                        prop_assert_eq!(accepted, expected_accept);
                         if accepted {
-                            prop_assert!(att.accepts_output(generation(raw)));
-                            prop_assert!(!att.accepts_output(generation(raw.wrapping_add(1))));
+                            prop_assert!(att.accepts_output(generation(gen_raw)));
+                            prop_assert!(!att.accepts_output(generation(gen_raw.wrapping_add(1))));
                             prop_assert_eq!(att.last_sent_size(), None);
                         }
                     },
-                    AttachmentAction::Failed => {
-                        let was_attaching = att.is_attaching();
-                        att.on_attach_failed("err");
-                        if was_attaching {
+                    AttachmentAction::Failed { attempt_idx } => {
+                        let target = seen_attempts[attempt_idx % seen_attempts.len()];
+                        let expected_fail = att.active_attempt() == Some(target);
+                        let failed = att.on_attach_failed(target, "err");
+                        prop_assert_eq!(failed, expected_fail);
+                        if failed {
                             prop_assert_eq!(att.failure_reason(), Some("err"));
                         }
                     },
@@ -327,8 +498,9 @@ mod tests {
                     },
                     AttachmentAction::Disconnected => {
                         att.on_disconnected();
-                        prop_assert_eq!(&att, &TerminalTabAttachment::Detached);
+                        prop_assert!(att.is_detached());
                         prop_assert!(!att.is_attached());
+                        prop_assert_eq!(att.active_attempt(), None);
                     },
                 }
 
@@ -336,6 +508,7 @@ mod tests {
                 if let Some(active_gen) = att.generation() {
                     prop_assert!(att.is_attached());
                     prop_assert!(att.accepts_output(active_gen));
+                    prop_assert_eq!(att.active_attempt(), None);
                 } else {
                     prop_assert!(!att.is_attached());
                     prop_assert!(!att.needs_resize(TerminalGridSize::new(80, 24)));
