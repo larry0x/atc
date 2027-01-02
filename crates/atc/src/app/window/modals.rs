@@ -18,8 +18,8 @@ use {
     },
     atc_protocol::{ExactPathStatus, MachineName, ProtocolError, RequestOp, ResponseBody, TabId},
     gpui::{
-        Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
-        StatefulInteractiveElement, Styled, Window, deferred, div,
+        Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+        ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
     },
     std::{collections::BTreeMap, time::Duration},
 };
@@ -150,6 +150,57 @@ pub fn purge_terminal_generations<V>(
     }
 }
 
+/// Advances per-machine connection session epochs for every machine that went offline or
+/// reconnected in `effects` so stale in-flight `CreateTerminalTab` replies from prior connections
+/// cannot populate [`AtcWindow`]'s attached-generation map.
+pub fn advance_machine_session_epochs(
+    epochs: &mut BTreeMap<MachineName, u64>,
+    effects: &AppUpdateEffects,
+) {
+    for machine in &effects.offline_machines {
+        let entry = epochs.entry(machine.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+    for machine in &effects.reconnected_machines {
+        if !effects.offline_machines.contains(machine) {
+            let entry = epochs.entry(machine.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        }
+    }
+}
+
+/// Returns `true` strictly when `machine_online` holds and `current_epoch == captured_epoch`,
+/// guaranteeing a `CreateTerminalTab` reply belongs to the currently active daemon connection.
+pub const fn should_record_terminal_generation(
+    current_epoch: u64,
+    captured_epoch: u64,
+    machine_online: bool,
+) -> bool {
+    machine_online && current_epoch == captured_epoch
+}
+
+/// Keyboard disposition when [`NewWorkspaceDropdown::Host`] is open while the folder input retains
+/// keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostDropdownKeyOutcome {
+    /// Close the open Host dropdown and consume the key without submitting the modal.
+    CloseHostDropdown,
+    /// Consume the key without switching to the Path dropdown or mutating the path input.
+    ConsumeNoOp,
+    /// Pass the key through to normal folder input editing.
+    PassThroughToInput,
+}
+
+/// Classifies keys pressed while [`NewWorkspaceDropdown::Host`] is open in the `New Workspace`
+/// modal (after `escape` and `is_submitting` have already been handled).
+pub fn classify_host_dropdown_key(key: &str) -> HostDropdownKeyOutcome {
+    match key {
+        "enter" | "tab" => HostDropdownKeyOutcome::CloseHostDropdown,
+        "up" | "down" => HostDropdownKeyOutcome::ConsumeNoOp,
+        _ => HostDropdownKeyOutcome::PassThroughToInput,
+    }
+}
+
 /// Formats a concise inline validation or completion error caption for the `New Workspace` folder
 /// input whenever [`NewWorkspaceModalState::has_path_error`] holds.
 pub fn format_workspace_path_error(modal: &NewWorkspaceModalState) -> Option<String> {
@@ -231,7 +282,8 @@ pub const fn new_tab_option_visual(option: NewTabOption) -> (IconName, &'static 
 
 impl AtcWindow {
     pub(super) fn open_new_workspace_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.suppress_next_scrim_click = false;
+        self.bump_overlay_generation();
+        self.suppress_next_scrim_mouse_down = false;
         self.match_debounce_task = None;
         self.state.open_new_workspace_modal();
         window.focus(&self.path_input_focus, cx);
@@ -245,9 +297,10 @@ impl AtcWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.suppress_next_scrim_click = false;
+        self.suppress_next_scrim_mouse_down = false;
         self.match_debounce_task = None;
         if self.state.open_new_tab_modal(workspace) {
+            self.bump_overlay_generation();
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -258,7 +311,8 @@ impl AtcWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.suppress_next_scrim_click = false;
+        self.bump_overlay_generation();
+        self.suppress_next_scrim_mouse_down = false;
         self.match_debounce_task = None;
         self.state.close_overlay();
         window.focus(&self.focus_handle, cx);
@@ -270,7 +324,7 @@ impl AtcWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.suppress_next_scrim_click = false;
+        self.suppress_next_scrim_mouse_down = false;
         // If a New Workspace dropdown flag is set but has no visible menu (for example zero path
         // suggestions or zero online hosts), clear it first so a single Escape closes the modal.
         let has_online_hosts = !self.state.online_machines().is_empty();
@@ -290,6 +344,7 @@ impl AtcWindow {
             return false;
         }
         if self.state.overlay().is_none() {
+            self.bump_overlay_generation();
             self.match_debounce_task = None;
             window.focus(&self.focus_handle, cx);
         }
@@ -370,8 +425,9 @@ impl AtcWindow {
             return;
         };
 
+        let modal_gen = self.overlay_generation;
         self.match_debounce_task = None;
-        self.suppress_next_scrim_click = false;
+        self.suppress_next_scrim_mouse_down = false;
         cx.notify();
 
         let bridge = self.bridge.clone();
@@ -382,26 +438,24 @@ impl AtcWindow {
             if this
                 .update_in(cx, |window_state, window, cx| match result {
                     Ok(ResponseBody::Workspace(record)) => {
-                        if matches!(
-                            window_state.state.overlay(),
-                            Some(OverlayState::NewWorkspace(modal)) if modal.is_submitting()
-                        ) {
+                        if window_state.overlay_generation == modal_gen {
                             window_state.close_modal_and_restore_focus(window, cx);
+                            let key = WorkspaceKey {
+                                machine: host,
+                                workspace_id: record.workspace_id,
+                            };
+                            if window_state.state.select_workspace(key.clone()) {
+                                window_state.pending_selection.clear();
+                            } else {
+                                window_state.pending_selection.set_workspace(key);
+                            }
+                            cx.notify();
                         }
-                        let key = WorkspaceKey {
-                            machine: host,
-                            workspace_id: record.workspace_id,
-                        };
-                        if window_state.state.select_workspace(key.clone()) {
-                            window_state.pending_selection.clear();
-                        } else {
-                            window_state.pending_selection.set_workspace(key);
-                        }
-                        cx.notify();
                     },
                     Ok(other) => {
-                        if let Some(OverlayState::NewWorkspace(modal)) =
-                            window_state.state.overlay_mut()
+                        if window_state.overlay_generation == modal_gen
+                            && let Some(OverlayState::NewWorkspace(modal)) =
+                                window_state.state.overlay_mut()
                         {
                             modal.finish_submit_error();
                         }
@@ -411,8 +465,9 @@ impl AtcWindow {
                         window_state.push_banner(BannerKind::Error, &msg, cx);
                     },
                     Err(err) => {
-                        if let Some(OverlayState::NewWorkspace(modal)) =
-                            window_state.state.overlay_mut()
+                        if window_state.overlay_generation == modal_gen
+                            && let Some(OverlayState::NewWorkspace(modal)) =
+                                window_state.state.overlay_mut()
                         {
                             modal.finish_submit_error();
                         }
@@ -446,6 +501,8 @@ impl AtcWindow {
             return;
         };
 
+        let modal_gen = self.overlay_generation;
+        let session_epoch = self.machine_session_epoch(&workspace.machine);
         cx.notify();
         let bridge = self.bridge.clone();
         cx.spawn_in(window, async move |this, cx| match option {
@@ -464,11 +521,15 @@ impl AtcWindow {
                     .update_in(cx, |window_state, window, cx| match result {
                         Ok(created) => {
                             let tab_id = created.tab.tab_id;
-                            if window_state
+                            let machine_online = window_state
                                 .state
                                 .machine(&workspace.machine)
-                                .is_some_and(MachineReplica::is_online)
-                            {
+                                .is_some_and(MachineReplica::is_online);
+                            if should_record_terminal_generation(
+                                window_state.machine_session_epoch(&workspace.machine),
+                                session_epoch,
+                                machine_online,
+                            ) {
                                 let _ = window_state.attached_terminal_generations.insert(
                                     TabKey {
                                         machine: workspace.machine.clone(),
@@ -477,24 +538,20 @@ impl AtcWindow {
                                     created.generation,
                                 );
                             }
-                            if matches!(
-                                window_state.state.overlay(),
-                                Some(OverlayState::NewTab(modal))
-                                    if modal.is_submitting() && modal.workspace() == &workspace
-                            ) {
+                            if window_state.overlay_generation == modal_gen {
                                 window_state.close_modal_and_restore_focus(window, cx);
+                                if window_state.state.select_tab(workspace.clone(), tab_id) {
+                                    window_state.pending_selection.clear();
+                                } else {
+                                    window_state.pending_selection.set_tab(workspace, tab_id);
+                                }
+                                cx.notify();
                             }
-                            if window_state.state.select_tab(workspace.clone(), tab_id) {
-                                window_state.pending_selection.clear();
-                            } else {
-                                window_state.pending_selection.set_tab(workspace, tab_id);
-                            }
-                            cx.notify();
                         },
                         Err(err) => {
-                            if let Some(OverlayState::NewTab(modal)) =
-                                window_state.state.overlay_mut()
-                                && modal.workspace() == &workspace
+                            if window_state.overlay_generation == modal_gen
+                                && let Some(OverlayState::NewTab(modal)) =
+                                    window_state.state.overlay_mut()
                             {
                                 modal.finish_submit_error();
                             }
@@ -518,24 +575,20 @@ impl AtcWindow {
                     .update_in(cx, |window_state, window, cx| match result {
                         Ok(ResponseBody::Tab(tab)) => {
                             let tab_id = tab.tab_id;
-                            if matches!(
-                                window_state.state.overlay(),
-                                Some(OverlayState::NewTab(modal))
-                                    if modal.is_submitting() && modal.workspace() == &workspace
-                            ) {
+                            if window_state.overlay_generation == modal_gen {
                                 window_state.close_modal_and_restore_focus(window, cx);
+                                if window_state.state.select_tab(workspace.clone(), tab_id) {
+                                    window_state.pending_selection.clear();
+                                } else {
+                                    window_state.pending_selection.set_tab(workspace, tab_id);
+                                }
+                                cx.notify();
                             }
-                            if window_state.state.select_tab(workspace.clone(), tab_id) {
-                                window_state.pending_selection.clear();
-                            } else {
-                                window_state.pending_selection.set_tab(workspace, tab_id);
-                            }
-                            cx.notify();
                         },
                         Ok(other) => {
-                            if let Some(OverlayState::NewTab(modal)) =
-                                window_state.state.overlay_mut()
-                                && modal.workspace() == &workspace
+                            if window_state.overlay_generation == modal_gen
+                                && let Some(OverlayState::NewTab(modal)) =
+                                    window_state.state.overlay_mut()
                             {
                                 modal.finish_submit_error();
                             }
@@ -545,9 +598,9 @@ impl AtcWindow {
                             window_state.push_banner(BannerKind::Error, &msg, cx);
                         },
                         Err(err) => {
-                            if let Some(OverlayState::NewTab(modal)) =
-                                window_state.state.overlay_mut()
-                                && modal.workspace() == &workspace
+                            if window_state.overlay_generation == modal_gen
+                                && let Some(OverlayState::NewTab(modal)) =
+                                    window_state.state.overlay_mut()
                             {
                                 modal.finish_submit_error();
                             }
@@ -588,6 +641,29 @@ impl AtcWindow {
         if is_submitting {
             cx.stop_propagation();
             return;
+        }
+
+        let host_dropdown_open = matches!(
+            self.state.overlay(),
+            Some(OverlayState::NewWorkspace(modal))
+                if modal.open_dropdown() == NewWorkspaceDropdown::Host
+        );
+        if host_dropdown_open {
+            match classify_host_dropdown_key(key) {
+                HostDropdownKeyOutcome::CloseHostDropdown => {
+                    cx.stop_propagation();
+                    if let Some(OverlayState::NewWorkspace(modal)) = self.state.overlay_mut() {
+                        modal.close_dropdown();
+                    }
+                    cx.notify();
+                    return;
+                },
+                HostDropdownKeyOutcome::ConsumeNoOp => {
+                    cx.stop_propagation();
+                    return;
+                },
+                HostDropdownKeyOutcome::PassThroughToInput => {},
+            }
         }
 
         if key == "down" || key == "up" {
@@ -821,7 +897,6 @@ impl AtcWindow {
         if has_online_hosts && !submitting {
             host_trigger = host_trigger.on_click(cx.listener(|this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.suppress_next_scrim_click = false;
                 if let Some(OverlayState::NewWorkspace(modal)) = this.state.overlay_mut()
                     && !modal.is_submitting()
                 {
@@ -861,7 +936,6 @@ impl AtcWindow {
                     let machine_name = machine.name.clone();
                     row = row.on_select(cx.listener(move |this, _event, window, cx| {
                         cx.stop_propagation();
-                        this.suppress_next_scrim_click = false;
                         this.match_debounce_task = None;
                         if let Some(OverlayState::NewWorkspace(modal)) = this.state.overlay_mut() {
                             modal.select_host(machine_name.clone());
@@ -876,11 +950,13 @@ impl AtcWindow {
 
             host_trigger = host_trigger.dropdown(
                 DropdownMenu::joined()
-                    .on_dismiss(cx.listener(|this, _event, _window, cx| {
+                    .on_dismiss(cx.listener(|this, event: &MouseDownEvent, _window, cx| {
                         if let Some(OverlayState::NewWorkspace(modal)) = this.state.overlay_mut()
                             && modal.open_dropdown() == NewWorkspaceDropdown::Host
                         {
-                            this.suppress_next_scrim_click = true;
+                            if event.button == MouseButton::Left {
+                                this.suppress_next_scrim_mouse_down = true;
+                            }
                             modal.close_dropdown();
                             cx.notify();
                         }
@@ -932,7 +1008,6 @@ impl AtcWindow {
         .focus_handle(&self.path_input_focus)
         .on_click(cx.listener(|this, _event, window, cx| {
             cx.stop_propagation();
-            this.suppress_next_scrim_click = false;
             window.focus(&this.path_input_focus, cx);
             let needs_fetch = {
                 let Some(OverlayState::NewWorkspace(modal)) = this.state.overlay_mut() else {
@@ -972,7 +1047,6 @@ impl AtcWindow {
                 if item.selectable {
                     row = row.on_select(cx.listener(move |this, _event, window, cx| {
                         cx.stop_propagation();
-                        this.suppress_next_scrim_click = false;
                         this.match_debounce_task = None;
                         let applied = {
                             let Some(OverlayState::NewWorkspace(modal)) = this.state.overlay_mut()
@@ -993,11 +1067,13 @@ impl AtcWindow {
 
             folder_input = folder_input.dropdown(
                 DropdownMenu::joined()
-                    .on_dismiss(cx.listener(|this, _event, _window, cx| {
+                    .on_dismiss(cx.listener(|this, event: &MouseDownEvent, _window, cx| {
                         if let Some(OverlayState::NewWorkspace(modal)) = this.state.overlay_mut()
                             && modal.open_dropdown() == NewWorkspaceDropdown::Path
                         {
-                            this.suppress_next_scrim_click = true;
+                            if event.button == MouseButton::Left {
+                                this.suppress_next_scrim_mouse_down = true;
+                            }
                             modal.close_dropdown();
                             cx.notify();
                         }
@@ -1051,7 +1127,6 @@ impl AtcWindow {
         .disabled(!can_submit)
         .on_click(cx.listener(|this, _event, window, cx| {
             cx.stop_propagation();
-            this.suppress_next_scrim_click = false;
             this.submit_new_workspace(window, cx);
         }));
 
@@ -1067,10 +1142,13 @@ impl AtcWindow {
             .shadow(theme.elevation(Elevation::Floating))
             .flex()
             .flex_col()
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.suppress_next_scrim_click = false;
-                cx.stop_propagation();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.suppress_next_scrim_mouse_down = false;
+                    cx.stop_propagation();
+                }),
+            )
             .child(header)
             .child(host_field_group)
             .child(folder_field_group)
@@ -1085,13 +1163,16 @@ impl AtcWindow {
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _event, window, cx| {
-                if this.suppress_next_scrim_click {
-                    this.suppress_next_scrim_click = false;
-                    return;
-                }
-                this.close_modal_and_restore_focus(window, cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    if this.suppress_next_scrim_mouse_down {
+                        this.suppress_next_scrim_mouse_down = false;
+                        return;
+                    }
+                    this.close_modal_and_restore_focus(window, cx);
+                }),
+            )
             .child(card);
 
         deferred(scrim).with_priority(MODAL_OVERLAY_PRIORITY)
@@ -1189,7 +1270,7 @@ impl AtcWindow {
             .shadow(theme.elevation(Elevation::Floating))
             .flex()
             .flex_col()
-            .on_click(|_event, _window, cx| {
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                 cx.stop_propagation();
             })
             .child(header)
@@ -1205,9 +1286,12 @@ impl AtcWindow {
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.close_modal_and_restore_focus(window, cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    this.close_modal_and_restore_focus(window, cx);
+                }),
+            )
             .child(card);
 
         deferred(scrim).with_priority(MODAL_OVERLAY_PRIORITY)
@@ -1771,5 +1855,94 @@ mod tests {
         purge_terminal_generations(&mut gens, &app, &effects_offline, &PendingSelection::None);
         assert!(gens.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn machine_session_epoch_guard_rejects_stale_terminal_generations_across_reconnects()
+    -> Result<(), ProtocolError> {
+        let host_a = host("host-a")?;
+        let host_b = host("host-b")?;
+        let mut epochs = BTreeMap::new();
+
+        let captured_a = epochs.get(&host_a).copied().unwrap_or(0);
+        assert!(should_record_terminal_generation(
+            captured_a, captured_a, true
+        ));
+        assert!(!should_record_terminal_generation(
+            captured_a, captured_a, false
+        ));
+
+        // Unrelated machine reconnecting does not invalidate host_a's captured epoch.
+        advance_machine_session_epochs(&mut epochs, &AppUpdateEffects {
+            reconnected_machines: vec![host_b],
+            ..AppUpdateEffects::default()
+        });
+        assert!(should_record_terminal_generation(
+            epochs.get(&host_a).copied().unwrap_or(0),
+            captured_a,
+            true
+        ));
+
+        // host_a going offline and reconnecting advances its epoch so a late CreateTerminalTab
+        // reply from the prior connection is rejected even after host_a is online again.
+        advance_machine_session_epochs(&mut epochs, &AppUpdateEffects {
+            offline_machines: vec![host_a.clone()],
+            ..AppUpdateEffects::default()
+        });
+        let after_offline = epochs.get(&host_a).copied().unwrap_or(0);
+        assert_ne!(after_offline, captured_a);
+        assert!(!should_record_terminal_generation(
+            after_offline,
+            captured_a,
+            false
+        ));
+
+        advance_machine_session_epochs(&mut epochs, &AppUpdateEffects {
+            reconnected_machines: vec![host_a.clone()],
+            ..AppUpdateEffects::default()
+        });
+        let after_reconnect = epochs.get(&host_a).copied().unwrap_or(0);
+        assert_ne!(after_reconnect, captured_a);
+        assert_ne!(after_reconnect, after_offline);
+        assert!(!should_record_terminal_generation(
+            after_reconnect,
+            captured_a,
+            true
+        ));
+        // New RPCs started after reconnect capture the fresh epoch and are accepted.
+        assert!(should_record_terminal_generation(
+            after_reconnect,
+            after_reconnect,
+            true
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn host_dropdown_key_classification_prevents_accidental_submit_or_path_switch() {
+        assert_eq!(
+            classify_host_dropdown_key("enter"),
+            HostDropdownKeyOutcome::CloseHostDropdown
+        );
+        assert_eq!(
+            classify_host_dropdown_key("tab"),
+            HostDropdownKeyOutcome::CloseHostDropdown
+        );
+        assert_eq!(
+            classify_host_dropdown_key("up"),
+            HostDropdownKeyOutcome::ConsumeNoOp
+        );
+        assert_eq!(
+            classify_host_dropdown_key("down"),
+            HostDropdownKeyOutcome::ConsumeNoOp
+        );
+        assert_eq!(
+            classify_host_dropdown_key("a"),
+            HostDropdownKeyOutcome::PassThroughToInput
+        );
+        assert_eq!(
+            classify_host_dropdown_key("backspace"),
+            HostDropdownKeyOutcome::PassThroughToInput
+        );
     }
 }

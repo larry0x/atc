@@ -6,9 +6,11 @@
 mod modals;
 
 pub use modals::{
-    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, PendingSelection, cycle_new_tab_option,
+    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, HostDropdownKeyOutcome, PendingSelection,
+    advance_machine_session_epochs, classify_host_dropdown_key, cycle_new_tab_option,
     format_workspace_path_error, new_tab_option_visual, purge_terminal_generations,
     resolve_host_trigger_state, resolve_new_workspace_input_state,
+    should_record_terminal_generation,
 };
 use {
     crate::{
@@ -128,9 +130,11 @@ pub struct AtcWindow {
     focus_handle: FocusHandle,
     path_input_focus: FocusHandle,
     directory_mode: DirectoryMode,
+    overlay_generation: u64,
     match_debounce_task: Option<Task<()>>,
-    suppress_next_scrim_click: bool,
+    suppress_next_scrim_mouse_down: bool,
     pending_selection: PendingSelection,
+    machine_session_epochs: BTreeMap<MachineName, u64>,
     attached_terminal_generations: BTreeMap<TabKey, TerminalAttachmentGeneration>,
     _bridge_updates_task: Task<()>,
     // TODO(PR 6.5): Replace this drain task with live `alacritty_terminal` GPU cell feeding.
@@ -156,11 +160,12 @@ impl AtcWindow {
             let mut updates_rx = channels.updates;
             while let Some(envelope) = updates_rx.recv().await {
                 let needs_resync = match this.update(cx, |window_state, cx| {
+                    let had_overlay = window_state.state.overlay().is_some();
                     let prev_modal_host = window_state.new_workspace_modal_host();
                     let effects = window_state
                         .state
                         .apply_bridge_update(&envelope, Instant::now());
-                    window_state.handle_state_effects(prev_modal_host, &effects, cx);
+                    window_state.handle_state_effects(had_overlay, prev_modal_host, &effects, cx);
                     cx.notify();
                     effects.needs_snapshot_resync
                 }) {
@@ -173,9 +178,11 @@ impl AtcWindow {
                         match bridge_for_updates.snapshot_view().await {
                             Ok(view) => {
                                 match this.update(cx, |window_state, cx| {
+                                    let had_overlay = window_state.state.overlay().is_some();
                                     let prev_modal_host = window_state.new_workspace_modal_host();
                                     let effects = window_state.state.apply_view_snapshot(&view);
                                     window_state.handle_state_effects(
+                                        had_overlay,
                                         prev_modal_host,
                                         &effects,
                                         cx,
@@ -226,13 +233,26 @@ impl AtcWindow {
             focus_handle,
             path_input_focus,
             directory_mode: DirectoryMode::Code,
+            overlay_generation: 0,
             match_debounce_task: None,
-            suppress_next_scrim_click: false,
+            suppress_next_scrim_mouse_down: false,
             pending_selection: PendingSelection::None,
+            machine_session_epochs: BTreeMap::new(),
             attached_terminal_generations: BTreeMap::new(),
             _bridge_updates_task: bridge_updates_task,
             _terminal_output_drain_task: terminal_output_drain_task,
         }
+    }
+
+    pub(super) fn bump_overlay_generation(&mut self) {
+        self.overlay_generation = self.overlay_generation.wrapping_add(1);
+    }
+
+    pub(super) fn machine_session_epoch(&self, machine: &MachineName) -> u64 {
+        self.machine_session_epochs
+            .get(machine)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn new_workspace_modal_host(&self) -> Option<MachineName> {
@@ -244,10 +264,12 @@ impl AtcWindow {
 
     fn handle_state_effects(
         &mut self,
+        had_overlay: bool,
         prev_modal_host: Option<MachineName>,
         effects: &AppUpdateEffects,
         cx: &mut Context<Self>,
     ) {
+        advance_machine_session_epochs(&mut self.machine_session_epochs, effects);
         purge_terminal_generations(
             &mut self.attached_terminal_generations,
             &self.state,
@@ -264,8 +286,11 @@ impl AtcWindow {
             self.dispatch_match_workspace_paths(cx);
         }
         if self.state.overlay().is_none() {
+            if had_overlay {
+                self.bump_overlay_generation();
+            }
             self.match_debounce_task = None;
-            self.suppress_next_scrim_click = false;
+            self.suppress_next_scrim_mouse_down = false;
         }
     }
 
@@ -314,6 +339,7 @@ impl AtcWindow {
     }
 
     fn request_close_workspace(&mut self, workspace: WorkspaceKey, cx: &mut Context<Self>) {
+        self.bump_overlay_generation();
         self.state.close_overlay();
         cx.notify();
 
@@ -447,12 +473,14 @@ impl AtcWindow {
                 }))
                 .on_secondary_click(cx.listener(
                     move |this, event: &MouseDownEvent, _window, cx| {
-                        this.state.open_workspace_context_menu(
+                        if this.state.open_workspace_context_menu(
                             ws_for_ctx.clone(),
                             f32::from(event.position.x),
                             f32::from(event.position.y),
-                        );
-                        cx.notify();
+                        ) {
+                            this.bump_overlay_generation();
+                            cx.notify();
+                        }
                     },
                 ));
 
@@ -1071,6 +1099,7 @@ impl Render for AtcWindow {
                     .top(origin.y)
                     .occlude()
                     .on_mouse_down_out(cx.listener(|this, _event, _window, cx| {
+                        this.bump_overlay_generation();
                         this.state.close_overlay();
                         cx.notify();
                     }))
