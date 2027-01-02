@@ -341,7 +341,7 @@ pub struct BridgeViewSnapshot {
 }
 
 impl BridgeViewSnapshot {
-    pub(super) fn from_state_and_attachments(
+    pub(crate) fn from_state_and_attachments(
         state: &ClientBridgeState,
         terminal_attachments: &BTreeMap<(MachineName, TabId), TerminalAttachmentGeneration>,
     ) -> Self {
