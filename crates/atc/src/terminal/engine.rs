@@ -1636,6 +1636,36 @@ mod tests {
         assert_eq!(snap.size, TerminalGridSize { cols: 2, rows: 1 });
     }
 
+    #[test]
+    fn final_mouse_up_selection_update_preserves_empty_single_click_and_captures_full_drag_extent()
+    {
+        let palette = dark_palette();
+        let mut engine = TerminalEngine::new(TerminalGridSize::new(20, 4));
+        let _ = engine.feed(b"hello world", &palette);
+
+        // Plain single-click release at the same anchor cell/side must remain empty (no spurious copy).
+        engine.start_selection(
+            0,
+            2,
+            TerminalSelectionSide::Left,
+            TerminalSelectionKind::Simple,
+        );
+        engine.update_selection(0, 2, TerminalSelectionSide::Left);
+        assert!(!engine.has_selection());
+        assert_eq!(engine.selection_to_string(), None);
+
+        // Releasing at the final drag coordinate (past the last move event) captures full "hello".
+        engine.start_selection(
+            0,
+            0,
+            TerminalSelectionSide::Left,
+            TerminalSelectionKind::Simple,
+        );
+        engine.update_selection(0, 4, TerminalSelectionSide::Right);
+        assert!(engine.has_selection());
+        assert_eq!(engine.selection_to_string().as_deref(), Some("hello"));
+    }
+
     proptest! {
         #[test]
         fn prop_calculate_terminal_grid_always_within_valid_bounds(

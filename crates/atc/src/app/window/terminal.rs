@@ -797,6 +797,11 @@ impl AtcWindow {
     ) {
         if event.button == MouseButton::Left && self.terminal_selecting.as_ref() == Some(tab_key) {
             self.terminal_selecting = None;
+            if let Some((row, col, side)) = self.terminal_cell_from_window_point(event.position)
+                && let Some(session) = self.terminals.session_mut(tab_key)
+            {
+                session.engine_mut().update_selection(row, col, side);
+            }
             let _ = self.copy_terminal_selection(tab_key, cx);
             cx.notify();
             return;
