@@ -19,6 +19,7 @@ imara-diff                   = { version = "0.2", default-features = false }
 nix                          = { version = "0.32", default-features = false, features = ["dir", "fs", "hostname", "net", "poll", "process", "signal", "socket", "term", "user"] }
 notify                       = { version = "9.0", default-features = false, features = ["macos_fsevent"] }
 proptest                     = { version = "1.12", default-features = false, features = ["std"] }
+pulldown-cmark               = { version = "0.13", default-features = false }
 rusqlite                     = { version = "0.44", default-features = false, features = ["bundled"] }
 rustix                       = { version = "1.1", default-features = false, features = ["process", "std", "termios"] }
 serde                        = { version = "1.0", default-features = false, features = ["derive", "std"] }
