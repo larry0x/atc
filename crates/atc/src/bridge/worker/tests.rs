@@ -5,9 +5,12 @@ use {
     },
     crate::config::MachineEndpoint,
     atc_protocol::{
-        BootId, ClientControl, ClientFrame, DaemonEvent, DaemonSnapshot, FrameDecoder, HomeSubPath,
-        MachineName, PROTOCOL_VERSION, RequestId, RequestOp, ResponseBody, SeqNo, ServerControl,
-        ServerFrame, TabDetails, TabId, TabRecord, UtcTimestamp, WorkspaceId, WorkspaceRecord,
+        ActivityStatus, AgentTabMeta, AgentTabSnapshot, AgentTimelineEntry, AgentUpdate, BootId,
+        ClientControl, ClientFrame, DaemonEvent, DaemonSnapshot, FrameDecoder, HarnessKind,
+        HomeSubPath, MachineName, NEW_AGENT_TAB_TITLE, PROTOCOL_VERSION, PromptBlock, RequestId,
+        RequestOp, ResponseBody, RpcError, RpcErrorCode, SeqNo, ServerControl, ServerFrame,
+        TabDetails, TabId, TabRecord, UtcTimestamp, WorkspaceId, WorkspaceRecord,
+        apply_agent_update,
     },
     core::time::Duration,
     std::{
@@ -175,6 +178,32 @@ fn make_terminal_tab(tab_byte: u8, ws_byte: u8) -> Result<TabRecord, atc_protoco
         workspace_id: WorkspaceId::from_bytes([ws_byte; 16]),
         title: format!("Term {tab_byte}"),
         details: TabDetails::Terminal,
+        created_at_utc: stamp.clone(),
+        updated_at_utc: stamp,
+    })
+}
+
+fn make_agent_tab(
+    tab_byte: u8,
+    ws_byte: u8,
+    title: &str,
+    status: ActivityStatus,
+    prompt_count: u64,
+    status_seq: u64,
+) -> Result<TabRecord, atc_protocol::ProtocolError> {
+    let stamp = ts(i64::from(tab_byte) * 100)?;
+    Ok(TabRecord {
+        tab_id: TabId::from_bytes([tab_byte; 16]),
+        workspace_id: WorkspaceId::from_bytes([ws_byte; 16]),
+        title: title.to_owned(),
+        details: TabDetails::Agent(AgentTabMeta {
+            harness: HarnessKind::Agy,
+            acp_session_id: Some(format!("sess-{tab_byte}")),
+            status,
+            prompt_count,
+            status_updated_seq: SeqNo::new(status_seq),
+            status_updated_at_utc: stamp.clone(),
+        }),
         created_at_utc: stamp.clone(),
         updated_at_utc: stamp,
     })
@@ -852,23 +881,8 @@ async fn saturated_terminal_output_coalesces_healthy_tabs_and_isolates_runaway_p
         }
     );
 
-    // Emit TabRemoved + close connection BEFORE draining `terminal_output`.
-    conn.send_control(ServerControl::Event {
-        seq: SeqNo::new(2),
-        event: DaemonEvent::TabRemoved {
-            tab_id: tab1.tab_id,
-        },
-    })
-    .await?;
-    drop(conn);
-
-    let _ = wait_for_update(
-        &mut channels_a.updates,
-        |u| matches!(u, BridgeUpdate::WentOffline { machine, .. } if *machine == healthy_name),
-    )
-    .await?;
-
-    // Drain `terminal_output` and verify all pre-gap, tab2, and post-gap bytes survived intact.
+    // Drain `terminal_output` while still online and verify all pre-gap, tab2, and post-gap bytes
+    // survived coalescing intact.
     let mut got_tab1_pre = Vec::new();
     let mut got_tab2 = Vec::new();
     let mut got_tab1_gap: Option<(u64, Vec<u8>)> = None;
@@ -902,6 +916,13 @@ async fn saturated_terminal_output_coalesces_healthy_tabs_and_isolates_runaway_p
     let mut expected_gap_bytes = gap_part1;
     expected_gap_bytes.extend_from_slice(&gap_part2);
     assert_eq!(got_tab1_gap, Some((gap_offset, expected_gap_bytes)));
+
+    drop(conn);
+    let _ = wait_for_update(
+        &mut channels_a.updates,
+        |u| matches!(u, BridgeUpdate::WentOffline { machine, .. } if *machine == healthy_name),
+    )
+    .await?;
     handle_a.shutdown().await;
 
     // Part B: runaway peer exceeding `max_pending_terminal_bytes_per_machine` disconnects ONLY the
@@ -1026,17 +1047,17 @@ async fn saturated_terminal_output_coalesces_healthy_tabs_and_isolates_runaway_p
             .is_machine_online(&sibling_name)
     );
 
-    // Already-buffered chunks from `runaway` (3 x 512 = 1536 bytes: 512 in channel + 1024 pending)
-    // are preserved; overflowing 4th chunk was NOT buffered.
-    let mut drained_bytes = 0_usize;
-    while drained_bytes < 1_536 {
-        let chunk = tokio::time::timeout(TEST_TIMEOUT, channels_b.terminal_output.recv())
-            .await?
-            .ok_or("expected preserved runaway chunks")?;
-        assert_eq!(chunk.machine, runaway_name);
-        drained_bytes += chunk.data.len();
-    }
-    assert_eq!(drained_bytes, 1_536);
+    // The 1st 512-byte chunk had already entered the 1-slot channel; the 1024 bytes queued in
+    // `pending_terminal` were purged when `runaway` disconnected, so no stale pending chunks remain.
+    let first_chunk = tokio::time::timeout(TEST_TIMEOUT, channels_b.terminal_output.recv())
+        .await?
+        .ok_or("expected initial runaway chunk in channel")?;
+    assert_eq!(first_chunk.machine, runaway_name);
+    assert_eq!(first_chunk.data.len(), 512);
+    assert_eq!(
+        channels_b.terminal_output.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
 
     let shutdown_start = Instant::now();
     tokio::time::timeout(Duration::from_secs(1), handle_b.shutdown()).await?;
@@ -1210,6 +1231,991 @@ async fn terminal_reattach_fences_output_generations_purges_pending_and_rejects_
             consumed_offset: b"new-replay-g2".len() as u64,
         })
     );
+
+    handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_terminal_tab_returns_matching_generation_and_preserves_generic_call()
+-> Result<(), Box<dyn core::error::Error>> {
+    let peer = MockPeer::bind().await?;
+    let machine = MachineName::try_new("box")?;
+    let ws = make_workspace(1, "ws")?;
+    let snapshot = DaemonSnapshot {
+        configured_harnesses: Vec::new(),
+        workspaces: vec![ws.clone()],
+        tabs: Vec::new(),
+    };
+    let (handle, mut channels) = spawn_bridge_worker(
+        &[peer.machine_config("box")?],
+        BridgeWorkerConfig::default(),
+    )?;
+
+    let mut conn = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), snapshot)
+        .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::BecameOnline { .. })
+    })
+    .await?;
+
+    // 1. Typed `create_terminal_tab` returns `CreatedTerminalTab` with matching generation.
+    let expected_tab1 = make_terminal_tab(10, 1)?;
+    let h1 = handle.clone();
+    let m1 = machine.clone();
+    let ws_id = ws.workspace_id;
+    let create_task =
+        tokio::spawn(async move { h1.create_terminal_tab(&m1, ws_id, 100, 30, 800, 600).await });
+
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: req_id,
+        op:
+            RequestOp::CreateTerminalTab {
+                workspace_id,
+                cols,
+                rows,
+                pixel_w,
+                pixel_h,
+            },
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected CreateTerminalTab request".into());
+    };
+    assert_eq!(workspace_id, ws.workspace_id);
+    assert_eq!((cols, rows, pixel_w, pixel_h), (100, 30, 800, 600));
+
+    conn.send_control(ServerControl::Response {
+        id: req_id,
+        result: Ok(ResponseBody::Tab(expected_tab1.clone())),
+    })
+    .await?;
+
+    let created = tokio::time::timeout(TEST_TIMEOUT, create_task).await???;
+    assert_eq!(created.tab, expected_tab1);
+    assert_eq!(
+        handle
+            .snapshot_view()
+            .await?
+            .terminal_attachment_generation(&machine, created.tab.tab_id),
+        Some(created.generation)
+    );
+
+    // Incoming 0x02 terminal output carries the exact same generation, and `record_terminal_consumed`
+    // accepts that generation and transmits `0x04 TerminalAck`.
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: created.tab.tab_id,
+        stream_offset: 0,
+        data: b"shell-ready\n".to_vec(),
+    })
+    .await?;
+    let chunk = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected terminal output chunk after create_terminal_tab")?;
+    assert_eq!(chunk.tab_id, created.tab.tab_id);
+    assert_eq!(chunk.attachment_generation, created.generation);
+    assert_eq!(chunk.data, b"shell-ready\n");
+
+    assert!(
+        handle
+            .record_terminal_consumed(
+                &machine,
+                created.tab.tab_id,
+                created.generation,
+                chunk.data.len() as u64,
+                true,
+            )
+            .await?
+    );
+    assert_eq!(
+        conn.recv_frame().await?,
+        Some(ClientFrame::TerminalAck {
+            tab_id: created.tab.tab_id,
+            consumed_offset: chunk.data.len() as u64,
+        })
+    );
+
+    // 2. Generic `BridgeHandle::call(..., RequestOp::CreateTerminalTab { .. })` keeps working.
+    let expected_tab2 = make_terminal_tab(11, 1)?;
+    let h2 = handle.clone();
+    let m2 = machine.clone();
+    let generic_task = tokio::spawn(async move {
+        h2.call(&m2, RequestOp::CreateTerminalTab {
+            workspace_id: ws_id,
+            cols: 80,
+            rows: 24,
+            pixel_w: 0,
+            pixel_h: 0,
+        })
+        .await
+    });
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: req2_id,
+        op: RequestOp::CreateTerminalTab { .. },
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected second CreateTerminalTab request".into());
+    };
+    conn.send_control(ServerControl::Response {
+        id: req2_id,
+        result: Ok(ResponseBody::Tab(expected_tab2.clone())),
+    })
+    .await?;
+    assert_eq!(
+        tokio::time::timeout(TEST_TIMEOUT, generic_task).await???,
+        ResponseBody::Tab(expected_tab2.clone())
+    );
+    let gen2 = handle
+        .snapshot_view()
+        .await?
+        .terminal_attachment_generation(&machine, expected_tab2.tab_id)
+        .ok_or("expected generation for generic CreateTerminalTab")?;
+    assert!(gen2 > created.generation);
+
+    handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_terminal_tab_and_get_agent_tab_state_error_paths()
+-> Result<(), Box<dyn core::error::Error>> {
+    let peer = MockPeer::bind().await?;
+    let machine = MachineName::try_new("box")?;
+    let unknown = MachineName::try_new("unknown")?;
+    let ws = make_workspace(1, "ws")?;
+    let agent_tab = make_agent_tab(2, 1, NEW_AGENT_TAB_TITLE, ActivityStatus::Idle, 0, 1)?;
+    let snapshot = DaemonSnapshot {
+        configured_harnesses: vec![HarnessKind::Agy],
+        workspaces: vec![ws.clone()],
+        tabs: vec![agent_tab.clone()],
+    };
+    let (handle, mut channels) = spawn_bridge_worker(
+        &[peer.machine_config("box")?],
+        BridgeWorkerConfig::default(),
+    )?;
+
+    // Unknown machine rejected locally before connect.
+    assert_eq!(
+        handle
+            .create_terminal_tab(&unknown, ws.workspace_id, 80, 24, 0, 0)
+            .await,
+        Err(BridgeCallError::Bridge(BridgeError::UnknownMachine {
+            machine: unknown.clone(),
+        }))
+    );
+    assert_eq!(
+        handle.get_agent_tab_state(&unknown, agent_tab.tab_id).await,
+        Err(BridgeCallError::Bridge(BridgeError::UnknownMachine {
+            machine: unknown,
+        }))
+    );
+
+    let mut conn1 = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), snapshot.clone())
+        .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::BecameOnline { .. })
+    })
+    .await?;
+
+    // 1. RpcError on create_terminal_tab.
+    let h = handle.clone();
+    let m = machine.clone();
+    let ws_id = ws.workspace_id;
+    let t = tokio::spawn(async move { h.create_terminal_tab(&m, ws_id, 80, 24, 0, 0).await });
+    let Some(ClientFrame::Control(ClientControl::Request { id, .. })) = conn1.recv_frame().await?
+    else {
+        return Err("expected CreateTerminalTab request".into());
+    };
+    let rpc_err = RpcError::new(RpcErrorCode::NotFound, "workspace missing");
+    conn1
+        .send_control(ServerControl::Response {
+            id,
+            result: Err(rpc_err.clone()),
+        })
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(TEST_TIMEOUT, t).await??,
+        Err(BridgeCallError::Rpc(rpc_err))
+    );
+
+    // 2. Non-terminal TabDetails returned for create_terminal_tab -> Disconnected & no attachment.
+    let h = handle.clone();
+    let m = machine.clone();
+    let t = tokio::spawn(async move { h.create_terminal_tab(&m, ws_id, 80, 24, 0, 0).await });
+    let Some(ClientFrame::Control(ClientControl::Request { id, .. })) = conn1.recv_frame().await?
+    else {
+        return Err("expected CreateTerminalTab request".into());
+    };
+    conn1
+        .send_control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::Tab(agent_tab.clone())),
+        })
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, t).await??,
+        Err(BridgeCallError::Disconnected { .. })
+    ));
+    assert_eq!(
+        handle
+            .snapshot_view()
+            .await?
+            .terminal_attachment_generation(&machine, agent_tab.tab_id),
+        None
+    );
+
+    // 3. Unexpected ResponseBody::Ack for create_terminal_tab -> Disconnected.
+    let h = handle.clone();
+    let m = machine.clone();
+    let t = tokio::spawn(async move { h.create_terminal_tab(&m, ws_id, 80, 24, 0, 0).await });
+    let Some(ClientFrame::Control(ClientControl::Request { id, .. })) = conn1.recv_frame().await?
+    else {
+        return Err("expected CreateTerminalTab request".into());
+    };
+    conn1
+        .send_control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::Ack),
+        })
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, t).await??,
+        Err(BridgeCallError::Disconnected { .. })
+    ));
+
+    // 4. RpcError and unexpected response body on get_agent_tab_state.
+    let h = handle.clone();
+    let m = machine.clone();
+    let tid = agent_tab.tab_id;
+    let t = tokio::spawn(async move { h.get_agent_tab_state(&m, tid).await });
+    let Some(ClientFrame::Control(ClientControl::Request { id, .. })) = conn1.recv_frame().await?
+    else {
+        return Err("expected GetAgentTabState request".into());
+    };
+    let tab_err = RpcError::new(RpcErrorCode::NotFound, "tab missing");
+    conn1
+        .send_control(ServerControl::Response {
+            id,
+            result: Err(tab_err.clone()),
+        })
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(TEST_TIMEOUT, t).await??,
+        Err(BridgeCallError::Rpc(tab_err))
+    );
+
+    let h = handle.clone();
+    let m = machine.clone();
+    let t = tokio::spawn(async move { h.get_agent_tab_state(&m, tid).await });
+    let Some(ClientFrame::Control(ClientControl::Request { id, .. })) = conn1.recv_frame().await?
+    else {
+        return Err("expected GetAgentTabState request".into());
+    };
+    conn1
+        .send_control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::Ack),
+        })
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, t).await??,
+        Err(BridgeCallError::Disconnected { .. })
+    ));
+
+    // 5. Peer disconnect while both create_terminal_tab and get_agent_tab_state are in flight -> Disconnected.
+    let h1 = handle.clone();
+    let m1 = machine.clone();
+    let c_task =
+        tokio::spawn(async move { h1.create_terminal_tab(&m1, ws_id, 80, 24, 0, 0).await });
+    let h2 = handle.clone();
+    let m2 = machine.clone();
+    let a_task = tokio::spawn(async move { h2.get_agent_tab_state(&m2, tid).await });
+    let _ = conn1.recv_frame().await?;
+    let _ = conn1.recv_frame().await?;
+    drop(conn1);
+
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, c_task).await??,
+        Err(BridgeCallError::Disconnected { .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(TEST_TIMEOUT, a_task).await??,
+        Err(BridgeCallError::Disconnected { .. })
+    ));
+
+    // 6. Reconnect, issue both calls, then shut down worker -> WorkerStopped.
+    let mut conn2 = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), snapshot)
+        .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::BecameOnline { .. })
+    })
+    .await?;
+
+    let h1 = handle.clone();
+    let m1 = machine.clone();
+    let c_task =
+        tokio::spawn(async move { h1.create_terminal_tab(&m1, ws_id, 80, 24, 0, 0).await });
+    let h2 = handle.clone();
+    let m2 = machine.clone();
+    let a_task = tokio::spawn(async move { h2.get_agent_tab_state(&m2, tid).await });
+    let _ = conn2.recv_frame().await?;
+    let _ = conn2.recv_frame().await?;
+
+    handle.shutdown().await;
+    assert_eq!(
+        tokio::time::timeout(TEST_TIMEOUT, c_task).await??,
+        Err(BridgeCallError::WorkerStopped)
+    );
+    assert_eq!(
+        tokio::time::timeout(TEST_TIMEOUT, a_task).await??,
+        Err(BridgeCallError::WorkerStopped)
+    );
+    // Calls issued after shutdown also fail with WorkerStopped.
+    assert_eq!(
+        handle
+            .create_terminal_tab(&machine, ws_id, 80, 24, 0, 0)
+            .await,
+        Err(BridgeCallError::WorkerStopped)
+    );
+    assert_eq!(
+        handle.get_agent_tab_state(&machine, tid).await,
+        Err(BridgeCallError::WorkerStopped)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_agent_tab_state_stamps_wire_ordered_snapshot_seq_for_dedup()
+-> Result<(), Box<dyn core::error::Error>> {
+    let peer = MockPeer::bind().await?;
+    let machine = MachineName::try_new("box")?;
+    let ws = make_workspace(1, "ws")?;
+    let agent_tab = make_agent_tab(2, 1, NEW_AGENT_TAB_TITLE, ActivityStatus::Idle, 0, 1)?;
+    let initial_snapshot = DaemonSnapshot {
+        configured_harnesses: vec![HarnessKind::Agy],
+        workspaces: vec![ws.clone()],
+        tabs: vec![agent_tab.clone()],
+    };
+    let (handle, mut channels) = spawn_bridge_worker(
+        &[peer.machine_config("box")?],
+        BridgeWorkerConfig::default(),
+    )?;
+
+    let mut conn = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), initial_snapshot)
+        .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::BecameOnline { .. })
+    })
+    .await?;
+
+    // Stream seq 2 and seq 3 BEFORE issuing `get_agent_tab_state`, leaving `channels.updates` unread
+    // so both updates sit queued on `BridgeChannels::updates` when the oneshot resolves.
+    let turn_start_ts = ts(2_000)?;
+    let evt2 = DaemonEvent::AgentUpdated {
+        tab_id: agent_tab.tab_id,
+        updated_at_utc: turn_start_ts.clone(),
+        update: AgentUpdate::TurnStarted {
+            entry_id: "u1".to_owned(),
+            blocks: vec![PromptBlock::Text {
+                text: "Say hello".to_owned(),
+            }],
+            submitted_at_utc: turn_start_ts.clone(),
+        },
+    };
+    let evt3 = DaemonEvent::AgentUpdated {
+        tab_id: agent_tab.tab_id,
+        updated_at_utc: ts(2_100)?,
+        update: AgentUpdate::AssistantDelta {
+            entry_id: "a1".to_owned(),
+            markdown_delta: "Hello".to_owned(),
+        },
+    };
+    let evt4 = DaemonEvent::AgentUpdated {
+        tab_id: agent_tab.tab_id,
+        updated_at_utc: ts(2_200)?,
+        update: AgentUpdate::AssistantDelta {
+            entry_id: "a1".to_owned(),
+            markdown_delta: " world".to_owned(),
+        },
+    };
+    let evt5 = DaemonEvent::AgentUpdated {
+        tab_id: agent_tab.tab_id,
+        updated_at_utc: ts(2_300)?,
+        update: AgentUpdate::AssistantDelta {
+            entry_id: "a1".to_owned(),
+            markdown_delta: "!".to_owned(),
+        },
+    };
+    let evt6 = DaemonEvent::AgentUpdated {
+        tab_id: agent_tab.tab_id,
+        updated_at_utc: ts(2_400)?,
+        update: AgentUpdate::TurnFinished,
+    };
+
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(2),
+        event: evt2,
+    })
+    .await?;
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(3),
+        event: evt3,
+    })
+    .await?;
+
+    let h = handle.clone();
+    let m = machine.clone();
+    let tid = agent_tab.tab_id;
+    let fetch_task = tokio::spawn(async move { h.get_agent_tab_state(&m, tid).await });
+
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: req_id,
+        op: RequestOp::GetAgentTabState { tab_id: req_tab },
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected GetAgentTabState request".into());
+    };
+    assert_eq!(req_tab, agent_tab.tab_id);
+
+    // Send seq 4 BEFORE the response, then reply with snapshot reflecting seq 2..=4, then
+    // immediately stream seq 5 and seq 6 AFTER the response on the same wire stream.
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(4),
+        event: evt4,
+    })
+    .await?;
+
+    let snapshot_at_4 = AgentTabSnapshot {
+        tab_id: agent_tab.tab_id,
+        title: "Say hello".to_owned(),
+        status: ActivityStatus::Working,
+        prompt_count: 1,
+        entries: vec![
+            AgentTimelineEntry::UserPrompt {
+                entry_id: "u1".to_owned(),
+                blocks: vec![PromptBlock::Text {
+                    text: "Say hello".to_owned(),
+                }],
+                submitted_at_utc: turn_start_ts.clone(),
+            },
+            AgentTimelineEntry::AssistantMessage {
+                entry_id: "a1".to_owned(),
+                markdown: "Hello world".to_owned(),
+            },
+        ],
+    };
+    conn.send_control(ServerControl::Response {
+        id: req_id,
+        result: Ok(ResponseBody::AgentTabState(snapshot_at_4.clone())),
+    })
+    .await?;
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(5),
+        event: evt5,
+    })
+    .await?;
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(6),
+        event: evt6,
+    })
+    .await?;
+
+    let sequenced_state = tokio::time::timeout(TEST_TIMEOUT, fetch_task).await???;
+    assert_eq!(sequenced_state.snapshot_seq, SeqNo::new(4));
+    assert_eq!(sequenced_state.snapshot, snapshot_at_4);
+
+    // Drain queued updates 2..=6 and prove race-free deduplication:
+    // skip seq <= snapshot_seq (2, 3, 4) and apply strictly seq > snapshot_seq (5, 6).
+    let mut materialized = sequenced_state.snapshot;
+    let mut skipped_seqs = Vec::new();
+    let mut applied_seqs = Vec::new();
+    for _ in 0..5 {
+        let BridgeUpdate::DaemonEventApplied {
+            seq,
+            event: DaemonEvent::AgentUpdated { update, .. },
+            ..
+        } = recv_update_timeout(&mut channels.updates).await?
+        else {
+            return Err("expected DaemonEventApplied(AgentUpdated)".into());
+        };
+        if seq <= sequenced_state.snapshot_seq {
+            skipped_seqs.push(seq);
+        } else {
+            applied_seqs.push(seq);
+            apply_agent_update(&mut materialized, &update)?;
+        }
+    }
+    assert_eq!(skipped_seqs, vec![
+        SeqNo::new(2),
+        SeqNo::new(3),
+        SeqNo::new(4)
+    ]);
+    assert_eq!(applied_seqs, vec![SeqNo::new(5), SeqNo::new(6)]);
+    assert_eq!(materialized.status, ActivityStatus::Done);
+    assert_eq!(materialized.entries, vec![
+        AgentTimelineEntry::UserPrompt {
+            entry_id: "u1".to_owned(),
+            blocks: vec![PromptBlock::Text {
+                text: "Say hello".to_owned(),
+            }],
+            submitted_at_utc: turn_start_ts,
+        },
+        AgentTimelineEntry::AssistantMessage {
+            entry_id: "a1".to_owned(),
+            markdown: "Hello world!".to_owned(),
+        },
+    ]);
+
+    // In-session resync in flight: `snapshot_seq` reflects last applied seq (6) until resync lands.
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(10),
+        event: DaemonEvent::WorkspaceUpserted {
+            workspace: make_workspace(9, "gap-ws")?,
+        },
+    })
+    .await?;
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: resync_id,
+        op: RequestOp::GetSnapshot,
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected automatic resync GetSnapshot".into());
+    };
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::ResyncRequested { .. })
+    })
+    .await?;
+
+    let h = handle.clone();
+    let m = machine.clone();
+    let during_resync = tokio::spawn(async move { h.get_agent_tab_state(&m, tid).await });
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: req_during_id,
+        op: RequestOp::GetAgentTabState { .. },
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected GetAgentTabState during resync".into());
+    };
+    conn.send_control(ServerControl::Response {
+        id: req_during_id,
+        result: Ok(ResponseBody::AgentTabState(materialized.clone())),
+    })
+    .await?;
+    let state_during_resync = tokio::time::timeout(TEST_TIMEOUT, during_resync).await???;
+    assert_eq!(state_during_resync.snapshot_seq, SeqNo::new(6));
+
+    // Complete resync at seq 10 -> re-fetch now stamps `snapshot_seq == 10`.
+    conn.send_control(ServerControl::Response {
+        id: resync_id,
+        result: Ok(ResponseBody::Snapshot {
+            seq: SeqNo::new(10),
+            snapshot: DaemonSnapshot {
+                configured_harnesses: vec![HarnessKind::Agy],
+                workspaces: vec![ws, make_workspace(9, "gap-ws")?],
+                tabs: vec![make_agent_tab(
+                    2,
+                    1,
+                    "Say hello",
+                    ActivityStatus::Done,
+                    1,
+                    10,
+                )?],
+            },
+        }),
+    })
+    .await?;
+    let _ = wait_for_update(
+        &mut channels.updates,
+        |u| matches!(u, BridgeUpdate::SnapshotResynced { seq, .. } if *seq == SeqNo::new(10)),
+    )
+    .await?;
+
+    let h = handle.clone();
+    let m = machine.clone();
+    let after_resync = tokio::spawn(async move { h.get_agent_tab_state(&m, tid).await });
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: req_after_id,
+        op: RequestOp::GetAgentTabState { .. },
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected GetAgentTabState after resync".into());
+    };
+    conn.send_control(ServerControl::Response {
+        id: req_after_id,
+        result: Ok(ResponseBody::AgentTabState(materialized)),
+    })
+    .await?;
+    let state_after_resync = tokio::time::timeout(TEST_TIMEOUT, after_resync).await???;
+    assert_eq!(state_after_resync.snapshot_seq, SeqNo::new(10));
+
+    handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_terminal_purged_on_tab_removed_workspace_removed_resync_and_went_offline()
+-> Result<(), Box<dyn core::error::Error>> {
+    let peer = MockPeer::bind().await?;
+    let machine = MachineName::try_new("box")?;
+    let ws1 = make_workspace(1, "ws1")?;
+    let ws2 = make_workspace(2, "ws2")?;
+    let tab_remove = make_terminal_tab(10, 1)?;
+    let tab_ws_remove = make_terminal_tab(11, 2)?;
+    let tab_resync_gone = make_terminal_tab(12, 1)?;
+    let tab_keep = make_terminal_tab(13, 1)?;
+
+    let initial_snapshot = DaemonSnapshot {
+        configured_harnesses: Vec::new(),
+        workspaces: vec![ws1.clone(), ws2.clone()],
+        tabs: vec![
+            tab_remove.clone(),
+            tab_resync_gone.clone(),
+            tab_keep.clone(),
+        ],
+    };
+
+    let config = BridgeWorkerConfig {
+        terminal_output_channel_capacity: 1,
+        max_pending_terminal_updates_per_machine: 8,
+        max_pending_terminal_bytes_per_machine: 1_024,
+        ..BridgeWorkerConfig::default()
+    };
+    let (handle, mut channels) = spawn_bridge_worker(&[peer.machine_config("box")?], config)?;
+
+    let mut conn = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(1), initial_snapshot)
+        .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::BecameOnline { .. })
+    })
+    .await?;
+
+    // Helper closure-like RPC barrier so we know the actor processed all prior wire frames.
+    async fn sync_barrier(
+        handle: &BridgeHandle,
+        machine: &MachineName,
+        conn: &mut MockPeerConn,
+    ) -> Result<(), Box<dyn core::error::Error>> {
+        let h = handle.clone();
+        let m = machine.clone();
+        let task = tokio::spawn(async move { h.call(&m, RequestOp::ListHarnesses).await });
+        let Some(ClientFrame::Control(ClientControl::Request {
+            id,
+            op: RequestOp::ListHarnesses,
+        })) = conn.recv_frame().await?
+        else {
+            return Err("expected ListHarnesses barrier".into());
+        };
+        conn.send_control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::Harnesses {
+                harnesses: Vec::new(),
+            }),
+        })
+        .await?;
+        let _ = tokio::time::timeout(TEST_TIMEOUT, task).await???;
+        Ok(())
+    }
+
+    for tab in [&tab_remove, &tab_resync_gone, &tab_keep] {
+        attach_terminal_via_mock(&handle, &machine, tab.tab_id, &mut conn).await?;
+    }
+
+    // 1. `TabRemoved` purges `tab_remove`'s 1024-byte pending chunk and resets its byte usage.
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 0,
+        data: vec![b'k'; 64],
+    })
+    .await?;
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_remove.tab_id,
+        stream_offset: 0,
+        data: vec![b'r'; 1_024],
+    })
+    .await?;
+    sync_barrier(&handle, &machine, &mut conn).await?;
+
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(2),
+        event: DaemonEvent::TabRemoved {
+            tab_id: tab_remove.tab_id,
+        },
+    })
+    .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(
+            u,
+            BridgeUpdate::DaemonEventApplied {
+                event: DaemonEvent::TabRemoved { tab_id },
+                ..
+            } if *tab_id == tab_remove.tab_id
+        )
+    })
+    .await?;
+
+    // If `tab_remove`'s 1024 B were not purged from `pending_terminal_usage`, buffering 1024 B on
+    // `tab_keep` while the 1-slot channel is still unread would exceed 1024 B and disconnect!
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 64,
+        data: vec![b'a'; 1_024],
+    })
+    .await?;
+    sync_barrier(&handle, &machine, &mut conn).await?;
+    assert!(handle.snapshot_view().await?.is_machine_online(&machine));
+
+    let c1 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected tab_keep in-channel chunk")?;
+    assert_eq!(c1.tab_id, tab_keep.tab_id);
+    assert_eq!(c1.data, vec![b'k'; 64]);
+    let c2 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected tab_keep pending chunk")?;
+    assert_eq!(c2.tab_id, tab_keep.tab_id);
+    assert_eq!(c2.data, vec![b'a'; 1_024]);
+    assert_eq!(
+        channels.terminal_output.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    // 2. `WorkspaceRemoved` prunes any attached tab absent from snapshot and purges its pending bytes.
+    //    Simulate a `CreateTerminalTab` attachment whose `TabUpserted` has not entered the snapshot
+    //    before `WorkspaceRemoved` removes `ws2`.
+    {
+        let h = handle.clone();
+        let m = machine.clone();
+        let ws2_id = ws2.workspace_id;
+        let create_task =
+            tokio::spawn(async move { h.create_terminal_tab(&m, ws2_id, 80, 24, 0, 0).await });
+        let Some(ClientFrame::Control(ClientControl::Request {
+            id,
+            op: RequestOp::CreateTerminalTab { .. },
+        })) = conn.recv_frame().await?
+        else {
+            return Err("expected CreateTerminalTab for ws2".into());
+        };
+        conn.send_control(ServerControl::Response {
+            id,
+            result: Ok(ResponseBody::Tab(tab_ws_remove.clone())),
+        })
+        .await?;
+        let _ = tokio::time::timeout(TEST_TIMEOUT, create_task).await???;
+    }
+
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 1_088,
+        data: vec![b'k'; 64],
+    })
+    .await?;
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_ws_remove.tab_id,
+        stream_offset: 0,
+        data: vec![b'w'; 1_024],
+    })
+    .await?;
+    sync_barrier(&handle, &machine, &mut conn).await?;
+
+    conn.send_control(ServerControl::Event {
+        seq: SeqNo::new(3),
+        event: DaemonEvent::WorkspaceRemoved {
+            workspace_id: ws2.workspace_id,
+        },
+    })
+    .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(
+            u,
+            BridgeUpdate::DaemonEventApplied {
+                event: DaemonEvent::WorkspaceRemoved { workspace_id },
+                ..
+            } if *workspace_id == ws2.workspace_id
+        )
+    })
+    .await?;
+
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 1_152,
+        data: vec![b'b'; 1_024],
+    })
+    .await?;
+    sync_barrier(&handle, &machine, &mut conn).await?;
+    assert!(handle.snapshot_view().await?.is_machine_online(&machine));
+
+    let c1 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected tab_keep chunk after WorkspaceRemoved")?;
+    assert_eq!(c1.tab_id, tab_keep.tab_id);
+    assert_eq!(c1.data, vec![b'k'; 64]);
+    let c2 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected tab_keep 1024-byte chunk after WorkspaceRemoved")?;
+    assert_eq!(c2.tab_id, tab_keep.tab_id);
+    assert_eq!(c2.data, vec![b'b'; 1_024]);
+    assert_eq!(
+        channels.terminal_output.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    // 3. `SnapshotResynced` purges `tab_resync_gone`'s 1024-byte pending chunk and resets usage.
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 2_176,
+        data: vec![b'k'; 64],
+    })
+    .await?;
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_resync_gone.tab_id,
+        stream_offset: 0,
+        data: vec![b's'; 1_024],
+    })
+    .await?;
+    sync_barrier(&handle, &machine, &mut conn).await?;
+
+    assert!(handle.request_resync(&machine).await?);
+    let Some(ClientFrame::Control(ClientControl::Request {
+        id: resync_id,
+        op: RequestOp::GetSnapshot,
+    })) = conn.recv_frame().await?
+    else {
+        return Err("expected GetSnapshot resync".into());
+    };
+    let pruned_snapshot = DaemonSnapshot {
+        configured_harnesses: Vec::new(),
+        workspaces: vec![ws1],
+        tabs: vec![tab_keep.clone()],
+    };
+    conn.send_control(ServerControl::Response {
+        id: resync_id,
+        result: Ok(ResponseBody::Snapshot {
+            seq: SeqNo::new(4),
+            snapshot: pruned_snapshot.clone(),
+        }),
+    })
+    .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::SnapshotResynced { .. })
+    })
+    .await?;
+
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 2_240,
+        data: vec![b'c'; 1_024],
+    })
+    .await?;
+    sync_barrier(&handle, &machine, &mut conn).await?;
+    assert!(handle.snapshot_view().await?.is_machine_online(&machine));
+
+    let c1 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected tab_keep chunk after SnapshotResynced")?;
+    assert_eq!(c1.tab_id, tab_keep.tab_id);
+    assert_eq!(c1.data, vec![b'k'; 64]);
+    let c2 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected tab_keep 1024-byte chunk after SnapshotResynced")?;
+    assert_eq!(c2.tab_id, tab_keep.tab_id);
+    assert_eq!(c2.data, vec![b'c'; 1_024]);
+    assert_eq!(
+        channels.terminal_output.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    // 4. `WentOffline` purges queued pending chunks and resets `pending_terminal_usage` for reconnect.
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 3_264,
+        data: vec![b'o'; 64],
+    })
+    .await?;
+    conn.send_frame(&ServerFrame::TerminalOutput {
+        tab_id: tab_keep.tab_id,
+        stream_offset: 3_328,
+        data: vec![b'p'; 1_024],
+    })
+    .await?;
+    sync_barrier(&handle, &machine, &mut conn).await?;
+
+    drop(conn);
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::WentOffline { .. })
+    })
+    .await?;
+
+    // Only the 64-byte chunk already in the channel remains; the 1024-byte pending chunk was purged.
+    let stale_in_channel = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected pre-disconnect in-channel chunk")?;
+    assert_eq!(stale_in_channel.data, vec![b'o'; 64]);
+    assert_eq!(
+        channels.terminal_output.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    // Reconnect after 500 ms backoff and verify full 1024-byte pending budget is available again.
+    let mut conn2 = peer
+        .accept_and_handshake("srv", "boot-1", SeqNo::new(4), pruned_snapshot)
+        .await?;
+    let _ = wait_for_update(&mut channels.updates, |u| {
+        matches!(u, BridgeUpdate::BecameOnline { .. })
+    })
+    .await?;
+
+    let reattached = {
+        let h = handle.clone();
+        let m = machine.clone();
+        let tid = tab_keep.tab_id;
+        let t = tokio::spawn(async move { h.attach_terminal_tab(&m, tid).await });
+        let Some(ClientFrame::Control(ClientControl::Request {
+            id,
+            op: RequestOp::AttachTerminalTab { .. },
+        })) = conn2.recv_frame().await?
+        else {
+            return Err("expected AttachTerminalTab after reconnect".into());
+        };
+        conn2
+            .send_control(ServerControl::Response {
+                id,
+                result: Ok(ResponseBody::TerminalAttached { ring_offset: 0 }),
+            })
+            .await?;
+        tokio::time::timeout(TEST_TIMEOUT, t).await???
+    };
+
+    conn2
+        .send_frame(&ServerFrame::TerminalOutput {
+            tab_id: tab_keep.tab_id,
+            stream_offset: 0,
+            data: vec![b'n'; 64],
+        })
+        .await?;
+    conn2
+        .send_frame(&ServerFrame::TerminalOutput {
+            tab_id: tab_keep.tab_id,
+            stream_offset: 64,
+            data: vec![b'z'; 1_024],
+        })
+        .await?;
+    sync_barrier(&handle, &machine, &mut conn2).await?;
+    assert!(handle.snapshot_view().await?.is_machine_online(&machine));
+
+    let c1 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected fresh chunk 1 after reconnect")?;
+    assert_eq!(c1.attachment_generation, reattached.generation);
+    assert_eq!(c1.data, vec![b'n'; 64]);
+    let c2 = tokio::time::timeout(TEST_TIMEOUT, channels.terminal_output.recv())
+        .await?
+        .ok_or("expected fresh chunk 2 after reconnect")?;
+    assert_eq!(c2.attachment_generation, reattached.generation);
+    assert_eq!(c2.data, vec![b'z'; 1_024]);
 
     handle.shutdown().await;
     Ok(())

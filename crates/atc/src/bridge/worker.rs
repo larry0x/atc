@@ -19,10 +19,10 @@ use {
         config::{MachineConfig, MachineEndpoint},
     },
     atc_protocol::{
-        ActivityStatus, AgentListItem, AgentsSortOrder, BootId, DaemonEvent, DaemonSnapshot,
-        MachineName, RequestId, RequestOp, ResponseBody, RpcError, SeqNo, SequencedSnapshot,
-        SpacesSortOrder, TabDetails, TabId, WorkspaceId, WorkspaceListItem, sort_agents,
-        sort_workspaces,
+        ActivityStatus, AgentListItem, AgentTabSnapshot, AgentsSortOrder, BootId, DaemonEvent,
+        DaemonSnapshot, MachineName, RequestId, RequestOp, ResponseBody, RpcError, SeqNo,
+        SequencedSnapshot, SpacesSortOrder, TabDetails, TabId, TabRecord, WorkspaceId,
+        WorkspaceListItem, sort_agents, sort_workspaces,
     },
     core::{fmt, time::Duration},
     std::{collections::BTreeMap, sync::Arc, time::Instant},
@@ -173,12 +173,39 @@ impl fmt::Display for TerminalAttachmentGeneration {
     }
 }
 
+/// Result of [`BridgeHandle::create_terminal_tab`], pairing the created [`TabRecord`] with the
+/// freshly allocated client-side [`TerminalAttachmentGeneration`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedTerminalTab {
+    pub tab: TabRecord,
+    pub generation: TerminalAttachmentGeneration,
+}
+
 /// Result of [`BridgeHandle::attach_terminal_tab`], pairing the daemon's `ring_offset` with the
 /// freshly allocated client-side [`TerminalAttachmentGeneration`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalAttachment {
     pub ring_offset: u64,
     pub generation: TerminalAttachmentGeneration,
+}
+
+/// Result of [`BridgeHandle::get_agent_tab_state`], pairing the wire-ordered machine snapshot
+/// sequence number (`snapshot_seq`) observed when `GetAgentTabState` arrived with the buffered
+/// [`AgentTabSnapshot`].
+///
+/// Because the bridge worker processes `ServerControl::Event` and `ServerControl::Response` in
+/// strict wire order, any `BridgeUpdate::DaemonEventApplied` for this machine with
+/// `seq <= snapshot_seq` was already processed before this response arrived, whereas events with
+/// `seq > snapshot_seq` arrived strictly afterward.
+///
+/// When an in-session resynchronization (`MachinePhase::Online { resync_request_id: Some(_), .. }`)
+/// is in flight, `snapshot_seq` reflects the last applied sequence number prior to the resync;
+/// callers should re-fetch upon receiving [`BridgeUpdate::SnapshotResynced`] or
+/// [`BridgeUpdate::BecameOnline`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequencedAgentTabState {
+    pub snapshot_seq: SeqNo,
+    pub snapshot: AgentTabSnapshot,
 }
 
 /// Typed failure returned by [`BridgeHandle`] asynchronous operations.
@@ -576,6 +603,35 @@ impl BridgeHandle {
         reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
     }
 
+    /// Creates a new Terminal tab on `machine` and atomically returns both its [`TabRecord`] and
+    /// the newly assigned [`TerminalAttachmentGeneration`].
+    ///
+    /// Because `atcd` automatically attaches the requesting client stream on `CreateTerminalTab`,
+    /// this method pairs the returned tab with the generation that will tag incoming
+    /// [`TerminalOutputChunk`] frames and authorize [`BridgeHandle::record_terminal_consumed`].
+    pub async fn create_terminal_tab(
+        &self,
+        machine: &MachineName,
+        workspace_id: WorkspaceId,
+        cols: u16,
+        rows: u16,
+        pixel_w: u16,
+        pixel_h: u16,
+    ) -> Result<CreatedTerminalTab, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::CreateTerminalTab {
+            machine: machine.clone(),
+            workspace_id,
+            cols,
+            rows,
+            pixel_w,
+            pixel_h,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
+    }
+
     /// Attaches to an existing Terminal tab and atomically returns both `ring_offset` and the
     /// newly assigned [`TerminalAttachmentGeneration`].
     pub async fn attach_terminal_tab(
@@ -585,6 +641,29 @@ impl BridgeHandle {
     ) -> Result<TerminalAttachment, BridgeCallError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_command(WorkerCommand::AttachTerminalTab {
+            machine: machine.clone(),
+            tab_id,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| BridgeCallError::WorkerStopped)?
+    }
+
+    /// Fetches the buffered [`AgentTabSnapshot`] for `tab_id` on `machine` stamped with the exact
+    /// wire-ordered machine `SeqNo` observed by the worker actor when the response arrived.
+    ///
+    /// Consumers can deduplicate queued [`BridgeUpdate::DaemonEventApplied`] events by ignoring
+    /// updates with `seq <= snapshot_seq` and applying updates with `seq > snapshot_seq`. If an
+    /// in-session resynchronization is in flight when the response arrives, `snapshot_seq`
+    /// reflects the last applied sequence number prior to the resync, and callers should re-fetch
+    /// on [`BridgeUpdate::SnapshotResynced`] or [`BridgeUpdate::BecameOnline`].
+    pub async fn get_agent_tab_state(
+        &self,
+        machine: &MachineName,
+        tab_id: TabId,
+    ) -> Result<SequencedAgentTabState, BridgeCallError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(WorkerCommand::GetAgentTabState {
             machine: machine.clone(),
             tab_id,
             reply: reply_tx,

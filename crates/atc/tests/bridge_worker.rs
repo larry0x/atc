@@ -514,24 +514,19 @@ async fn live_daemon_event_streaming_and_workspace_watcher_updates()
     // 3. Live compiled-`atcd` PTY CreateTerminalTab + shell command execution + CloseTerminalTab
     //    (runs whenever the workspace `atcd` binary is present, including `cargo test` / `just ci`).
     if compiled_atcd.is_some() {
-        let ResponseBody::Tab(tab) = handle
-            .call(&machine, RequestOp::CreateTerminalTab {
-                workspace_id: ws.workspace_id,
-                cols: 80,
-                rows: 24,
-                pixel_w: 0,
-                pixel_h: 0,
-            })
-            .await?
-        else {
-            return Err("expected Tab response".into());
-        };
+        let created = handle
+            .create_terminal_tab(&machine, ws.workspace_id, 80, 24, 0, 0)
+            .await?;
+        let tab = created.tab;
+        let attachment_gen = created.generation;
         holder_guard.track(tab.tab_id);
-        let attachment_gen = handle
-            .snapshot_view()
-            .await?
-            .terminal_attachment_generation(&machine, tab.tab_id)
-            .ok_or("expected terminal attachment generation after CreateTerminalTab")?;
+        assert_eq!(
+            handle
+                .snapshot_view()
+                .await?
+                .terminal_attachment_generation(&machine, tab.tab_id),
+            Some(attachment_gen)
+        );
         let _ = wait_for_update(&mut channels.updates, |u| {
             matches!(
                 u,
