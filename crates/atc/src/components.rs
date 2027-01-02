@@ -55,9 +55,11 @@ use gpui::{App, ClickEvent, Hsla, MouseDownEvent, Styled, Svg, Window, svg};
 pub use {
     agent::{
         CHAT_COMPOSER_PLACEHOLDER, ChatComposer, ChatComposerStyle, ChatComposerTurnState,
-        ComposerLineView, ToolCallRow, ToolCallRowVisual, format_line_count_label,
-        resolve_chat_composer_style, resolve_chat_composer_turn_state, resolve_tool_call_visual,
-        split_composer_lines_for_render, split_tool_call_title, split_tool_output_lines,
+        ComposerHitMap, ComposerLineHit, ComposerLineRect, ComposerLineView, ToolCallRow,
+        ToolCallRowVisual, format_line_count_label, hit_test_composer_line,
+        resolve_chat_composer_style, resolve_chat_composer_turn_state,
+        resolve_composer_byte_offset, resolve_tool_call_visual, split_composer_lines_for_render,
+        split_tool_call_title, split_tool_output_lines,
     },
     badge::{
         ActivityStatusIndicator, ActivityStatusVisual, CodeTag, CodeTagStyle, CodeTagTone, Pill,

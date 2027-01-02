@@ -13,11 +13,12 @@ use {
         app::{AppState, AppUpdateEffects, OverlayState, TabKey, WorkspaceKey},
         bridge::{BridgeCallError, BridgeChannels, BridgeHandle, BridgeUpdate},
         components::{
-            AgentRow, Banner, BannerKind, ColorToken, DROPDOWN_OVERLAY_PRIORITY, DirectoryMode,
-            FontRole, IconButton, LayoutMetric, ModeToggler, SidebarTopBar, SortButton, Space,
-            SplitMode, Stroke, Tab, TabKind, TabStripOverflowFade, Theme, TypeScale, TypeWeight,
-            WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
-            clamp_popover_origin, client_window_resize_handles, handle_titlebar_mouse_down,
+            AgentRow, Banner, BannerKind, ColorToken, ComposerHitMap, DROPDOWN_OVERLAY_PRIORITY,
+            DirectoryMode, FontRole, IconButton, LayoutMetric, ModeToggler, SidebarTopBar,
+            SortButton, Space, SplitMode, Stroke, Tab, TabKind, TabStripOverflowFade, Theme,
+            TypeScale, TypeWeight, WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow,
+            WorkspaceRowState, clamp_popover_origin, client_window_resize_handles,
+            handle_titlebar_mouse_down,
         },
         config::MachineConfig,
         terminal::{
@@ -214,6 +215,8 @@ pub struct AtcWindow {
     agent_text_blocks: Rc<RefCell<Vec<RenderedTextBlock>>>,
     agent_selection: Option<AgentTextSelection>,
     agent_selecting: bool,
+    composer_hit_map: ComposerHitMap,
+    composer_selecting: Option<TabKey>,
     _bridge_updates_task: Task<()>,
     _terminal_output_task: Task<()>,
 }
@@ -417,6 +420,8 @@ impl AtcWindow {
             agent_text_blocks: Rc::new(RefCell::new(Vec::new())),
             agent_selection: None,
             agent_selecting: false,
+            composer_hit_map: ComposerHitMap::new(),
+            composer_selecting: None,
             _bridge_updates_task: bridge_updates_task,
             _terminal_output_task: terminal_output_task,
         }

@@ -692,6 +692,8 @@ impl AtcWindow {
             self.agent_selection = None;
             self.agent_selecting = false;
             self.agent_text_blocks.borrow_mut().clear();
+            self.composer_selecting = None;
+            self.composer_hit_map.clear();
             self.agent_timeline_scroll = gpui::ScrollHandle::new();
             if let Some(tab_key) = active_agent
                 && self.agents.sticky_bottom(&tab_key)
@@ -956,6 +958,8 @@ impl AtcWindow {
             return;
         }
 
+        self.composer_selecting = None;
+
         let outcome = self.agents.composer_draft_mut(tab_key).apply_keystroke(
             key,
             key_char,
@@ -1127,6 +1131,78 @@ impl AtcWindow {
                 Some((block.block_id.clone(), block.text.len()))
             },
         }
+    }
+
+    fn begin_composer_selection(
+        &mut self,
+        tab_key: &TabKey,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.overlay().is_none() {
+            window.focus(&self.composer_focus, cx);
+        }
+        self.agent_selection = None;
+        self.agent_selecting = false;
+
+        if self.agents.submitting_prompt(tab_key) {
+            cx.notify();
+            return;
+        }
+
+        if let Some(byte_offset) = self.composer_hit_map.hit_test(event.position) {
+            let _ = self
+                .agents
+                .composer_draft_mut(tab_key)
+                .set_cursor_byte(byte_offset, event.modifiers.shift);
+        }
+        self.composer_selecting = Some(tab_key.clone());
+        cx.notify();
+    }
+
+    fn update_composer_selection(
+        &mut self,
+        tab_key: &TabKey,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_selecting.as_ref() != Some(tab_key) {
+            return;
+        }
+        if self.agents.submitting_prompt(tab_key) {
+            self.composer_selecting = None;
+            return;
+        }
+        if let Some(byte_offset) = self.composer_hit_map.hit_test(position)
+            && self
+                .agents
+                .composer_draft_mut(tab_key)
+                .set_cursor_byte(byte_offset, true)
+        {
+            cx.notify();
+        }
+    }
+
+    fn finish_composer_selection(
+        &mut self,
+        tab_key: &TabKey,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_selecting.as_ref() != Some(tab_key) {
+            return;
+        }
+        self.composer_selecting = None;
+        if !self.agents.submitting_prompt(tab_key)
+            && let Some(byte_offset) = self.composer_hit_map.hit_test(position)
+        {
+            let _ = self
+                .agents
+                .composer_draft_mut(tab_key)
+                .set_cursor_byte(byte_offset, true);
+        }
+        cx.notify();
     }
 
     fn begin_agent_text_selection(
@@ -2504,6 +2580,7 @@ impl AtcWindow {
             || (effective_status != ActivityStatus::Working
                 && self.agents.submitting_prompt(&tab_key));
 
+        let key_for_text_down = tab_key.clone();
         let key_for_send = tab_key.clone();
         let key_for_cancel = tab_key.clone();
         let key_for_keys = tab_key.clone();
@@ -2517,6 +2594,12 @@ impl AtcWindow {
         .focused(composer_focused)
         .action_disabled(action_disabled)
         .focus_handle(&self.composer_focus)
+        .hit_map(&self.composer_hit_map)
+        .on_text_mouse_down(
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.begin_composer_selection(&key_for_text_down, event, window, cx);
+            }),
+        )
         .on_send(cx.listener(move |this, _event, _window, cx| {
             this.submit_agent_prompt(&key_for_send, cx);
         }))
@@ -2554,6 +2637,7 @@ impl AtcWindow {
                     if this.state.overlay().is_none() {
                         window.focus(&this.focus_handle, cx);
                     }
+                    this.composer_selecting = None;
                     if this.agent_selection.take().is_some() {
                         this.agent_selecting = false;
                         cx.notify();
@@ -2562,19 +2646,31 @@ impl AtcWindow {
             )
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
-                    this.update_agent_text_selection(&key_for_move, event.position, cx);
+                    if this.composer_selecting.is_some() {
+                        this.update_composer_selection(&key_for_move, event.position, cx);
+                    } else {
+                        this.update_agent_text_selection(&key_for_move, event.position, cx);
+                    }
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, _window, cx| {
-                    this.finish_agent_text_selection(&key_for_up, event.position, cx);
+                    if this.composer_selecting.is_some() {
+                        this.finish_composer_selection(&key_for_up, event.position, cx);
+                    } else {
+                        this.finish_agent_text_selection(&key_for_up, event.position, cx);
+                    }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, _window, cx| {
-                    this.finish_agent_text_selection(&key_for_up_out, event.position, cx);
+                    if this.composer_selecting.is_some() {
+                        this.finish_composer_selection(&key_for_up_out, event.position, cx);
+                    } else {
+                        this.finish_agent_text_selection(&key_for_up_out, event.position, cx);
+                    }
                 }),
             )
             .child(timeline_body)

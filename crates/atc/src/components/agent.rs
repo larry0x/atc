@@ -19,9 +19,13 @@ use {
     core::ops::Range,
     gpui::{
         AnyElement, App, Bounds, ClickEvent, ElementId, FocusHandle, InteractiveElement,
-        IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, SharedString,
-        StatefulInteractiveElement, Styled, StyledText, TextRun, Window, canvas, div, fill, point,
-        size,
+        IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+        RenderOnce, SharedString, StatefulInteractiveElement, Styled, StyledText, TextLayout,
+        TextRun, Window, canvas, div, fill, point, size,
+    },
+    std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
     },
 };
 
@@ -31,6 +35,188 @@ pub const CHAT_COMPOSER_PLACEHOLDER: &str =
 
 /// Boxed key-down event handler attached to an interactive [`ChatComposer`].
 type KeyDownHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
+
+/// Boxed mouse-down event handler invoked when the user clicks inside [`ChatComposer`]'s text area.
+type TextMouseDownHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+
+/// Pure vertical geometry for one prepainted composer line used by [`hit_test_composer_line`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComposerLineRect {
+    pub index: usize,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// Target line resolution returned by [`hit_test_composer_line`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerLineHit {
+    /// Pointer is strictly above the first line; clamp to byte `0`.
+    BeforeFirst,
+    /// Pointer maps to rendered line `index`.
+    Inside(usize),
+    /// Pointer is strictly below the last line; clamp to the end of the draft.
+    AfterLast,
+}
+
+/// Resolves which composer line (or top/bottom clamp) a pointer `y` coordinate targets across
+/// prepainted [`ComposerLineRect`] entries.
+pub fn hit_test_composer_line(y: f32, rects: &[ComposerLineRect]) -> Option<ComposerLineHit> {
+    if rects.is_empty() || !y.is_finite() {
+        return None;
+    }
+
+    for rect in rects {
+        if y >= rect.top && y <= rect.bottom {
+            return Some(ComposerLineHit::Inside(rect.index));
+        }
+    }
+
+    let mut above: Option<(f32, usize)> = None;
+    let mut below: Option<(f32, usize)> = None;
+    for rect in rects {
+        if rect.bottom < y {
+            let dist = y - rect.bottom;
+            if above.is_none_or(|(best, _)| dist <= best) {
+                above = Some((dist, rect.index));
+            }
+        } else if rect.top > y {
+            let dist = rect.top - y;
+            if below.is_none_or(|(best, _)| dist < best) {
+                below = Some((dist, rect.index));
+            }
+        }
+    }
+
+    match (above, below) {
+        (None, Some(_)) => Some(ComposerLineHit::BeforeFirst),
+        (Some(_), None) => Some(ComposerLineHit::AfterLast),
+        (Some((dist_above, above_idx)), Some((dist_below, below_idx))) => {
+            if dist_above <= dist_below {
+                Some(ComposerLineHit::Inside(above_idx))
+            } else {
+                Some(ComposerLineHit::Inside(below_idx))
+            }
+        },
+        (None, None) => None,
+    }
+}
+
+/// Maps a [`ComposerLineHit`] plus optional line-local byte offset into a clamped draft-wide
+/// UTF-8 byte offset.
+pub fn resolve_composer_byte_offset(
+    hit: ComposerLineHit,
+    line_start_byte: usize,
+    line_text: &str,
+    local_byte: usize,
+    total_len: usize,
+) -> usize {
+    match hit {
+        ComposerLineHit::BeforeFirst => 0,
+        ComposerLineHit::AfterLast => total_len,
+        ComposerLineHit::Inside(_) => {
+            let clamped_local = clamp_cursor_to_char_boundary(line_text, local_byte);
+            line_start_byte.saturating_add(clamped_local).min(total_len)
+        },
+    }
+}
+
+struct ComposerLineHitEntry {
+    line_start_byte: usize,
+    line_text: String,
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    layout: Option<TextLayout>,
+}
+
+#[derive(Default)]
+struct ComposerHitMapInner {
+    total_len: usize,
+    lines: Vec<ComposerLineHitEntry>,
+}
+
+/// Cloneable per-frame hit-test handle populated by [`ChatComposer`] during render and prepaint
+/// so mouse clicks and drags map cleanly to UTF-8 byte offsets in [`MultiLineTextState`].
+#[derive(Clone, Default)]
+pub struct ComposerHitMap {
+    inner: Rc<RefCell<ComposerHitMapInner>>,
+}
+
+impl ComposerHitMap {
+    /// Creates an empty [`ComposerHitMap`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all recorded line layouts and resets total draft length to `0`.
+    pub fn clear(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.total_len = 0;
+        inner.lines.clear();
+    }
+
+    fn reset(&self, total_len: usize) {
+        let mut inner = self.inner.borrow_mut();
+        inner.total_len = total_len;
+        inner.lines.clear();
+    }
+
+    fn push_line(
+        &self,
+        line_start_byte: usize,
+        line_text: String,
+        bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        layout: Option<TextLayout>,
+    ) {
+        self.inner.borrow_mut().lines.push(ComposerLineHitEntry {
+            line_start_byte,
+            line_text,
+            bounds,
+            layout,
+        });
+    }
+
+    /// Maps window-space pointer coordinates `position` to a valid UTF-8 byte offset within the
+    /// rendered [`MultiLineTextState`], guarding all [`TextLayout::index_for_position`] lookups
+    /// behind prepainted bounds.
+    pub fn hit_test(&self, position: Point<Pixels>) -> Option<usize> {
+        let inner = self.inner.borrow();
+        if inner.total_len == 0 {
+            return Some(0);
+        }
+
+        let mut rects = Vec::with_capacity(inner.lines.len());
+        for (index, entry) in inner.lines.iter().enumerate() {
+            if let Some(bounds) = entry.bounds.get() {
+                rects.push(ComposerLineRect {
+                    index,
+                    top: f32::from(bounds.top()),
+                    bottom: f32::from(bounds.bottom()),
+                });
+            }
+        }
+
+        let hit = hit_test_composer_line(f32::from(position.y), &rects)?;
+        match hit {
+            ComposerLineHit::BeforeFirst => Some(0),
+            ComposerLineHit::AfterLast => Some(inner.total_len),
+            ComposerLineHit::Inside(idx) => {
+                let entry = inner.lines.get(idx)?;
+                let local_byte = match entry.layout.as_ref() {
+                    Some(layout) => match layout.index_for_position(position) {
+                        Ok(i) | Err(i) => i,
+                    },
+                    None => 0,
+                };
+                Some(resolve_composer_byte_offset(
+                    hit,
+                    entry.line_start_byte,
+                    &entry.line_text,
+                    local_byte,
+                    inner.total_len,
+                ))
+            },
+        }
+    }
+}
 
 /// Semantic turn and draft state governing [`ChatComposer`]'s border and action button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -242,6 +428,8 @@ pub struct ChatComposer {
     focused: bool,
     action_disabled: bool,
     focus_handle: Option<FocusHandle>,
+    hit_map: Option<ComposerHitMap>,
+    on_text_mouse_down: Option<TextMouseDownHandler>,
     on_send: Option<ClickHandler>,
     on_cancel: Option<ClickHandler>,
     on_key_down: Option<KeyDownHandler>,
@@ -263,6 +451,8 @@ impl ChatComposer {
             focused: false,
             action_disabled: false,
             focus_handle: None,
+            hit_map: None,
+            on_text_mouse_down: None,
             on_send: None,
             on_cancel: None,
             on_key_down: None,
@@ -285,6 +475,23 @@ impl ChatComposer {
     /// Attaches a GPUI [`FocusHandle`] so clicking the composer focuses it and delivers key events.
     pub fn focus_handle(mut self, handle: &FocusHandle) -> Self {
         self.focus_handle = Some(handle.clone());
+        self
+    }
+
+    /// Attaches a [`ComposerHitMap`] populated with every rendered line's bounds and text layout
+    /// so clicks and drags inside the text area resolve accurately to draft byte offsets.
+    pub fn hit_map(mut self, map: &ComposerHitMap) -> Self {
+        self.hit_map = Some(map.clone());
+        self
+    }
+
+    /// Registers a mouse-down handler invoked on left-clicks inside the composer text area
+    /// (excluding the bottom controls row and Send/Stop button).
+    pub fn on_text_mouse_down(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_text_mouse_down = Some(Box::new(handler));
         self
     }
 
@@ -321,6 +528,10 @@ impl RenderOnce for ChatComposer {
         let theme = active_theme(cx);
         let turn_state = resolve_chat_composer_turn_state(self.status, self.draft.is_blank());
         let style = resolve_chat_composer_style(turn_state, self.focused, self.action_disabled);
+
+        if let Some(hit_map) = &self.hit_map {
+            hit_map.reset(self.draft.text().len());
+        }
 
         let text_area_id = SharedString::from(format!("{}-text-area", self.id));
         let action_btn_id = SharedString::from(format!("{}-action", self.id));
@@ -374,6 +585,7 @@ impl RenderOnce for ChatComposer {
             for line in lines {
                 if line.text.is_empty() {
                     let mut empty_row = div()
+                        .relative()
                         .w_full()
                         .h(line_height)
                         .flex()
@@ -398,6 +610,20 @@ impl RenderOnce for ChatComposer {
                                 .bg(selection_color),
                         );
                     }
+                    if let Some(hit_map) = &self.hit_map {
+                        let bounds_cell = Rc::new(Cell::new(None));
+                        let bounds_for_prepaint = bounds_cell.clone();
+                        hit_map.push_line(line.line_start_byte, String::new(), bounds_cell, None);
+                        let bounds_tracker = canvas(
+                            move |bounds, _window, _cx| {
+                                bounds_for_prepaint.set(Some(bounds));
+                            },
+                            |_bounds, (), _window, _cx| {},
+                        )
+                        .absolute()
+                        .inset(Space::Zero.px());
+                        empty_row = empty_row.child(bounds_tracker);
+                    }
                     text_area = text_area.child(empty_row);
                 } else {
                     let runs = build_composer_line_runs(line.text, line.selection_range, &theme);
@@ -411,13 +637,29 @@ impl RenderOnce for ChatComposer {
                         .text_color(theme.color(ColorToken::Ink))
                         .child(styled);
 
-                    if style.show_caret
-                        && let Some(cursor_byte) = line.cursor_byte
-                    {
-                        let caret_overlay = canvas(
-                            |_bounds, _window, _cx| {},
+                    let bounds_cell = self.hit_map.as_ref().map(|hit_map| {
+                        let cell = Rc::new(Cell::new(None));
+                        hit_map.push_line(
+                            line.line_start_byte,
+                            line.text.to_owned(),
+                            cell.clone(),
+                            Some(layout.clone()),
+                        );
+                        cell
+                    });
+                    let caret_opt = style.show_caret.then_some(line.cursor_byte).flatten();
+
+                    if bounds_cell.is_some() || caret_opt.is_some() {
+                        let line_overlay = canvas(
+                            move |bounds, _window, _cx| {
+                                if let Some(cell) = &bounds_cell {
+                                    cell.set(Some(bounds));
+                                }
+                            },
                             move |bounds, (), window, _cx| {
-                                if let Some(pos) = layout.position_for_index(cursor_byte) {
+                                if let Some(cursor_byte) = caret_opt
+                                    && let Some(pos) = layout.position_for_index(cursor_byte)
+                                {
                                     let max_x = (bounds.origin.x + bounds.size.width
                                         - LayoutMetric::CaretW.px())
                                     .max(bounds.origin.x);
@@ -432,12 +674,26 @@ impl RenderOnce for ChatComposer {
                         )
                         .absolute()
                         .inset(Space::Zero.px());
-                        line_box = line_box.child(caret_overlay);
+                        line_box = line_box.child(line_overlay);
                     }
 
                     text_area = text_area.child(line_box);
                 }
             }
+        }
+
+        if self.on_text_mouse_down.is_some() || self.focus_handle.is_some() {
+            let focus_for_text = self.focus_handle.clone();
+            let text_mouse_down = self.on_text_mouse_down;
+            text_area = text_area.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                if let Some(handle) = &focus_for_text {
+                    window.focus(handle, cx);
+                }
+                if let Some(handler) = &text_mouse_down {
+                    handler(event, window, cx);
+                }
+                cx.stop_propagation();
+            });
         }
 
         let action_icon = render_icon_sized(
@@ -1108,5 +1364,91 @@ mod tests {
         assert_eq!(format_line_count_label(0), "0 lines");
         assert_eq!(format_line_count_label(1), "1 line");
         assert_eq!(format_line_count_label(42), "42 lines");
+    }
+
+    #[test]
+    fn composer_line_hit_test_and_byte_offset_mapping_handle_multiline_empty_and_utf8() {
+        let rects = vec![
+            ComposerLineRect {
+                index: 0,
+                top: 100.0,
+                bottom: 120.0,
+            },
+            ComposerLineRect {
+                index: 1,
+                top: 120.0,
+                bottom: 140.0,
+            },
+            ComposerLineRect {
+                index: 2,
+                top: 144.0,
+                bottom: 164.0,
+            },
+        ];
+
+        assert_eq!(hit_test_composer_line(110.0, &[]), None);
+        assert_eq!(hit_test_composer_line(f32::NAN, &rects), None);
+
+        // Above first line -> BeforeFirst (byte 0).
+        assert_eq!(
+            hit_test_composer_line(80.0, &rects),
+            Some(ComposerLineHit::BeforeFirst)
+        );
+        // Inside each line.
+        assert_eq!(
+            hit_test_composer_line(110.0, &rects),
+            Some(ComposerLineHit::Inside(0))
+        );
+        assert_eq!(
+            hit_test_composer_line(130.0, &rects),
+            Some(ComposerLineHit::Inside(1))
+        );
+        // Inside small inter-line gap picks closer line.
+        assert_eq!(
+            hit_test_composer_line(141.0, &rects),
+            Some(ComposerLineHit::Inside(1))
+        );
+        assert_eq!(
+            hit_test_composer_line(143.0, &rects),
+            Some(ComposerLineHit::Inside(2))
+        );
+        // Below last line -> AfterLast (end of draft).
+        assert_eq!(
+            hit_test_composer_line(200.0, &rects),
+            Some(ComposerLineHit::AfterLast)
+        );
+
+        // Draft: "🦀 hi\n\n日本語" (bytes: line 0 = 0..7, empty line 1 = 8..8, line 2 = 9..18, total 18).
+        let total_len = "🦀 hi\n\n日本語".len();
+        assert_eq!(
+            resolve_composer_byte_offset(ComposerLineHit::BeforeFirst, 0, "🦀 hi", 5, total_len),
+            0
+        );
+        assert_eq!(
+            resolve_composer_byte_offset(ComposerLineHit::AfterLast, 9, "日本語", 0, total_len),
+            total_len
+        );
+        // Interior byte inside 4-byte emoji on line 0 clamps safely to 0.
+        assert_eq!(
+            resolve_composer_byte_offset(ComposerLineHit::Inside(0), 0, "🦀 hi", 2, total_len),
+            0
+        );
+        // Empty middle line resolves to its start byte offset (8).
+        assert_eq!(
+            resolve_composer_byte_offset(ComposerLineHit::Inside(1), 8, "", 0, total_len),
+            8
+        );
+        // Interior byte 5 inside '本' (bytes 3..6 of "日本語") clamps to 3 -> 9 + 3 = 12.
+        assert_eq!(
+            resolve_composer_byte_offset(ComposerLineHit::Inside(2), 9, "日本語", 5, total_len),
+            12
+        );
+
+        // Empty hit map returns Some(0) cleanly without panicking.
+        let map = ComposerHitMap::new();
+        assert_eq!(
+            map.hit_test(point(Space::Zero.px(), Space::Zero.px())),
+            Some(0)
+        );
     }
 }
