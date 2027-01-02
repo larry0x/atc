@@ -216,6 +216,8 @@ pub enum LayoutMetric {
     ModeTogglerW,
     /// `380px` (`UI/InputField`, `UI/SelectTrigger`, `UI/HostOptionRow`, `UI/PathSuggestionRow`) — standard form control and dropdown width.
     DropdownW,
+    /// `224px` (`8 * ControlH`) — maximum scrollable viewport height for floating dropdown lists (`8` visible `28px` rows).
+    DropdownMaxH,
     /// `276px` (`UI/WorkspaceContextMenu`) — workspace context menu width.
     ContextMenuW,
     /// `360px` (`UI/RadioCard`) — standard radio card width inside modals.
@@ -272,7 +274,7 @@ pub enum LayoutMetric {
 
 impl LayoutMetric {
     /// All sealed layout metrics.
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::HeaderH,
         Self::SidebarW,
         Self::FileTreeW,
@@ -294,6 +296,7 @@ impl LayoutMetric {
         Self::CodeTagH,
         Self::ModeTogglerW,
         Self::DropdownW,
+        Self::DropdownMaxH,
         Self::ContextMenuW,
         Self::RadioCardW,
         Self::ConfirmModalW,
@@ -346,6 +349,7 @@ impl LayoutMetric {
             Self::CodeTagH => 18,
             Self::ModeTogglerW => 224,
             Self::DropdownW => 380,
+            Self::DropdownMaxH => 224,
             Self::ContextMenuW => 276,
             Self::RadioCardW => 360,
             Self::ConfirmModalW => 380,
@@ -505,7 +509,7 @@ mod tests {
             assert!(pair[0].px() < pair[1].px());
         }
 
-        assert_eq!(LayoutMetric::ALL.len(), 47);
+        assert_eq!(LayoutMetric::ALL.len(), 48);
         assert_eq!(LayoutMetric::HeaderH.pixels_u16(), 36);
         assert_eq!(LayoutMetric::SidebarW.pixels_u16(), 220);
         assert_eq!(LayoutMetric::FileTreeW.pixels_u16(), 240);
@@ -527,6 +531,11 @@ mod tests {
         assert_eq!(LayoutMetric::CodeTagH.pixels_u16(), 18);
         assert_eq!(LayoutMetric::ModeTogglerW.pixels_u16(), 224);
         assert_eq!(LayoutMetric::DropdownW.pixels_u16(), 380);
+        assert_eq!(LayoutMetric::DropdownMaxH.pixels_u16(), 224);
+        assert_eq!(
+            LayoutMetric::DropdownMaxH.pixels_u16(),
+            8 * LayoutMetric::ControlH.pixels_u16()
+        );
         assert_eq!(LayoutMetric::ContextMenuW.pixels_u16(), 276);
         assert_eq!(LayoutMetric::RadioCardW.pixels_u16(), 360);
         assert_eq!(LayoutMetric::ConfirmModalW.pixels_u16(), 380);

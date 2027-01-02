@@ -16,7 +16,7 @@ use {
 };
 
 /// GPUI deferred draw priority for floating [`DropdownMenu`] overlays.
-pub const DROPDOWN_OVERLAY_PRIORITY: usize = 1;
+pub const DROPDOWN_OVERLAY_PRIORITY: usize = 2;
 
 /// Maximum share of [`HostOptionRow`] width reserved for the left-hand host
 /// name cluster on online rows before truncating with an ellipsis so the

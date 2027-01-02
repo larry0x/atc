@@ -556,14 +556,18 @@ pub enum SelectTriggerState {
     Closed,
     Hover,
     Open,
+    Disabled,
 }
 
 /// Pure resolved semantic styling for [`SelectTrigger`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectTriggerStyle {
     pub bg: ColorToken,
     pub hover_bg: Option<ColorToken>,
     pub border: ColorToken,
+    pub text: ColorToken,
+    pub opacity: f32,
+    pub clickable: bool,
     pub round_bottom: bool,
     pub bottom_border: bool,
 }
@@ -574,7 +578,9 @@ pub const fn effective_select_trigger_state(
     state: SelectTriggerState,
     has_dropdown: bool,
 ) -> SelectTriggerState {
-    if has_dropdown {
+    if matches!(state, SelectTriggerState::Disabled) {
+        SelectTriggerState::Disabled
+    } else if has_dropdown {
         SelectTriggerState::Open
     } else {
         state
@@ -588,6 +594,9 @@ pub const fn resolve_select_trigger_style(state: SelectTriggerState) -> SelectTr
             bg: ColorToken::SurfaceRaised,
             hover_bg: Some(ColorToken::Hover),
             border: ColorToken::Border,
+            text: ColorToken::Ink,
+            opacity: 1.0,
+            clickable: true,
             round_bottom: true,
             bottom_border: true,
         },
@@ -595,6 +604,9 @@ pub const fn resolve_select_trigger_style(state: SelectTriggerState) -> SelectTr
             bg: ColorToken::Hover,
             hover_bg: Some(ColorToken::Hover),
             border: ColorToken::Border,
+            text: ColorToken::Ink,
+            opacity: 1.0,
+            clickable: true,
             round_bottom: true,
             bottom_border: true,
         },
@@ -602,8 +614,21 @@ pub const fn resolve_select_trigger_style(state: SelectTriggerState) -> SelectTr
             bg: ColorToken::SurfaceRaised,
             hover_bg: None,
             border: ColorToken::Accent,
+            text: ColorToken::Ink,
+            opacity: 1.0,
+            clickable: true,
             round_bottom: false,
             bottom_border: false,
+        },
+        SelectTriggerState::Disabled => SelectTriggerStyle {
+            bg: ColorToken::Surface,
+            hover_bg: None,
+            border: ColorToken::Border,
+            text: ColorToken::InkSubtle,
+            opacity: 0.55,
+            clickable: false,
+            round_bottom: true,
+            bottom_border: true,
         },
     }
 }
@@ -694,6 +719,11 @@ impl RenderOnce for SelectTrigger {
         let theme = active_theme(cx);
         let state = effective_select_trigger_state(self.state, self.dropdown.is_some());
         let style = resolve_select_trigger_style(state);
+        let icon_color = if style.clickable {
+            theme.color(ColorToken::InkMuted)
+        } else {
+            theme.color(ColorToken::InkSubtle)
+        };
 
         let mut left = div()
             .flex_1()
@@ -703,11 +733,11 @@ impl RenderOnce for SelectTrigger {
             .items_center()
             .gap(Space::Space2.px());
         if let Some(icon) = self.icon {
-            left = left.child(render_icon(icon, theme.color(ColorToken::InkMuted)));
+            left = left.child(render_icon(icon, icon_color));
         }
         left = left.child(
             div()
-                .text_color(theme.color(ColorToken::Ink))
+                .text_color(theme.color(style.text))
                 .truncate()
                 .child(self.label),
         );
@@ -728,12 +758,9 @@ impl RenderOnce for SelectTrigger {
         .justify_between()
         .bg(theme.color(style.bg))
         .border_color(theme.color(style.border))
-        .cursor_pointer()
+        .opacity(style.opacity)
         .child(left)
-        .child(render_icon(
-            IconName::ChevronDown,
-            theme.color(ColorToken::InkMuted),
-        ));
+        .child(render_icon(IconName::ChevronDown, icon_color));
 
         root = if style.bottom_border {
             root.border(Stroke::Thin.px())
@@ -750,36 +777,38 @@ impl RenderOnce for SelectTrigger {
             root.rounded_t(Radius::Default.px())
         };
 
-        if let Some(hover_bg) = style.hover_bg {
-            let hover_color = theme.color(hover_bg);
-            root = root.hover(move |s| s.bg(hover_color));
-        }
-
-        if let Some(focus_handle) = self.focus_handle {
-            root = root.track_focus(&focus_handle);
-        }
-
-        if let Some(handler) = self.on_click {
-            root = root.on_click(move |event, window, cx| {
-                handler(event, window, cx);
-            });
-        }
-
-        if let Some(handler) = self.on_key_down {
-            root = root.on_key_down(move |event, window, cx| {
-                handler(event, window, cx);
-            });
-        }
-
-        let overlay = if let Some(menu) = self.dropdown {
-            let (trigger_guard, overlay) = menu.into_floating_overlay_attached();
-            if let Some(clicked_trigger) = trigger_guard {
-                root = root.capture_any_mouse_down(move |_event, _window, _cx| {
-                    clicked_trigger.set(true);
+        let overlay = if style.clickable {
+            root = root.cursor_pointer();
+            if let Some(hover_bg) = style.hover_bg {
+                let hover_color = theme.color(hover_bg);
+                root = root.hover(move |s| s.bg(hover_color));
+            }
+            if let Some(focus_handle) = self.focus_handle {
+                root = root.track_focus(&focus_handle);
+            }
+            if let Some(handler) = self.on_click {
+                root = root.on_click(move |event, window, cx| {
+                    handler(event, window, cx);
                 });
             }
-            Some(overlay)
+            if let Some(handler) = self.on_key_down {
+                root = root.on_key_down(move |event, window, cx| {
+                    handler(event, window, cx);
+                });
+            }
+            if let Some(menu) = self.dropdown {
+                let (trigger_guard, overlay) = menu.into_floating_overlay_attached();
+                if let Some(clicked_trigger) = trigger_guard {
+                    root = root.capture_any_mouse_down(move |_event, _window, _cx| {
+                        clicked_trigger.set(true);
+                    });
+                }
+                Some(overlay)
+            } else {
+                None
+            }
         } else {
+            root = root.cursor_default();
             None
         };
 
@@ -1083,6 +1112,25 @@ mod tests {
         assert!(!open.round_bottom);
         assert!(!open.bottom_border);
         assert_eq!(open.hover_bg, None);
+        assert!(open.clickable);
+
+        let disabled = resolve_select_trigger_style(SelectTriggerState::Disabled);
+        assert_eq!(disabled.bg, ColorToken::Surface);
+        assert_eq!(disabled.border, ColorToken::Border);
+        assert_eq!(disabled.text, ColorToken::InkSubtle);
+        assert_eq!(disabled.hover_bg, None);
+        assert_eq!(disabled.opacity, 0.55);
+        assert!(!disabled.clickable);
+        assert!(disabled.round_bottom);
+        assert!(disabled.bottom_border);
+        assert_eq!(
+            effective_select_trigger_state(SelectTriggerState::Disabled, true),
+            SelectTriggerState::Disabled
+        );
+        assert_eq!(
+            effective_select_trigger_state(SelectTriggerState::Disabled, false),
+            SelectTriggerState::Disabled
+        );
 
         for state in [
             SelectTriggerState::Closed,
