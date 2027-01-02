@@ -14,10 +14,12 @@ use {
         index::{Column, Point, Side},
         selection::{Selection, SelectionType},
         term::{
-            Config, MIN_COLUMNS, MIN_SCREEN_LINES, TermMode, cell::Flags, color::Colors,
+            Config, MIN_COLUMNS, MIN_SCREEN_LINES, TermMode,
+            cell::Flags,
+            color::{COUNT as COLOR_COUNT, Colors},
             point_to_viewport, viewport_to_point,
         },
-        vte::ansi::{Color, CursorShape, NamedColor, Processor},
+        vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
     },
     core::mem,
     std::sync::{Arc, Mutex},
@@ -329,13 +331,28 @@ impl Dimensions for TermDimensions {
     }
 }
 
+type ColorFormatter = Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static>;
+
+enum PendingPtyReply {
+    Raw(String),
+    ColorRequest(usize, ColorFormatter),
+}
+
+#[derive(Default)]
+struct PendingEngineEvents {
+    title: Option<String>,
+    reset_title: bool,
+    replies: Vec<PendingPtyReply>,
+    bell: bool,
+}
+
 #[derive(Clone, Default)]
 struct EngineEventListener {
-    events: Arc<Mutex<TerminalEngineEvents>>,
+    events: Arc<Mutex<PendingEngineEvents>>,
 }
 
 impl EngineEventListener {
-    fn drain(&self) -> TerminalEngineEvents {
+    fn drain(&self) -> PendingEngineEvents {
         let mut guard = match self.events.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -360,7 +377,12 @@ impl EventListener for EngineEventListener {
                 guard.reset_title = true;
             },
             Event::PtyWrite(text) => {
-                guard.pty_write.extend_from_slice(text.as_bytes());
+                guard.replies.push(PendingPtyReply::Raw(text));
+            },
+            Event::ColorRequest(index, formatter) => {
+                guard
+                    .replies
+                    .push(PendingPtyReply::ColorRequest(index, formatter));
             },
             Event::Bell => {
                 guard.bell = true;
@@ -368,7 +390,6 @@ impl EventListener for EngineEventListener {
             Event::MouseCursorDirty
             | Event::ClipboardStore(..)
             | Event::ClipboardLoad(..)
-            | Event::ColorRequest(..)
             | Event::TextAreaSizeRequest(_)
             | Event::CursorBlinkingChange
             | Event::Wakeup
@@ -409,11 +430,37 @@ impl TerminalEngine {
     }
 
     /// Feeds raw PTY output `bytes` through the VT parser and returns all drained side-effect events.
-    pub fn feed(&mut self, bytes: &[u8]) -> TerminalEngineEvents {
+    ///
+    /// Resolves queued `Event::ColorRequest` queries (`OSC 4`/`10`/`11`/`12`) against active
+    /// dynamic terminal color overrides overlaid on `palette`, preserving exact emission order
+    /// relative to `Event::PtyWrite` responses (such as DSR `CSI 6 n` and DA).
+    pub fn feed(&mut self, bytes: &[u8], palette: &TerminalPalette) -> TerminalEngineEvents {
         if !bytes.is_empty() {
             self.processor.advance(&mut self.term, bytes);
         }
-        self.listener.drain()
+        let pending = self.listener.drain();
+        let colors = self.term.colors();
+        let mut pty_write = Vec::new();
+        for reply in pending.replies {
+            match reply {
+                PendingPtyReply::Raw(text) => pty_write.extend_from_slice(text.as_bytes()),
+                PendingPtyReply::ColorRequest(index, formatter) => {
+                    let resolved = resolve_color_table_index(index, colors, palette);
+                    let formatted = formatter(Rgb {
+                        r: resolved.r(),
+                        g: resolved.g(),
+                        b: resolved.b(),
+                    });
+                    pty_write.extend_from_slice(formatted.as_bytes());
+                },
+            }
+        }
+        TerminalEngineEvents {
+            title: pending.title,
+            reset_title: pending.reset_title,
+            pty_write,
+            bell: pending.bell,
+        }
     }
 
     /// Resizes the terminal grid to `size` (clamping `cols >= 2` and `rows >= 1` for
@@ -855,6 +902,58 @@ const fn is_already_dim_color(color: Color) -> bool {
     )
 }
 
+fn resolve_color_table_index(
+    index: usize,
+    colors: &Colors,
+    palette: &TerminalPalette,
+) -> RgbaColor {
+    if index < COLOR_COUNT
+        && let Some(rgb) = colors[index]
+    {
+        return TerminalPalette::resolve_truecolor(rgb.r, rgb.g, rgb.b);
+    }
+
+    if let Ok(ansi_idx) = u8::try_from(index) {
+        return palette.resolve_ansi_index(ansi_idx);
+    }
+
+    match index {
+        x if x == NamedColor::Foreground as usize || x == NamedColor::BrightForeground as usize => {
+            palette.foreground()
+        },
+        x if x == NamedColor::Background as usize => palette.background(),
+        x if x == NamedColor::Cursor as usize => palette.cursor(),
+        x if x == NamedColor::DimBlack as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(0))
+        },
+        x if x == NamedColor::DimRed as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(1))
+        },
+        x if x == NamedColor::DimGreen as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(2))
+        },
+        x if x == NamedColor::DimYellow as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(3))
+        },
+        x if x == NamedColor::DimBlue as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(4))
+        },
+        x if x == NamedColor::DimMagenta as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(5))
+        },
+        x if x == NamedColor::DimCyan as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(6))
+        },
+        x if x == NamedColor::DimWhite as usize => {
+            TerminalPalette::resolve_dim_color(palette.resolve_ansi_index(7))
+        },
+        x if x == NamedColor::DimForeground as usize => {
+            TerminalPalette::resolve_dim_color(palette.foreground())
+        },
+        _ => palette.foreground(),
+    }
+}
+
 fn resolve_vte_color(color: Color, colors: &Colors, palette: &TerminalPalette) -> RgbaColor {
     match color {
         Color::Spec(rgb) => TerminalPalette::resolve_truecolor(rgb.r, rgb.g, rgb.b),
@@ -1018,39 +1117,112 @@ mod tests {
 
     #[test]
     fn engine_drains_osc_title_reset_title_dsr_pty_write_and_bell() {
+        let palette = dark_palette();
         let mut engine = TerminalEngine::new(TerminalGridSize::new(80, 24));
 
         // Push initial unset title (`CSI 22;0 t`), set title via OSC 0, emit BEL and DSR (`CSI 6 n`).
-        let ev = engine.feed(b"\x1b[22;0t\x1b]0;shell - atc\x07\x07\x1b[6n");
+        let ev = engine.feed(b"\x1b[22;0t\x1b]0;shell - atc\x07\x07\x1b[6n", &palette);
         assert_eq!(ev.title.as_deref(), Some("shell - atc"));
         assert!(!ev.reset_title);
         assert!(ev.bell);
         assert_eq!(ev.pty_write, b"\x1b[1;1R");
 
         // Subsequent empty feed drains nothing.
-        let ev2 = engine.feed(b"");
+        let ev2 = engine.feed(b"", &palette);
         assert_eq!(ev2, TerminalEngineEvents::default());
 
         // OSC 2 updates title cleanly, and popping the saved unset title (`CSI 23;0 t`) emits ResetTitle.
-        let ev3 = engine.feed(b"\x1b]2;vim Cargo.toml\x1b\\");
+        let ev3 = engine.feed(b"\x1b]2;vim Cargo.toml\x1b\\", &palette);
         assert_eq!(ev3.title.as_deref(), Some("vim Cargo.toml"));
         assert!(!ev3.reset_title);
 
-        let ev4 = engine.feed(b"\x1b[23;0t");
+        let ev4 = engine.feed(b"\x1b[23;0t", &palette);
         assert_eq!(ev4.title, None);
         assert!(ev4.reset_title);
 
         // Primary Device Attributes (DA1 `CSI c`) emits a PtyWrite response.
-        let ev5 = engine.feed(b"\x1b[c");
+        let ev5 = engine.feed(b"\x1b[c", &palette);
         assert!(ev5.pty_write.starts_with(b"\x1b[?"));
         assert!(ev5.pty_write.ends_with(b"c"));
+    }
+
+    #[test]
+    fn engine_answers_osc_color_queries_across_themes_dynamic_overrides_and_interleaved_dsr() {
+        fn expected_osc_reply(prefix: &str, color: RgbaColor, terminator: &str) -> String {
+            format!(
+                "\x1b]{prefix};rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}{terminator}",
+                color.r(),
+                color.g(),
+                color.b()
+            )
+        }
+
+        // Verify OSC 10 (fg), OSC 11 (bg), OSC 12 (cursor), OSC 4;1 (ANSI red), and OSC 4;196
+        // (256-color cube red) across Light, Dimmed, and Dark themes with both BEL and ST terminators.
+        for theme in Theme::all_presets() {
+            let palette = *theme.terminal();
+            let mut engine = TerminalEngine::new(TerminalGridSize::new(80, 24));
+
+            let bel_ev = engine.feed(
+                b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07\x1b]4;196;?\x07",
+                &palette,
+            );
+            let expected_bel = [
+                expected_osc_reply("10", palette.foreground(), "\x07"),
+                expected_osc_reply("11", palette.background(), "\x07"),
+                expected_osc_reply("12", palette.cursor(), "\x07"),
+                expected_osc_reply("4;1", palette.ansi(AnsiColor::Red), "\x07"),
+                expected_osc_reply("4;196", palette.resolve_ansi_index(196), "\x07"),
+            ]
+            .concat();
+            assert_eq!(
+                String::from_utf8_lossy(&bel_ev.pty_write),
+                expected_bel,
+                "BEL OSC color replies mismatch for {:?}",
+                theme.name()
+            );
+
+            let st_ev = engine.feed(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\", &palette);
+            let expected_st = [
+                expected_osc_reply("10", palette.foreground(), "\x1b\\"),
+                expected_osc_reply("11", palette.background(), "\x1b\\"),
+            ]
+            .concat();
+            assert_eq!(
+                String::from_utf8_lossy(&st_ev.pty_write),
+                expected_st,
+                "ST OSC color replies mismatch for {:?}",
+                theme.name()
+            );
+        }
+
+        // Dynamic override via `OSC 11;rgb:1111/2222/3333` followed by `OSC 11;?` returns updated color.
+        let palette = dark_palette();
+        let mut engine = TerminalEngine::new(TerminalGridSize::new(80, 24));
+        let override_ev = engine.feed(b"\x1b]11;rgb:1111/2222/3333\x07\x1b]11;?\x07", &palette);
+        assert_eq!(override_ev.pty_write, b"\x1b]11;rgb:1111/2222/3333\x07");
+
+        // Interleaved DSR (`CSI 6 n`) and `OSC 11;?` preserve exact emission order in both directions.
+        let mut ordered = TerminalEngine::new(TerminalGridSize::new(80, 24));
+        let dsr_then_osc = ordered.feed(b"\x1b[6n\x1b]11;?\x07", &palette);
+        let bg_reply = expected_osc_reply("11", palette.background(), "\x07");
+        assert_eq!(
+            String::from_utf8_lossy(&dsr_then_osc.pty_write),
+            format!("\x1b[1;1R{bg_reply}")
+        );
+
+        let osc_then_dsr = ordered.feed(b"\x1b]11;?\x07\x1b[6n", &palette);
+        assert_eq!(
+            String::from_utf8_lossy(&osc_then_dsr.pty_write),
+            format!("{bg_reply}\x1b[1;1R")
+        );
     }
 
     #[test]
     fn resize_and_out_of_bounds_selection_and_wide_char_selection_bg_work_cleanly() {
         let palette = dark_palette();
         let mut engine = TerminalEngine::new(TerminalGridSize::new(20, 4));
-        let _ = engine.feed("你好 world".as_bytes());
+        let _ = engine.feed("你好 world".as_bytes(), &palette);
 
         // Select just the first wide character (`你`, cols 0..2); both columns must receive
         // selection_background as a coalesced 2-column bg run.
@@ -1083,6 +1255,7 @@ mod tests {
 
     #[test]
     fn engine_tracks_mode_flags_from_vt_sequences() {
+        let palette = dark_palette();
         let mut engine = TerminalEngine::new(TerminalGridSize::new(80, 24));
         let initial = engine.mode_flags();
         assert!(initial.show_cursor);
@@ -1094,8 +1267,10 @@ mod tests {
         assert!(!initial.sgr_mouse);
         assert!(!initial.focus_in_out);
 
-        let _ = engine
-            .feed(b"\x1b[?1h\x1b=\x1b[?2004h\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?25l");
+        let _ = engine.feed(
+            b"\x1b[?1h\x1b=\x1b[?2004h\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?25l",
+            &palette,
+        );
         let active = engine.mode_flags();
         assert!(active.app_cursor);
         assert!(active.app_keypad);
@@ -1107,14 +1282,14 @@ mod tests {
         assert!(!active.show_cursor);
 
         // Switching to AnyMotion (?1003h) supersedes ButtonMotion.
-        let _ = engine.feed(b"\x1b[?1003h");
+        let _ = engine.feed(b"\x1b[?1003h", &palette);
         assert_eq!(
             engine.mode_flags().mouse_mode,
             TerminalMouseReporting::AnyMotion
         );
 
         // Disabling mouse reporting returns to None.
-        let _ = engine.feed(b"\x1b[?1003l");
+        let _ = engine.feed(b"\x1b[?1003l", &palette);
         assert_eq!(engine.mode_flags().mouse_mode, TerminalMouseReporting::None);
     }
 
@@ -1128,6 +1303,7 @@ mod tests {
         let _ = engine.feed(
             b"hello world\x1b[41mAB\x1b[0m\x1b[38;2;10;20;30mTC\x1b[0m\r\n\
               \x1b[1;2mBD\x1b[0m\x1b[3;4;9mIUS\x1b[0m\x1b[7mINV\x1b[0m\x1b[8mSEC\x1b[0m",
+            &palette,
         );
 
         let snap = engine.extract_render_snapshot(&palette);
@@ -1231,7 +1407,7 @@ mod tests {
         let palette = dark_palette();
         let mut engine = TerminalEngine::new(TerminalGridSize::new(20, 4));
         // "A你好B" + combining acute accent on 'e' ("e\u{0301}").
-        let _ = engine.feed("A你好Be\u{0301}\r\n".as_bytes());
+        let _ = engine.feed("A你好Be\u{0301}\r\n".as_bytes(), &palette);
         let snap = engine.extract_render_snapshot(&palette);
 
         assert_eq!(snap.text_rows.len(), 1);
@@ -1261,7 +1437,7 @@ mod tests {
         let mut engine = TerminalEngine::new(TerminalGridSize::new(30, 3));
         for i in 0..8 {
             let line = format!("line-{i:02} alpha_beta gamma\r\n");
-            let _ = engine.feed(line.as_bytes());
+            let _ = engine.feed(line.as_bytes(), &palette);
         }
 
         assert!(engine.history_size() >= 5);
@@ -1335,7 +1511,7 @@ mod tests {
         let palette = *Theme::for_name(ThemeName::Dimmed).terminal();
         let mut engine = TerminalEngine::new(TerminalGridSize::new(20, 3));
         // Write "abc" then move cursor left onto 'b' (row 0, col 1).
-        let _ = engine.feed(b"abc\x1b[2D");
+        let _ = engine.feed(b"abc\x1b[2D", &palette);
         let snap = engine.extract_render_snapshot(&palette);
         assert_eq!(snap.cursor.map(|c| (c.row, c.col)), Some((0, 1)));
         // 'b' under the block cursor must render with `palette.cursor_text()`.
@@ -1344,7 +1520,7 @@ mod tests {
         }));
 
         // Hide cursor via DECTCEM (?25l).
-        let _ = engine.feed(b"\x1b[?25l");
+        let _ = engine.feed(b"\x1b[?25l", &palette);
         let hidden = engine.extract_render_snapshot(&palette);
         assert!(hidden.cursor.is_none());
     }
@@ -1354,7 +1530,7 @@ mod tests {
         let palette = dark_palette();
         let mut engine = TerminalEngine::new(TerminalGridSize::new(1, 1));
         assert_eq!(engine.grid_size(), TerminalGridSize { cols: 2, rows: 1 });
-        let _ = engine.feed("你好世界".as_bytes());
+        let _ = engine.feed("你好世界".as_bytes(), &palette);
         let snap = engine.extract_render_snapshot(&palette);
         assert_eq!(snap.size, TerminalGridSize { cols: 2, rows: 1 });
     }
@@ -1399,7 +1575,7 @@ mod tests {
         ) {
             let palette = dark_palette();
             let mut engine = TerminalEngine::new(TerminalGridSize::new(cols, rows));
-            let _ = engine.feed(&bytes);
+            let _ = engine.feed(&bytes, &palette);
             let snap = engine.extract_render_snapshot(&palette);
 
             let max_cols = usize::from(snap.size.cols);

@@ -56,7 +56,10 @@ mod tests {
         assert!(!attachment.accepts_output(TerminalAttachmentGeneration::new_for_test(99)));
 
         // Enable APP_CURSOR + bracketed paste + SGR mouse + title.
-        let events = engine.feed(b"\x1b]2;htop\x07\x1b[?1h\x1b[?2004h\x1b[?1000h\x1b[?1006hready");
+        let events = engine.feed(
+            b"\x1b]2;htop\x07\x1b[?1h\x1b[?2004h\x1b[?1000h\x1b[?1006hready",
+            &palette,
+        );
         assert_eq!(events.title.as_deref(), Some("htop"));
 
         let modes = engine.mode_flags();
