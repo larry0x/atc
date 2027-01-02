@@ -2,9 +2,9 @@
 
 use {
     super::{
-        BridgeCallError, BridgeUpdate, BridgeViewSnapshot, BridgeWorkerConfig, CreatedTerminalTab,
-        SequencedAgentTabState, TerminalAttachment, TerminalAttachmentGeneration,
-        TerminalOutputChunk,
+        BridgeCallError, BridgeUpdate, BridgeUpdateSeq, BridgeViewSnapshot, BridgeWorkerConfig,
+        CreatedTerminalTab, SequencedAgentTabState, SequencedBridgeUpdate, TerminalAttachment,
+        TerminalAttachmentGeneration, TerminalOutputChunk,
         transport::{
             ActiveTransport, ConnectedStream, TransportEvent, run_dial_task, run_transport_reader,
             run_transport_writer, sleep_until_optional_instant, wait_cancelled,
@@ -147,7 +147,7 @@ pub(super) struct WorkerActor {
     config: BridgeWorkerConfig,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     shutdown_rx: watch::Receiver<bool>,
-    update_tx: mpsc::Sender<BridgeUpdate>,
+    update_tx: mpsc::Sender<SequencedBridgeUpdate>,
     terminal_tx: mpsc::Sender<TerminalOutputChunk>,
     transport_tx: mpsc::Sender<TransportEvent>,
     transport_rx: mpsc::Receiver<TransportEvent>,
@@ -156,6 +156,8 @@ pub(super) struct WorkerActor {
     in_flight_calls: BTreeMap<(MachineName, RequestId), PendingCall>,
     terminal_attachments: BTreeMap<(MachineName, TabId), TerminalAttachmentGeneration>,
     next_terminal_attachment_gen: u64,
+    emitted_update_seq: BridgeUpdateSeq,
+    lagged_through_seq: BridgeUpdateSeq,
     dropped_updates: u64,
     pending_terminal: VecDeque<TerminalOutputChunk>,
     pending_terminal_usage: BTreeMap<MachineName, TerminalBufferUsage>,
@@ -168,7 +170,7 @@ impl WorkerActor {
         config: BridgeWorkerConfig,
         cmd_rx: mpsc::Receiver<WorkerCommand>,
         shutdown_rx: watch::Receiver<bool>,
-        update_tx: mpsc::Sender<BridgeUpdate>,
+        update_tx: mpsc::Sender<SequencedBridgeUpdate>,
         terminal_tx: mpsc::Sender<TerminalOutputChunk>,
     ) -> Self {
         let (transport_tx, transport_rx) = mpsc::channel(TRANSPORT_EVENT_CHANNEL_CAPACITY);
@@ -186,6 +188,8 @@ impl WorkerActor {
             in_flight_calls: BTreeMap::new(),
             terminal_attachments: BTreeMap::new(),
             next_terminal_attachment_gen: 1,
+            emitted_update_seq: BridgeUpdateSeq::ZERO,
+            lagged_through_seq: BridgeUpdateSeq::ZERO,
             dropped_updates: 0,
             pending_terminal: VecDeque::new(),
             pending_terminal_usage: BTreeMap::new(),
@@ -563,6 +567,7 @@ impl WorkerActor {
                 let snapshot = BridgeViewSnapshot::from_state_and_attachments(
                     &self.state,
                     &self.terminal_attachments,
+                    self.emitted_update_seq,
                 );
                 if reply.send(snapshot).is_err() {}
             },
@@ -968,10 +973,21 @@ impl WorkerActor {
         }
     }
 
+    fn allocate_update_seq(&mut self) -> BridgeUpdateSeq {
+        self.emitted_update_seq = self
+            .emitted_update_seq
+            .next()
+            .unwrap_or(BridgeUpdateSeq::new(u64::MAX));
+        self.emitted_update_seq
+    }
+
     fn emit_update(&mut self, update: BridgeUpdate) {
         if self.dropped_updates > 0 {
-            let lagged = BridgeUpdate::Lagged {
-                dropped_count: self.dropped_updates,
+            let lagged = SequencedBridgeUpdate {
+                seq: self.lagged_through_seq,
+                update: BridgeUpdate::Lagged {
+                    dropped_count: self.dropped_updates,
+                },
             };
             match self.update_tx.try_send(lagged) {
                 Ok(()) => {
@@ -980,19 +996,27 @@ impl WorkerActor {
                 },
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     self.dropped_updates = self.dropped_updates.saturating_add(1);
+                    self.lagged_through_seq = self.allocate_update_seq();
                     return;
                 },
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.dropped_updates = 0;
+                    self.lagged_through_seq = BridgeUpdateSeq::ZERO;
+                    let _ = self.allocate_update_seq();
                     return;
                 },
             }
         }
 
-        match self.update_tx.try_send(update) {
+        let seq = self.allocate_update_seq();
+        match self
+            .update_tx
+            .try_send(SequencedBridgeUpdate { seq, update })
+        {
             Ok(()) => self.notify_on_update(),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.dropped_updates = 1;
+                self.lagged_through_seq = seq;
                 tracing::warn!(
                     "bridge update channel is full; dropping state updates until receiver drains"
                 );
@@ -1004,18 +1028,22 @@ impl WorkerActor {
 
     fn flush_lagged_update(
         &mut self,
-        permit: Result<mpsc::OwnedPermit<BridgeUpdate>, mpsc::error::SendError<()>>,
+        permit: Result<mpsc::OwnedPermit<SequencedBridgeUpdate>, mpsc::error::SendError<()>>,
     ) {
         match permit {
             Ok(permit) => {
                 let dropped_count = core::mem::take(&mut self.dropped_updates);
                 if dropped_count > 0 {
-                    permit.send(BridgeUpdate::Lagged { dropped_count });
+                    permit.send(SequencedBridgeUpdate {
+                        seq: self.lagged_through_seq,
+                        update: BridgeUpdate::Lagged { dropped_count },
+                    });
                     self.notify_on_update();
                 }
             },
             Err(_) => {
                 self.dropped_updates = 0;
+                self.lagged_through_seq = BridgeUpdateSeq::ZERO;
             },
         }
     }
@@ -1284,6 +1312,7 @@ impl WorkerActor {
         self.pending_terminal.clear();
         self.pending_terminal_usage.clear();
         self.dropped_updates = 0;
+        self.lagged_through_seq = BridgeUpdateSeq::ZERO;
 
         let drain_result = tokio::time::timeout(SHUTDOWN_TRANSPORT_DRAIN_TIMEOUT, async {
             while let Some(res) = self.transport_tasks.join_next().await {

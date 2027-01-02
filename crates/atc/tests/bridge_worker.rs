@@ -1,7 +1,7 @@
 use {
     atc::{
         bridge::{
-            BridgeCallError, BridgeError, BridgeUpdate, BridgeWorkerConfig,
+            BridgeCallError, BridgeError, BridgeUpdate, BridgeWorkerConfig, SequencedBridgeUpdate,
             TERMINAL_ACK_THRESHOLD_BYTES, spawn_bridge_worker,
         },
         config::{MachineConfig, MachineEndpoint},
@@ -253,7 +253,7 @@ async fn recv_next_client_frame(
 }
 
 async fn wait_for_update<F>(
-    rx: &mut mpsc::Receiver<BridgeUpdate>,
+    rx: &mut mpsc::Receiver<SequencedBridgeUpdate>,
     mut predicate: F,
 ) -> Result<BridgeUpdate, Box<dyn core::error::Error>>
 where
@@ -265,11 +265,11 @@ where
         if remaining.is_zero() {
             return Err("timed out waiting for matching BridgeUpdate".into());
         }
-        let update = tokio::time::timeout(remaining, rx.recv())
+        let envelope = tokio::time::timeout(remaining, rx.recv())
             .await?
             .ok_or("updates channel closed before matching BridgeUpdate")?;
-        if predicate(&update) {
-            return Ok(update);
+        if predicate(&envelope.update) {
+            return Ok(envelope.update);
         }
     }
 }
@@ -1129,10 +1129,10 @@ async fn offline_endpoint_resilience_and_prompt_clean_shutdown()
     let mut healthy_online = false;
     let mut offline_seen = BTreeSet::new();
     while !healthy_online || offline_seen.len() < 2 {
-        let update = tokio::time::timeout(TEST_TIMEOUT, channels.updates.recv())
+        let envelope = tokio::time::timeout(TEST_TIMEOUT, channels.updates.recv())
             .await?
             .ok_or("updates closed prematurely")?;
-        match update {
+        match envelope.update {
             BridgeUpdate::BecameOnline { machine, .. } if machine == healthy => {
                 healthy_online = true;
             },
