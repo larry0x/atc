@@ -126,8 +126,8 @@ impl RenderOnce for DropdownMenu {
     }
 }
 
-/// Renders a right-hand trailing label inside a dropdown or menu row using the
-/// configured [`FontRole`].
+/// Renders a fixed right-hand trailing label (such as `"(offline)"` or a short
+/// suffix badge) inside a dropdown or menu row using the configured [`FontRole`].
 fn render_trailing_label(
     theme: &Theme,
     text: impl Into<SharedString>,
@@ -137,6 +137,24 @@ fn render_trailing_label(
     apply_text_style(div(), theme, font, TypeScale::Sm, TypeWeight::Regular)
         .flex_shrink_0()
         .text_color(theme.color(color))
+        .child(text.into())
+}
+
+/// Renders a flexible right-aligned trailing label (such as a host endpoint
+/// address) that fills remaining row width and truncates with an ellipsis
+/// rather than overflowing onto the primary left-hand label.
+fn render_truncating_trailing_label(
+    theme: &Theme,
+    text: impl Into<SharedString>,
+    color: ColorToken,
+    font: FontRole,
+) -> gpui::Div {
+    apply_text_style(div(), theme, font, TypeScale::Sm, TypeWeight::Regular)
+        .flex_1()
+        .min_w(Space::Zero.px())
+        .text_right()
+        .text_color(theme.color(color))
+        .truncate()
         .child(text.into())
 }
 
@@ -158,6 +176,7 @@ pub struct HostOptionStyle {
     pub name_weight: TypeWeight,
     pub trailing_font: FontRole,
     pub show_check: bool,
+    pub truncate_trailing: bool,
     pub opacity: f32,
     pub selectable: bool,
 }
@@ -172,6 +191,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             name_weight: TypeWeight::Regular,
             trailing_font: FontRole::Mono,
             show_check: false,
+            truncate_trailing: true,
             opacity: 1.0,
             selectable: true,
         },
@@ -182,6 +202,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             name_weight: TypeWeight::Medium,
             trailing_font: FontRole::Mono,
             show_check: true,
+            truncate_trailing: false,
             opacity: 1.0,
             selectable: true,
         },
@@ -192,6 +213,7 @@ pub const fn resolve_host_option_style(state: HostOptionState) -> HostOptionStyl
             name_weight: TypeWeight::Regular,
             trailing_font: FontRole::Ui,
             show_check: false,
+            truncate_trailing: false,
             opacity: 0.55,
             selectable: false,
         },
@@ -265,35 +287,44 @@ impl RenderOnce for HostOptionRow {
         let style = resolve_host_option_style(self.state);
         let trailing_font = self.effective_trailing_font();
 
-        let left = div()
+        let mut name_el = apply_text_style(
+            div(),
+            &theme,
+            FontRole::Mono,
+            TypeScale::Md,
+            style.name_weight,
+        )
+        .text_color(theme.color(style.name_color));
+        name_el = if style.truncate_trailing {
+            name_el.whitespace_nowrap()
+        } else {
+            name_el.min_w(Space::Zero.px()).truncate()
+        };
+
+        let mut left = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(Space::Space2.px())
-            .min_w(Space::Zero.px())
             .child(render_icon(
                 IconName::Server,
                 theme.color(ColorToken::InkMuted),
             ))
-            .child(
-                apply_text_style(
-                    div(),
-                    &theme,
-                    FontRole::Mono,
-                    TypeScale::Md,
-                    style.name_weight,
-                )
-                .text_color(theme.color(style.name_color))
-                .truncate()
-                .child(self.machine_name),
-            );
+            .child(name_el.child(self.machine_name));
+
+        left = if style.truncate_trailing {
+            left.flex_shrink_0()
+        } else {
+            left.flex_1().min_w(Space::Zero.px())
+        };
 
         let mut root = div()
             .id(self.id)
             .w_full()
             .h(LayoutMetric::ControlH.px())
             .px(Space::Space3.px())
-            .gap(Space::Space2.px())
+            .gap(Space::Space3.px())
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
@@ -310,15 +341,17 @@ impl RenderOnce for HostOptionRow {
                 IconName::Check,
                 theme.color(ColorToken::Accent),
             ));
+        } else if style.truncate_trailing {
+            root = root.child(render_truncating_trailing_label(
+                &theme,
+                self.endpoint,
+                ColorToken::InkSubtle,
+                trailing_font,
+            ));
         } else {
-            let trailing = if matches!(self.state, HostOptionState::Offline) {
-                SharedString::new_static("(offline)")
-            } else {
-                self.endpoint
-            };
             root = root.child(render_trailing_label(
                 &theme,
-                trailing,
+                SharedString::new_static("(offline)"),
                 ColorToken::InkSubtle,
                 trailing_font,
             ));
@@ -796,18 +829,21 @@ mod tests {
         let online = resolve_host_option_style(HostOptionState::Default);
         assert!(online.selectable);
         assert!(!online.show_check);
+        assert!(online.truncate_trailing);
         assert_eq!(online.hover_bg, Some(ColorToken::Hover));
         assert_eq!(online.trailing_font, FontRole::Mono);
 
         let selected = resolve_host_option_style(HostOptionState::Selected);
         assert!(selected.selectable);
         assert!(selected.show_check);
+        assert!(!selected.truncate_trailing);
         assert_eq!(selected.bg, Some(ColorToken::Selection));
         assert_eq!(selected.name_weight, TypeWeight::Medium);
         assert_eq!(selected.trailing_font, FontRole::Mono);
 
         let offline = resolve_host_option_style(HostOptionState::Offline);
         assert!(!offline.selectable);
+        assert!(!offline.truncate_trailing);
         assert_eq!(offline.opacity, 0.55);
         assert_eq!(offline.name_color, ColorToken::InkSubtle);
         assert_eq!(offline.trailing_font, FontRole::Ui);
