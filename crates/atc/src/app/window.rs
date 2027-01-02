@@ -46,7 +46,8 @@ pub use {
     agent::{
         AgentTextSelection, build_plain_text_runs, build_styled_runs_from_markdown_spans,
         extract_selected_slice, format_fresh_agent_placeholder, format_thought_preview,
-        is_agent_copy_shortcut, resolve_sticky_bottom_after_scroll,
+        is_agent_copy_shortcut, resolve_empty_timeline_placeholder,
+        resolve_sticky_bottom_after_scroll,
     },
     modals::{
         DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, HostDropdownKeyOutcome, PendingSelection,

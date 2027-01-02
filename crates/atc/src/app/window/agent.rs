@@ -119,8 +119,9 @@ pub fn is_agent_copy_shortcut(
 
 /// Determines whether a scroll gesture on the Agent timeline should update `sticky_bottom`.
 ///
-/// In GPUI, positive `delta_y_px` scrolls upward toward earlier messages and `offset_y_px` lies
-/// in `[-max_offset_y_px, 0.0]`.
+/// In GPUI `0.3.0`, `div`'s built-in scroll listener runs before bubble-phase `.on_scroll`
+/// callbacks and has already updated `offset_y_px` (unclamped). Positive `delta_y_px` scrolls
+/// upward toward earlier messages and clamped `offset_y_px` lies in `[-max_offset_y_px, 0.0]`.
 pub fn resolve_sticky_bottom_after_scroll(
     delta_y_px: f32,
     offset_y_px: f32,
@@ -137,12 +138,37 @@ pub fn resolve_sticky_bottom_after_scroll(
         return Some(false);
     }
     if delta_y_px < 0.0 {
-        let next_offset_y = (offset_y_px + delta_y_px).clamp(-max_y, 0.0);
-        if (-next_offset_y) + STICKY_BOTTOM_TOLERANCE_PX >= max_y {
+        let clamped_offset_y = offset_y_px.clamp(-max_y, 0.0);
+        if (-clamped_offset_y) + STICKY_BOTTOM_TOLERANCE_PX >= max_y {
             return Some(true);
         }
     }
     None
+}
+
+/// Resolves whether a spinner and which placeholder message to display when an Agent tab has no
+/// rendered timeline entries yet (`loaded_snapshot` is `None` or empty).
+pub fn resolve_empty_timeline_placeholder(
+    phase: &AgentTabLoadPhase,
+    prompt_count: u64,
+    host_online: bool,
+    harness: HarnessKind,
+) -> (bool, String) {
+    if prompt_count > 0 {
+        if !host_online {
+            return (false, "Host offline — conversation unavailable".to_owned());
+        }
+        if matches!(phase, AgentTabLoadPhase::Failed { .. }) {
+            return (false, "Unable to load conversation".to_owned());
+        }
+        if matches!(
+            phase,
+            AgentTabLoadPhase::Loading { .. } | AgentTabLoadPhase::Unloaded
+        ) {
+            return (true, "Loading conversation…".to_owned());
+        }
+    }
+    (false, format_fresh_agent_placeholder(harness))
 }
 
 /// Concatenates `spans` into one UTF-8 string and builds exact-length GPUI [`TextRun`] entries
@@ -449,7 +475,9 @@ impl AtcWindow {
                                     .state
                                     .machine(&tab_key.machine)
                                     .is_some_and(MachineReplica::is_online);
-                                if remaining_retries > 0 && is_active && is_online {
+                                if !is_active || !is_online {
+                                    cx.notify();
+                                } else if remaining_retries > 0 {
                                     if let Some(next_attempt) =
                                         window_state.agents.ensure_viewed(&tab_key, false)
                                     {
@@ -529,17 +557,18 @@ impl AtcWindow {
             let result = bridge.call(&tab_key_for_task.machine, op).await;
             if this
                 .update(cx, |window_state, cx| {
-                    let same_session = window_state
-                        .machine_session_epoch(&tab_key_for_task.machine)
-                        == session_epoch;
+                    if window_state.machine_session_epoch(&tab_key_for_task.machine)
+                        != session_epoch
+                    {
+                        return;
+                    }
                     if let Some(session) = window_state.agents.session_mut(&tab_key_for_task) {
                         session.set_submitting_prompt(false);
                     }
                     match result {
                         Ok(_) => {
-                            if same_session
-                                && let Some(session) =
-                                    window_state.agents.session_mut(&tab_key_for_task)
+                            if let Some(session) =
+                                window_state.agents.session_mut(&tab_key_for_task)
                             {
                                 session.composer_draft_mut().clear();
                                 session.set_sticky_bottom(true);
@@ -580,6 +609,7 @@ impl AtcWindow {
         }
 
         self.agents.set_cancelling_turn(tab_key, true);
+        let session_epoch = self.machine_session_epoch(&tab_key.machine);
         let bridge = self.bridge.clone();
         let tab_key_for_task = tab_key.clone();
         cx.notify();
@@ -591,6 +621,11 @@ impl AtcWindow {
             let result = bridge.call(&tab_key_for_task.machine, op).await;
             if this
                 .update(cx, |window_state, cx| {
+                    if window_state.machine_session_epoch(&tab_key_for_task.machine)
+                        != session_epoch
+                    {
+                        return;
+                    }
                     if let Some(session) = window_state.agents.session_mut(&tab_key_for_task) {
                         session.set_cancelling_turn(false);
                     }
@@ -754,8 +789,12 @@ impl AtcWindow {
         tab_key: &TabKey,
         block_id: &SharedString,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.overlay().is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
         let Some(byte_idx) = self.lookup_block_byte_index(block_id, position) else {
             return;
         };
@@ -879,11 +918,12 @@ impl AtcWindow {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.begin_agent_text_selection(
                         &key_for_down,
                         &id_for_down,
                         event.position,
+                        window,
                         cx,
                     );
                     cx.stop_propagation();
@@ -1825,9 +1865,13 @@ impl AtcWindow {
         let effective_status = loaded_snapshot.map_or(agent_meta.status, |snap| snap.status);
         let effective_prompt_count =
             loaded_snapshot.map_or(agent_meta.prompt_count, |snap| snap.prompt_count);
+        let host_online = self
+            .state
+            .machine(&tab_key.machine)
+            .is_some_and(MachineReplica::is_online);
 
-        let timeline_body: AnyElement = match (&phase, loaded_snapshot) {
-            (_, Some(snapshot)) if !snapshot.entries.is_empty() => {
+        let timeline_body: AnyElement = match loaded_snapshot {
+            Some(snapshot) if !snapshot.entries.is_empty() => {
                 let turns = project_agent_turns(snapshot);
                 let mut timeline = div()
                     .id("agent-timeline-scroll")
@@ -1899,19 +1943,28 @@ impl AtcWindow {
 
                 timeline.into_any_element()
             },
-            (AgentTabLoadPhase::Loading { .. } | AgentTabLoadPhase::Unloaded, None)
-                if effective_prompt_count > 0 =>
-            {
-                div()
+            _ => {
+                let (show_spinner, placeholder_text) = resolve_empty_timeline_placeholder(
+                    &phase,
+                    effective_prompt_count,
+                    host_online,
+                    agent_meta.harness,
+                );
+                let mut empty_view = div()
                     .flex_1()
                     .w_full()
                     .min_h(Space::Zero.px())
+                    .px(Space::Space6.px())
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(Space::Space2.px())
-                    .child(ActivityStatusIndicator::new(ActivityStatus::Working))
+                    .gap(Space::Space2.px());
+                if show_spinner {
+                    empty_view =
+                        empty_view.child(ActivityStatusIndicator::new(ActivityStatus::Working));
+                }
+                empty_view
                     .child(
                         styled_text(
                             div(),
@@ -1921,30 +1974,10 @@ impl AtcWindow {
                             TypeWeight::Regular,
                         )
                         .text_color(theme.color(ColorToken::InkSubtle))
-                        .child("Loading conversation…"),
+                        .child(placeholder_text),
                     )
                     .into_any_element()
             },
-            _ => div()
-                .flex_1()
-                .w_full()
-                .min_h(Space::Zero.px())
-                .px(Space::Space6.px())
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    styled_text(
-                        div(),
-                        theme,
-                        FontRole::Ui,
-                        TypeScale::Md,
-                        TypeWeight::Regular,
-                    )
-                    .text_color(theme.color(ColorToken::InkSubtle))
-                    .child(format_fresh_agent_placeholder(agent_meta.harness)),
-                )
-                .into_any_element(),
         };
 
         let default_draft = MultiLineTextState::default();
@@ -1954,10 +1987,6 @@ impl AtcWindow {
             .unwrap_or(&default_draft);
         let composer_focused =
             self.composer_focus.is_focused(window) && self.state.overlay().is_none();
-        let host_online = self
-            .state
-            .machine(&tab_key.machine)
-            .is_some_and(MachineReplica::is_online);
         let action_disabled = !host_online
             || (effective_status == ActivityStatus::Working
                 && self.agents.cancelling_turn(&tab_key))
@@ -2010,7 +2039,10 @@ impl AtcWindow {
             .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
+                cx.listener(|this, _event, window, cx| {
+                    if this.state.overlay().is_none() {
+                        window.focus(&this.focus_handle, cx);
+                    }
                     if this.agent_selection.take().is_some() {
                         this.agent_selecting = false;
                         cx.notify();
@@ -2088,9 +2120,9 @@ impl AtcWindow {
 
 fn apply_table_alignment<E: Styled>(el: E, alignment: MarkdownAlignment) -> E {
     match alignment {
-        MarkdownAlignment::None | MarkdownAlignment::Left => el.justify_start(),
-        MarkdownAlignment::Center => el.justify_center(),
-        MarkdownAlignment::Right => el.justify_end(),
+        MarkdownAlignment::None | MarkdownAlignment::Left => el.justify_start().text_left(),
+        MarkdownAlignment::Center => el.justify_center().text_center(),
+        MarkdownAlignment::Right => el.justify_end().text_right(),
     }
 }
 
@@ -2295,7 +2327,7 @@ mod tests {
             "v", false, false, true, false, false
         ));
 
-        // Sticky-bottom scroll transitions.
+        // Sticky-bottom scroll transitions (GPUI already applied delta_y to offset_y_px).
         assert_eq!(
             resolve_sticky_bottom_after_scroll(12.0, -500.0, 500.0),
             Some(false)
@@ -2304,11 +2336,65 @@ mod tests {
             resolve_sticky_bottom_after_scroll(-20.0, -200.0, 500.0),
             None
         );
+        // Must NOT double-count delta_y (-475 is still 25px away from -500).
         assert_eq!(
             resolve_sticky_bottom_after_scroll(-30.0, -475.0, 500.0),
+            None
+        );
+        // Within 8px tolerance of bottom re-enables sticky_bottom.
+        assert_eq!(
+            resolve_sticky_bottom_after_scroll(-30.0, -495.0, 500.0),
+            Some(true)
+        );
+        // Unclamped overshoot past -max_y clamps cleanly and re-enables sticky_bottom.
+        assert_eq!(
+            resolve_sticky_bottom_after_scroll(-30.0, -525.0, 500.0),
             Some(true)
         );
         assert_eq!(resolve_sticky_bottom_after_scroll(10.0, 0.0, 0.0), None);
+
+        // Empty-timeline placeholder resolution across Idle, Loading, Offline, and Failed states.
+        assert_eq!(
+            resolve_empty_timeline_placeholder(
+                &AgentTabLoadPhase::Unloaded,
+                0,
+                true,
+                HarnessKind::Agy
+            ),
+            (
+                false,
+                "Send a prompt to start this Antigravity session".to_owned()
+            )
+        );
+        assert_eq!(
+            resolve_empty_timeline_placeholder(
+                &AgentTabLoadPhase::Unloaded,
+                2,
+                false,
+                HarnessKind::Agy
+            ),
+            (false, "Host offline — conversation unavailable".to_owned())
+        );
+        assert_eq!(
+            resolve_empty_timeline_placeholder(
+                &AgentTabLoadPhase::Failed {
+                    reason: "boom".to_owned()
+                },
+                2,
+                true,
+                HarnessKind::Opencode,
+            ),
+            (false, "Unable to load conversation".to_owned())
+        );
+        assert_eq!(
+            resolve_empty_timeline_placeholder(
+                &AgentTabLoadPhase::Unloaded,
+                2,
+                true,
+                HarnessKind::Agy
+            ),
+            (true, "Loading conversation…".to_owned())
+        );
 
         let sel = AgentTextSelection {
             tab_key: TabKey {

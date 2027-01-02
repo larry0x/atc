@@ -691,6 +691,22 @@ impl RenderOnce for ToolCallRow {
         let output_id = SharedString::from(format!("{}-output", self.id));
         let hover_bg = theme.color(ColorToken::Hover);
 
+        let mut title_el = apply_text_style(
+            div(),
+            &theme,
+            FontRole::Ui,
+            TypeScale::Md,
+            TypeWeight::Medium,
+        )
+        .text_color(theme.color(ColorToken::Ink))
+        .child(verb.to_owned());
+
+        title_el = if argument.is_some() {
+            title_el.flex_shrink_0()
+        } else {
+            title_el.flex_1().min_w(Space::Zero.px()).truncate()
+        };
+
         let mut header = div()
             .id(header_id)
             .w_full()
@@ -709,18 +725,7 @@ impl RenderOnce for ToolCallRow {
                 theme.color(ColorToken::InkSubtle),
             ))
             .child(ActivityStatusIndicator::new(visual.activity_status))
-            .child(
-                apply_text_style(
-                    div(),
-                    &theme,
-                    FontRole::Ui,
-                    TypeScale::Md,
-                    TypeWeight::Medium,
-                )
-                .flex_shrink_0()
-                .text_color(theme.color(ColorToken::Ink))
-                .child(verb.to_owned()),
-            );
+            .child(title_el);
 
         if let Some(arg) = argument {
             header = header.child(
