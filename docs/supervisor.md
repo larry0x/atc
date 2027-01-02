@@ -36,4 +36,4 @@ Each phase in [the roadmap](./roadmap.md) is managed by a **supervisor** agent. 
 
 6. **Human PR review.** Finally, prompt the human to review and merge the PR.
 
-7. Repeat steps 3–5 above until all PRs in the phase are completed.
+7. Repeat steps 3–6 above until all PRs in the phase are completed.
