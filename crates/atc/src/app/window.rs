@@ -4,18 +4,12 @@
 //! notification banner.
 
 mod modals;
+mod terminal;
 
-pub use modals::{
-    DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, HostDropdownKeyOutcome, PendingSelection,
-    advance_machine_session_epochs, apply_match_response_if_current, classify_host_dropdown_key,
-    cycle_new_tab_option, format_workspace_path_error, new_tab_option_visual,
-    purge_terminal_generations, resolve_host_trigger_state, resolve_new_workspace_input_state,
-    should_fetch_workspace_paths, should_record_terminal_generation,
-};
 use {
     crate::{
         app::{AppState, AppUpdateEffects, OverlayState, TabKey, WorkspaceKey},
-        bridge::{BridgeCallError, BridgeChannels, BridgeHandle, TerminalAttachmentGeneration},
+        bridge::{BridgeCallError, BridgeChannels, BridgeHandle},
         components::{
             AgentRow, Banner, BannerKind, ColorToken, DROPDOWN_OVERLAY_PRIORITY, DirectoryMode,
             FontRole, IconButton, LayoutMetric, ModeToggler, Pill, Radius, SidebarTopBar,
@@ -25,6 +19,7 @@ use {
             handle_titlebar_mouse_down,
         },
         config::MachineConfig,
+        terminal::{OutputIngestOutcome, TerminalSessionStore, TerminalViewportMetrics},
     },
     atc_protocol::{
         ActivityStatus, MachineName, RequestOp, TabDetails, TabRecord, WorkspaceGitSummary,
@@ -34,7 +29,20 @@ use {
         MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString,
         StatefulInteractiveElement, Styled, Task, Window, WindowControlArea, deferred, div,
     },
-    std::{collections::BTreeMap, time::Instant},
+    std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Instant},
+};
+pub use {
+    modals::{
+        DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, HostDropdownKeyOutcome, PendingSelection,
+        advance_machine_session_epochs, apply_match_response_if_current,
+        classify_host_dropdown_key, cycle_new_tab_option, format_workspace_path_error,
+        new_tab_option_visual, resolve_host_trigger_state, resolve_new_workspace_input_state,
+        should_fetch_workspace_paths, should_record_terminal_generation,
+    },
+    terminal::{
+        MacOsTerminalShortcut, classify_macos_bypass_shortcut, encode_alt_screen_scroll_bytes,
+        terminal_selection_kind_for_click_count,
+    },
 };
 
 /// Maximum consecutive inline snapshot-resync attempts for a single lag/mismatch trigger.
@@ -129,23 +137,27 @@ pub struct AtcWindow {
     bridge: BridgeHandle,
     focus_handle: FocusHandle,
     path_input_focus: FocusHandle,
+    terminal_focus: FocusHandle,
     path_list_scroll: ScrollHandle,
     directory_mode: DirectoryMode,
     overlay_generation: u64,
     match_debounce_task: Option<Task<()>>,
     suppress_next_scrim_mouse_down: bool,
     pending_selection: PendingSelection,
+    pending_terminal_focus: bool,
     machine_session_epochs: BTreeMap<MachineName, u64>,
-    attached_terminal_generations: BTreeMap<TabKey, TerminalAttachmentGeneration>,
+    in_flight_terminal_creates: BTreeMap<WorkspaceKey, usize>,
+    terminals: TerminalSessionStore,
+    terminal_metrics: Rc<Cell<Option<TerminalViewportMetrics>>>,
+    terminal_selecting: Option<TabKey>,
     _bridge_updates_task: Task<()>,
-    // TODO(PR 6.5): Replace this drain task with live `alacritty_terminal` GPU cell feeding.
-    _terminal_output_drain_task: Task<()>,
+    _terminal_output_task: Task<()>,
 }
 
 impl AtcWindow {
     /// Constructs [`AtcWindow`] from configured `machines` and a spawned bridge pair, starting
-    /// event-driven GPUI tasks to consume [`BridgeChannels::updates`] and drain
-    /// [`BridgeChannels::terminal_output`].
+    /// event-driven GPUI tasks to consume [`BridgeChannels::updates`] and live `0x02`
+    /// [`BridgeChannels::terminal_output`] streams.
     pub fn new(
         machines: &[MachineConfig],
         bridge: BridgeHandle,
@@ -155,6 +167,7 @@ impl AtcWindow {
         let state = AppState::from_machines(machines);
         let focus_handle = cx.focus_handle();
         let path_input_focus = cx.focus_handle();
+        let terminal_focus = cx.focus_handle();
 
         let bridge_for_updates = bridge.clone();
         let bridge_updates_task = cx.spawn(async move |this, cx| {
@@ -221,11 +234,68 @@ impl AtcWindow {
             }
         });
 
-        // TODO(PR 6.5): Drain terminal output chunks until PR 6.5 wires `alacritty_terminal`
-        // rendering so the bridge worker never observes a closed or saturated receiver.
-        let terminal_output_drain_task = cx.spawn(async move |_this, _cx| {
+        let bridge_for_terminal = bridge.clone();
+        let terminal_output_task = cx.spawn(async move |this, cx| {
             let mut terminal_rx = channels.terminal_output;
-            while terminal_rx.recv().await.is_some() {}
+            while let Some(chunk) = terminal_rx.recv().await {
+                let machine = chunk.machine.clone();
+                let tab_id = chunk.tab_id;
+                let outcome = match this.update(cx, |window_state, cx| {
+                    let theme = cx.try_global::<Theme>().cloned().unwrap_or_default();
+                    let outcome = window_state
+                        .terminals
+                        .ingest_output_chunk(chunk, theme.terminal());
+                    if matches!(outcome, OutputIngestOutcome::Fed { .. }) {
+                        cx.notify();
+                    }
+                    outcome
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(_) => break,
+                };
+
+                if let OutputIngestOutcome::Fed {
+                    pty_write,
+                    consumed_offset,
+                    generation,
+                } = outcome
+                {
+                    if !pty_write.is_empty()
+                        && let Err(err) = bridge_for_terminal
+                            .send_terminal_input(&machine, tab_id, pty_write)
+                            .await
+                    {
+                        tracing::debug!(
+                            machine = %machine,
+                            tab_id = %tab_id,
+                            error = %err,
+                            "failed to send terminal query reply"
+                        );
+                    }
+                    if let Err(err) = bridge_for_terminal
+                        .record_terminal_consumed(
+                            &machine,
+                            tab_id,
+                            generation,
+                            consumed_offset,
+                            false,
+                        )
+                        .await
+                    {
+                        match err {
+                            BridgeCallError::StaleTerminalAttachment { .. } => {},
+                            other => {
+                                tracing::debug!(
+                                    machine = %machine,
+                                    tab_id = %tab_id,
+                                    error = %other,
+                                    "failed to record terminal consumed offset"
+                                );
+                            },
+                        }
+                    }
+                }
+            }
         });
 
         Self {
@@ -233,16 +303,21 @@ impl AtcWindow {
             bridge,
             focus_handle,
             path_input_focus,
+            terminal_focus,
             path_list_scroll: ScrollHandle::new(),
             directory_mode: DirectoryMode::Code,
             overlay_generation: 0,
             match_debounce_task: None,
             suppress_next_scrim_mouse_down: false,
             pending_selection: PendingSelection::None,
+            pending_terminal_focus: false,
             machine_session_epochs: BTreeMap::new(),
-            attached_terminal_generations: BTreeMap::new(),
+            in_flight_terminal_creates: BTreeMap::new(),
+            terminals: TerminalSessionStore::new(),
+            terminal_metrics: Rc::new(Cell::new(None)),
+            terminal_selecting: None,
             _bridge_updates_task: bridge_updates_task,
-            _terminal_output_drain_task: terminal_output_drain_task,
+            _terminal_output_task: terminal_output_task,
         }
     }
 
@@ -271,16 +346,24 @@ impl AtcWindow {
         effects: &AppUpdateEffects,
         cx: &mut Context<Self>,
     ) {
+        let prev_active_terminal = self.active_terminal_tab_key();
         advance_machine_session_epochs(&mut self.machine_session_epochs, effects);
-        purge_terminal_generations(
-            &mut self.attached_terminal_generations,
-            &self.state,
-            effects,
-            &self.pending_selection,
-        );
+        self.terminals.reconcile_effects(effects, &self.state);
         let _ = self
             .pending_selection
             .reconcile_after_effects(&mut self.state, effects);
+
+        let next_active_terminal = self.active_terminal_tab_key();
+        if self.terminal_selecting != next_active_terminal {
+            self.terminal_selecting = None;
+        }
+        self.ensure_active_terminal_attached(false, cx);
+        if next_active_terminal.is_some()
+            && next_active_terminal != prev_active_terminal
+            && self.state.overlay().is_none()
+        {
+            self.pending_terminal_focus = true;
+        }
 
         let next_modal_host = self.new_workspace_modal_host();
         if next_modal_host.is_some() && next_modal_host != prev_modal_host {
@@ -468,9 +551,10 @@ impl AtcWindow {
                 } else {
                     WorkspaceRowState::Default
                 })
-                .on_click(cx.listener(move |this, _event, _window, cx| {
+                .on_click(cx.listener(move |this, _event, window, cx| {
                     this.pending_selection.clear();
                     this.state.select_workspace(ws_for_click.clone());
+                    this.on_active_tab_changed(Some(window), false, cx);
                     cx.notify();
                 }))
                 .on_secondary_click(cx.listener(
@@ -590,9 +674,10 @@ impl AtcWindow {
                     .full_width(true)
                     .status(meta.status)
                     .selected(selected)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                    .on_click(cx.listener(move |this, _event, window, cx| {
                         this.pending_selection.clear();
                         this.state.focus_agent(&machine_for_click, tab_id);
+                        this.on_active_tab_changed(Some(window), false, cx);
                         cx.notify();
                     })),
             );
@@ -629,7 +714,7 @@ impl AtcWindow {
         theme: &Theme,
         selected_ws: &WorkspaceKey,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let tabs = self.state.workspace_tabs(selected_ws);
         let active_tab_id = self.state.active_tab_id(selected_ws);
         let has_tabs = !tabs.is_empty();
@@ -654,11 +739,24 @@ impl AtcWindow {
             let machine_for_close = selected_ws.machine.clone();
             let close_op = close_tab_request_op(tab);
 
-            let tab_el = Tab::new(id_prefix, kind, tab.title.clone())
+            let display_title = if matches!(tab.details, TabDetails::Terminal) {
+                let tab_key = TabKey {
+                    machine: selected_ws.machine.clone(),
+                    tab_id,
+                };
+                self.terminals
+                    .display_title(&tab_key, &tab.title)
+                    .to_owned()
+            } else {
+                tab.title.clone()
+            };
+
+            let tab_el = Tab::new(id_prefix, kind, display_title)
                 .selected(is_selected)
-                .on_select(cx.listener(move |this, _event, _window, cx| {
+                .on_select(cx.listener(move |this, _event, window, cx| {
                     this.pending_selection.clear();
                     this.state.select_tab(ws_for_select.clone(), tab_id);
+                    this.on_active_tab_changed(Some(window), true, cx);
                     cx.notify();
                 }))
                 .on_close(cx.listener(move |this, _event, _window, cx| {
@@ -719,7 +817,13 @@ impl AtcWindow {
             .child(add_button)
     }
 
-    fn render_session_body(&self, theme: &Theme, selected_ws: &WorkspaceKey) -> impl IntoElement {
+    fn render_session_body(
+        &self,
+        theme: &Theme,
+        selected_ws: &WorkspaceKey,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let Some(active_tab) = self.state.active_tab() else {
             return div()
                 .flex_1()
@@ -739,8 +843,15 @@ impl AtcWindow {
                     )
                     .text_color(theme.color(ColorToken::InkSubtle))
                     .child(empty_tab_strip_message(self.state.split_mode())),
-                );
+                )
+                .into_any_element();
         };
+
+        if matches!(active_tab.details, TabDetails::Terminal) {
+            return self
+                .render_terminal_surface(theme, selected_ws, active_tab, window, cx)
+                .into_any_element();
+        }
 
         let workspace_label = self
             .state
@@ -754,16 +865,13 @@ impl AtcWindow {
             })
             .map_or_else(|| "~".to_owned(), |ws| ws.sub_path.to_tilde_string());
 
-        // TODO(PR 6.5 / PR 6.7): Replace these session-surface placeholders with the live
-        // `alacritty_terminal` GPU cell renderer (PR 6.5) and ACP chat timeline view (PR 6.7).
-        let (kind_label, detail_note, harness_pill) = match &active_tab.details {
-            TabDetails::Terminal => ("Terminal", "GPU terminal renderer — coming in PR 6.5", None),
-            TabDetails::Agent(meta) => (
-                "Agent",
-                "ACP chat timeline — coming in PR 6.7",
-                Some(Pill::harness(meta.harness)),
-            ),
+        // TODO(PR 6.7): Replace this Agent session placeholder with the live ACP chat timeline view.
+        let harness_pill = match &active_tab.details {
+            TabDetails::Agent(meta) => Some(Pill::harness(meta.harness)),
+            TabDetails::Terminal => None,
         };
+        let kind_label = "Agent";
+        let detail_note = "ACP chat timeline — coming in PR 6.7";
 
         let mut header_badges = div()
             .flex()
@@ -820,9 +928,15 @@ impl AtcWindow {
                         .child(detail_note),
                     ),
             )
+            .into_any_element()
     }
 
-    fn render_main_area(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main_area(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let Some(selected_ws) = self.state.selected_workspace().cloned() else {
             let top_bar = div()
                 .w_full()
@@ -869,7 +983,7 @@ impl AtcWindow {
         let is_git_repo = self.selected_workspace_is_git_repo(&selected_ws);
         let effective_mode = effective_directory_mode(self.directory_mode, is_git_repo);
         let tab_strip = self.render_tab_strip(theme, &selected_ws, cx);
-        let session_body = self.render_session_body(theme, &selected_ws);
+        let session_body = self.render_session_body(theme, &selected_ws, window, cx);
 
         match self.state.split_mode() {
             SplitMode::Split => {
@@ -1050,6 +1164,12 @@ impl AtcWindow {
 
 impl Render for AtcWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_terminal_focus {
+            self.pending_terminal_focus = false;
+            if self.state.overlay().is_none() && self.active_terminal_tab_key().is_some() {
+                window.focus(&self.terminal_focus, cx);
+            }
+        }
         let theme = cx.try_global::<Theme>().cloned().unwrap_or_default();
 
         let mut root = div()
@@ -1067,7 +1187,7 @@ impl Render for AtcWindow {
             .flex()
             .flex_row()
             .child(self.render_sidebar(&theme, cx))
-            .child(self.render_main_area(&theme, cx))
+            .child(self.render_main_area(&theme, window, cx))
             .children(client_window_resize_handles(window));
 
         match self.state.overlay() {
