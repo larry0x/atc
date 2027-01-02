@@ -367,45 +367,56 @@ fn resolve_printable_text(key: &str, key_char: Option<&str>, shift: bool) -> Opt
 
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
+const BRACKETED_PASTE_DELIM_LEN: usize = 6;
 
 /// Encodes clipboard `text` for transmission into a PTY via frame `0x03`.
 ///
 /// Always normalizes `\r\n` and `\n` line endings to `\r`. When `bracketed_paste` is `true`,
-/// iteratively strips any embedded `\x1b[200~` and `\x1b[201~` sequences (preventing pasted text
-/// from breaking out of bracketed paste mode) and wraps the payload in `\x1b[200~...\x1b[201~`.
+/// strips any embedded or nested `\x1b[200~` and `\x1b[201~` sequences in a single linear $O(n)$
+/// pass (preventing pasted text from breaking out of bracketed paste mode) and wraps the payload
+/// in `\x1b[200~...\x1b[201~`.
 pub fn encode_bracketed_paste(text: &str, bracketed_paste: bool) -> Vec<u8> {
-    let mut normalized = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
+    let bytes = text.as_bytes();
+    let extra = if bracketed_paste {
+        BRACKETED_PASTE_START.len() + BRACKETED_PASTE_END.len()
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(bytes.len() + extra);
+
+    if bracketed_paste {
+        out.extend_from_slice(BRACKETED_PASTE_START.as_bytes());
+    }
+    let payload_start = out.len();
+
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = match bytes[idx] {
+            b'\r' => {
+                if bytes.get(idx + 1) == Some(&b'\n') {
+                    idx += 1;
                 }
-                normalized.push('\r');
+                b'\r'
             },
-            '\n' => normalized.push('\r'),
-            other => normalized.push(other),
+            b'\n' => b'\r',
+            other => other,
+        };
+        idx += 1;
+        out.push(b);
+
+        // Both delimiters are 6 ASCII bytes (< 0x80), so matching at byte granularity can never
+        // split a multi-byte UTF-8 sequence and strips arbitrary nesting depth in O(n) time.
+        if bracketed_paste && b == b'~' && out.len() - payload_start >= BRACKETED_PASTE_DELIM_LEN {
+            let tail = &out[out.len() - BRACKETED_PASTE_DELIM_LEN..];
+            if tail == BRACKETED_PASTE_START.as_bytes() || tail == BRACKETED_PASTE_END.as_bytes() {
+                out.truncate(out.len() - BRACKETED_PASTE_DELIM_LEN);
+            }
         }
     }
 
-    if !bracketed_paste {
-        return normalized.into_bytes();
+    if bracketed_paste {
+        out.extend_from_slice(BRACKETED_PASTE_END.as_bytes());
     }
-
-    // Strip iteratively so nested splices like "\x1b[20\x1b[201~1~" cannot reconstruct a delimiter.
-    while normalized.contains(BRACKETED_PASTE_START) || normalized.contains(BRACKETED_PASTE_END) {
-        normalized = normalized
-            .replace(BRACKETED_PASTE_START, "")
-            .replace(BRACKETED_PASTE_END, "");
-    }
-
-    let mut out = Vec::with_capacity(
-        BRACKETED_PASTE_START.len() + normalized.len() + BRACKETED_PASTE_END.len(),
-    );
-    out.extend_from_slice(BRACKETED_PASTE_START.as_bytes());
-    out.extend_from_slice(normalized.as_bytes());
-    out.extend_from_slice(BRACKETED_PASTE_END.as_bytes());
     out
 }
 
@@ -860,12 +871,21 @@ mod tests {
             &encoded[BRACKETED_PASTE_START.len()..encoded.len() - BRACKETED_PASTE_END.len()];
         assert!(encoded.starts_with(BRACKETED_PASTE_START.as_bytes()));
         assert!(encoded.ends_with(BRACKETED_PASTE_END.as_bytes()));
-        let inner_str = core::str::from_utf8(inner);
-        assert!(inner_str.is_ok());
-        if let Ok(s) = inner_str {
-            assert!(!s.contains(BRACKETED_PASTE_START));
-            assert!(!s.contains(BRACKETED_PASTE_END));
-        }
+        assert_eq!(inner, b"saferm -rf /nestedtail");
+
+        // Adversarial deeply nested delimiters collapse in linear O(n) time to empty payload.
+        let deeply_nested = format!("{}{}", "\x1b[20".repeat(20_000), "1~".repeat(20_000));
+        assert_eq!(
+            encode_bracketed_paste(&deeply_nested, true),
+            b"\x1b[200~\x1b[201~"
+        );
+
+        // Mixed nested 200~/201~ splices around multi-byte UTF-8 text preserve UTF-8 verbatim.
+        let mixed_utf8 = "前\x1b[20\x1b[200~1~\x1b[20\x1b[201~0~後🚀\r\n中";
+        assert_eq!(
+            encode_bracketed_paste(mixed_utf8, true),
+            "\x1b[200~前後🚀\r中\x1b[201~".as_bytes()
+        );
     }
 
     #[test]
