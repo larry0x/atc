@@ -33,8 +33,11 @@
 //! | `UI/PathSuggestionRow` | [`PathSuggestionRow`], [`PathSuggestionKind`] | [`menu`] |
 //! | `UI/WorkspaceContextMenu` | [`WorkspaceContextMenu`], [`WorkspaceCloseState`], [`MenuActionItem`] | [`menu`] |
 //! | `UI/Banner` | [`Banner`], [`BannerKind`], [`BannerSlot`] | [`banner`] |
+//! | `UI/ChatComposer` | [`ChatComposer`], [`ChatComposerTurnState`], [`ChatComposerStyle`] | [`agent`] |
+//! | `UI/ToolCallRow` | [`ToolCallRow`], [`ToolCallRowVisual`] | [`agent`] |
 //! | `Page 2` · `13 · Modal — Discard Unsaved Changes Confirmation` | [`ConfirmationModal`], [`ModalTone`] | [`modal`] |
 
+pub mod agent;
 pub mod badge;
 pub mod banner;
 pub mod button;
@@ -50,6 +53,12 @@ pub mod typography;
 
 use gpui::{App, ClickEvent, Hsla, MouseDownEvent, Styled, Svg, Window, svg};
 pub use {
+    agent::{
+        CHAT_COMPOSER_PLACEHOLDER, ChatComposer, ChatComposerStyle, ChatComposerTurnState,
+        ComposerLineView, ToolCallRow, ToolCallRowVisual, format_line_count_label,
+        resolve_chat_composer_style, resolve_chat_composer_turn_state, resolve_tool_call_visual,
+        split_composer_lines_for_render, split_tool_call_title, split_tool_output_lines,
+    },
     badge::{
         ActivityStatusIndicator, ActivityStatusVisual, CodeTag, CodeTagStyle, CodeTagTone, Pill,
         PillStyle, PillTone, WORKING_SPIN_PERIOD, activity_status_visual, format_bracket_badge,

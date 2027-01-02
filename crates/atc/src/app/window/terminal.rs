@@ -8,7 +8,7 @@ use {
         app::{
             AppUpdateEffects, MachineReplica, TabKey, WorkspaceKey,
             window::{
-                AtcWindow, PendingWindowFocus, format_rpc_error_banner,
+                ActiveSessionTab, AtcWindow, PendingWindowFocus, format_rpc_error_banner,
                 should_record_terminal_generation, styled_text,
             },
         },
@@ -107,6 +107,20 @@ const fn gpui_mouse_modifiers(modifiers: Modifiers) -> TerminalMouseModifiers {
 }
 
 impl AtcWindow {
+    /// Returns the currently active session tab (Terminal or Agent), if any.
+    pub(super) fn active_session_tab(&self) -> Option<ActiveSessionTab> {
+        let ws = self.state.selected_workspace()?;
+        let tab = self.state.active_tab()?;
+        let key = TabKey {
+            machine: ws.machine.clone(),
+            tab_id: tab.tab_id,
+        };
+        Some(match &tab.details {
+            TabDetails::Terminal => ActiveSessionTab::Terminal(key),
+            TabDetails::Agent(_) => ActiveSessionTab::Agent(key),
+        })
+    }
+
     /// Returns the [`TabKey`] of the active session tab if it is a `Terminal` tab.
     pub(super) fn active_terminal_tab_key(&self) -> Option<TabKey> {
         let ws = self.state.selected_workspace()?;
@@ -117,47 +131,76 @@ impl AtcWindow {
         })
     }
 
-    /// Restores keyboard focus to the active terminal surface when a Terminal tab is visible with
-    /// no open overlay, or back to the window root otherwise.
+    /// Restores keyboard focus to the active terminal surface or Agent chat composer when no
+    /// overlay is open, or back to the window root otherwise.
     pub(super) fn restore_default_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_focus = None;
-        if self.state.overlay().is_none() && self.active_terminal_tab_key().is_some() {
-            window.focus(&self.terminal_focus, cx);
-        } else {
-            window.focus(&self.focus_handle, cx);
+        if self.state.overlay().is_none() {
+            match self.active_session_tab() {
+                Some(ActiveSessionTab::Terminal(_)) => {
+                    window.focus(&self.terminal_focus, cx);
+                    return;
+                },
+                Some(ActiveSessionTab::Agent(_)) => {
+                    window.focus(&self.composer_focus, cx);
+                    return;
+                },
+                None => {},
+            }
         }
+        window.focus(&self.focus_handle, cx);
     }
 
-    /// Reconciles active-tab transitions (lazy Policy 4A attach, selection/mouse-button/scroll
-    /// reset, and terminal/root focus handoff when no overlay is open).
+    /// Reconciles active-tab transitions (lazy Policy 4A terminal attach, Agent transcript load,
+    /// selection/mouse-button/scroll reset, and terminal/composer/root focus handoff when no
+    /// overlay is open).
     pub(super) fn on_active_tab_changed(
         &mut self,
         window: Option<&mut Window>,
         allow_retry_failed: bool,
         cx: &mut Context<Self>,
     ) {
-        let active_terminal = self.active_terminal_tab_key();
+        let active_session = self.active_session_tab();
+        let active_terminal = match &active_session {
+            Some(ActiveSessionTab::Terminal(key)) => Some(key.clone()),
+            _ => None,
+        };
         if self.terminal_selecting != active_terminal {
             self.terminal_selecting = None;
         }
         self.terminal_reported_buttons
             .retain(|(key, _)| Some(key) == active_terminal.as_ref());
         self.terminal_scroll.reset();
+        self.sync_active_agent_view_state();
         self.ensure_active_terminal_attached(allow_retry_failed, cx);
+        self.ensure_active_agent_loaded(allow_retry_failed, cx);
 
         if self.state.overlay().is_none() {
-            if active_terminal.is_some() {
-                if let Some(window) = window {
-                    window.focus(&self.terminal_focus, cx);
-                    self.pending_focus = None;
-                } else {
-                    self.pending_focus = Some(PendingWindowFocus::Terminal);
-                }
-            } else if let Some(window) = window {
-                self.pending_focus = None;
-                window.focus(&self.focus_handle, cx);
-            } else {
-                self.pending_focus = Some(PendingWindowFocus::Root);
+            match active_session {
+                Some(ActiveSessionTab::Terminal(_)) => {
+                    if let Some(window) = window {
+                        window.focus(&self.terminal_focus, cx);
+                        self.pending_focus = None;
+                    } else {
+                        self.pending_focus = Some(PendingWindowFocus::Terminal);
+                    }
+                },
+                Some(ActiveSessionTab::Agent(_)) => {
+                    if let Some(window) = window {
+                        window.focus(&self.composer_focus, cx);
+                        self.pending_focus = None;
+                    } else {
+                        self.pending_focus = Some(PendingWindowFocus::AgentComposer);
+                    }
+                },
+                None => {
+                    if let Some(window) = window {
+                        self.pending_focus = None;
+                        window.focus(&self.focus_handle, cx);
+                    } else {
+                        self.pending_focus = Some(PendingWindowFocus::Root);
+                    }
+                },
             }
         }
     }

@@ -270,11 +270,28 @@ pub enum LayoutMetric {
     SwatchH,
     /// `156px` — color swatch card width inside the design system gallery example.
     SwatchCardW,
+    /// `24px` (`Agent Timeline Body`) — continuous vertical spine gutter width and `24×24px`
+    /// User/Agent avatar diameter.
+    SpineGutterW,
+    /// `8px` (`Agent Timeline Body`) — circular step indicator ring diameter on the `1px`
+    /// vertical spine line.
+    SpineRingSize,
+    /// `160px` (`UI/ChatComposer`) — maximum scrollable height for the multi-line composer
+    /// text area.
+    ComposerMaxH,
+    /// `36px` (`Code Block` / `Tool Output Block`) — fixed right-aligned line-number gutter
+    /// width inside numbered fenced code blocks and tool-call output blocks.
+    CodeLineNoW,
+    /// `320px` (`Tool Output Block`) — maximum scrollable height for very long tool-call
+    /// output blocks.
+    CodeBlockMaxH,
+    /// `2px` (`Markdown BlockQuote`) — left accent/border bar width on Markdown blockquotes.
+    BlockQuoteBarW,
 }
 
 impl LayoutMetric {
     /// All sealed layout metrics.
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 54] = [
         Self::HeaderH,
         Self::SidebarW,
         Self::FileTreeW,
@@ -323,6 +340,12 @@ impl LayoutMetric {
         Self::GalleryMaxContentW,
         Self::SwatchH,
         Self::SwatchCardW,
+        Self::SpineGutterW,
+        Self::SpineRingSize,
+        Self::ComposerMaxH,
+        Self::CodeLineNoW,
+        Self::CodeBlockMaxH,
+        Self::BlockQuoteBarW,
     ];
 
     /// Returns the exact pixel dimension as an unsigned integer.
@@ -376,6 +399,12 @@ impl LayoutMetric {
             Self::GalleryMaxContentW => 1120,
             Self::SwatchH => 36,
             Self::SwatchCardW => 156,
+            Self::SpineGutterW => 24,
+            Self::SpineRingSize => 8,
+            Self::ComposerMaxH => 160,
+            Self::CodeLineNoW => 36,
+            Self::CodeBlockMaxH => 320,
+            Self::BlockQuoteBarW => 2,
         }
     }
 
@@ -509,7 +538,7 @@ mod tests {
             assert!(pair[0].px() < pair[1].px());
         }
 
-        assert_eq!(LayoutMetric::ALL.len(), 48);
+        assert_eq!(LayoutMetric::ALL.len(), 54);
         assert_eq!(LayoutMetric::HeaderH.pixels_u16(), 36);
         assert_eq!(LayoutMetric::SidebarW.pixels_u16(), 220);
         assert_eq!(LayoutMetric::FileTreeW.pixels_u16(), 240);
@@ -562,6 +591,12 @@ mod tests {
         assert_eq!(LayoutMetric::GalleryMaxContentW.pixels_u16(), 1120);
         assert_eq!(LayoutMetric::SwatchH.pixels_u16(), 36);
         assert_eq!(LayoutMetric::SwatchCardW.pixels_u16(), 156);
+        assert_eq!(LayoutMetric::SpineGutterW.pixels_u16(), 24);
+        assert_eq!(LayoutMetric::SpineRingSize.pixels_u16(), 8);
+        assert_eq!(LayoutMetric::ComposerMaxH.pixels_u16(), 160);
+        assert_eq!(LayoutMetric::CodeLineNoW.pixels_u16(), 36);
+        assert_eq!(LayoutMetric::CodeBlockMaxH.pixels_u16(), 320);
+        assert_eq!(LayoutMetric::BlockQuoteBarW.pixels_u16(), 2);
         for metric in LayoutMetric::ALL {
             assert!(metric.pixels_u16() > 0);
             assert!(metric.px() > Space::Zero.px());

@@ -606,6 +606,7 @@ impl AtcWindow {
                                 window_state.close_modal_and_restore_focus(window, cx);
                                 if window_state.state.select_tab(workspace.clone(), tab_id) {
                                     window_state.pending_selection.clear();
+                                    window_state.on_active_tab_changed(Some(window), false, cx);
                                 } else {
                                     window_state.pending_selection.set_tab(workspace, tab_id);
                                 }
