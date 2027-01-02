@@ -16,7 +16,11 @@ use {
         App, AppContext, Bounds, Pixels, SharedString, TitlebarOptions, WindowBounds,
         WindowDecorations, WindowOptions, point, size,
     },
-    std::{path::PathBuf, process::ExitCode},
+    std::{
+        path::PathBuf,
+        process::ExitCode,
+        sync::{Arc, Mutex, PoisonError},
+    },
 };
 
 /// Grace period granted to the background Tokio bridge runtime upon GPUI exit.
@@ -83,6 +87,7 @@ pub fn main_window_options(bounds: Bounds<Pixels>, is_macos: bool) -> WindowOpti
             appears_transparent: true,
             traffic_light_position,
         }),
+        app_owns_titlebar_drag: is_macos,
         window_decorations,
         app_id: Some("atc".to_owned()),
         ..WindowOptions::default()
@@ -108,6 +113,9 @@ pub fn run_with_args(args: &AtcCliArgs) -> Result<(), ClientError> {
     };
 
     let shutdown_handle = bridge_handle.clone();
+    let quit_bridge = shutdown_handle.clone();
+    let open_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let open_error_for_run = Arc::clone(&open_error);
     let initial_machines = config.machines.clone();
     let theme = Theme::from_appearance(&config.appearance);
 
@@ -115,6 +123,13 @@ pub fn run_with_args(args: &AtcCliArgs) -> Result<(), ClientError> {
         .with_assets(AtcAssetSource)
         .run(move |cx: &mut App| {
             cx.set_global(theme);
+            cx.on_app_quit(move |_cx| {
+                let bridge = quit_bridge.clone();
+                async move {
+                    bridge.shutdown().await;
+                }
+            })
+            .detach();
             cx.on_window_closed(|cx, _window_id| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -142,7 +157,17 @@ pub fn run_with_args(args: &AtcCliArgs) -> Result<(), ClientError> {
                 entity
             });
             cx.spawn(async move |cx| {
-                if open_task.await.is_err() {
+                if let Err(err) = open_task.await {
+                    let reason = err.to_string();
+                    tracing::error!("failed to open main window: {reason}");
+                    if cfg!(target_os = "macos") {
+                        eprintln!("atc error: failed to open main window: {reason}");
+                    }
+                    let mut slot = open_error_for_run
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *slot = Some(reason);
+                    drop(slot);
                     cx.update(|cx| cx.quit());
                 }
             })
@@ -151,6 +176,14 @@ pub fn run_with_args(args: &AtcCliArgs) -> Result<(), ClientError> {
 
     tokio_rt.block_on(shutdown_handle.shutdown());
     tokio_rt.shutdown_timeout(BRIDGE_RUNTIME_SHUTDOWN_TIMEOUT);
+
+    let maybe_open_err = open_error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(reason) = maybe_open_err {
+        return Err(ClientError::WindowOpen { reason });
+    }
     Ok(())
 }
 
@@ -305,6 +338,7 @@ endpoint = "tcp://100.64.0.20:7640"
             ))
         );
         assert_eq!(mac.window_decorations, None);
+        assert!(mac.app_owns_titlebar_drag);
         assert_eq!(
             mac.window_min_size,
             Some(size(
@@ -319,6 +353,7 @@ endpoint = "tcp://100.64.0.20:7640"
         assert!(linux_titlebar.appears_transparent);
         assert_eq!(linux_titlebar.traffic_light_position, None);
         assert_eq!(linux.window_decorations, Some(WindowDecorations::Client));
+        assert!(!linux.app_owns_titlebar_drag);
         assert_eq!(
             linux.window_min_size,
             Some(size(

@@ -13,7 +13,7 @@ use {
             LayoutMetric, ModeToggler, Pill, Radius, SidebarTopBar, SortButton, Space, SplitMode,
             Stroke, Tab, TabKind, TabStripOverflowFade, Theme, TypeScale, TypeWeight,
             WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
-            clamp_popover_origin,
+            clamp_popover_origin, handle_titlebar_mouse_down,
         },
         config::MachineConfig,
     },
@@ -608,7 +608,7 @@ impl AtcWindow {
                 },
             )));
 
-        let mut strip = div()
+        div()
             .w_full()
             .h(LayoutMetric::HeaderH.px())
             .flex_shrink_0()
@@ -618,19 +618,14 @@ impl AtcWindow {
             .border_b(Stroke::Thin.px())
             .border_color(theme.color(ColorToken::Border))
             .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                handle_titlebar_mouse_down(event, window);
+            })
             .flex()
             .flex_row()
             .items_center()
             .child(tabs_viewport)
-            .child(add_button);
-
-        if !cfg!(target_os = "macos") {
-            strip = strip.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
-                window.start_window_move();
-            });
-        }
-
-        strip
+            .child(add_button)
     }
 
     fn render_session_body(&self, theme: &Theme, selected_ws: &WorkspaceKey) -> impl IntoElement {
@@ -738,19 +733,17 @@ impl AtcWindow {
 
     fn render_main_area(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(selected_ws) = self.state.selected_workspace().cloned() else {
-            let mut top_bar = div()
+            let top_bar = div()
                 .w_full()
                 .h(LayoutMetric::HeaderH.px())
                 .flex_shrink_0()
                 .bg(theme.color(ColorToken::Chrome))
                 .border_b(Stroke::Thin.px())
                 .border_color(theme.color(ColorToken::Border))
-                .window_control_area(WindowControlArea::Drag);
-            if !cfg!(target_os = "macos") {
-                top_bar = top_bar.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
-                    window.start_window_move();
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                    handle_titlebar_mouse_down(event, window);
                 });
-            }
 
             return div()
                 .flex_1()
@@ -808,7 +801,7 @@ impl AtcWindow {
                         cx.notify();
                     }));
 
-                let mut right_top_bar = div()
+                let right_top_bar = div()
                     .w_full()
                     .h(LayoutMetric::HeaderH.px())
                     .flex_shrink_0()
@@ -816,6 +809,9 @@ impl AtcWindow {
                     .border_b(Stroke::Thin.px())
                     .border_color(theme.color(ColorToken::Border))
                     .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                        handle_titlebar_mouse_down(event, window);
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -836,12 +832,6 @@ impl AtcWindow {
                             })
                             .child(mode_toggler),
                     );
-                if !cfg!(target_os = "macos") {
-                    right_top_bar =
-                        right_top_bar.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
-                            window.start_window_move();
-                        });
-                }
 
                 // TODO(Phase 7): Replace right-half placeholder with the Code editor and Git diff pane.
                 let right_half = div()

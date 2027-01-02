@@ -67,7 +67,8 @@ pub use {
     },
     chrome::{
         SidebarTopBar, SidebarTopBarLayout, SidebarWindowControls, TAB_STRIP_FADE_SLICE_COUNT,
-        TabStripOverflowFade, resolve_sidebar_top_bar_layout, tab_strip_fade_alphas,
+        TabStripOverflowFade, handle_titlebar_mouse_down, resolve_sidebar_top_bar_layout,
+        tab_strip_fade_alphas,
     },
     icons::{AtcAssetSource, IconName},
     input::{

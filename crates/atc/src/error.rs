@@ -142,6 +142,9 @@ pub enum ClientError {
         #[source]
         source: crate::bridge::BridgeError,
     },
+
+    #[error("failed to open main window: {reason}")]
+    WindowOpen { reason: String },
 }
 
 #[cfg(test)]
@@ -198,5 +201,14 @@ mod tests {
             },
         };
         assert!(bridge_start.source().is_some());
+
+        let window_open = ClientError::WindowOpen {
+            reason: "display backend unavailable".to_owned(),
+        };
+        assert_eq!(
+            window_open.to_string(),
+            "failed to open main window: display backend unavailable"
+        );
+        assert!(window_open.source().is_none());
     }
 }

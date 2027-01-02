@@ -9,11 +9,28 @@ use {
         tokens::{LayoutMetric, Radius, Space, Stroke},
     },
     gpui::{
-        App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
-        RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
-        div,
+        App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+        ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
+        WindowControlArea, div,
     },
 };
+
+/// Handles `MouseButton::Left` mouse-down events on empty titlebar drag areas uniformly across
+/// macOS (where `app_owns_titlebar_drag` is enabled) and Linux (`WindowDecorations::Client`).
+///
+/// Double-clicking triggers the platform titlebar action (`titlebar_double_click` on macOS,
+/// `zoom_window` on Linux), while a single press initiates a native window drag.
+pub fn handle_titlebar_mouse_down(event: &MouseDownEvent, window: &mut Window) {
+    if event.click_count >= 2 {
+        if cfg!(target_os = "macos") {
+            window.titlebar_double_click();
+        } else {
+            window.zoom_window();
+        }
+    } else {
+        window.start_window_move();
+    }
+}
 
 /// Number of `4px` horizontal alpha-ramp slices composing `UI/TabStripOverflowFade` (`64px`).
 pub const TAB_STRIP_FADE_SLICE_COUNT: usize = 16;
@@ -53,7 +70,7 @@ pub struct SidebarTopBarLayout {
     pub renders_client_traffic_lights: bool,
     pub reserves_native_inset: bool,
     pub shows_split_toggle: bool,
-    pub initiates_client_window_drag: bool,
+    pub handles_titlebar_mouse_down: bool,
 }
 
 /// Pure layout resolver for `UI/SidebarTopBar` matching `design/atc.fig`.
@@ -69,7 +86,7 @@ pub const fn resolve_sidebar_top_bar_layout(
         renders_client_traffic_lights: client,
         reserves_native_inset: !client,
         shows_split_toggle: split_toggle_visible,
-        initiates_client_window_drag: client,
+        handles_titlebar_mouse_down: true,
     }
 }
 
@@ -211,9 +228,9 @@ impl RenderOnce for SidebarTopBar {
             .justify_between()
             .child(left_controls);
 
-        if layout.initiates_client_window_drag {
-            bar = bar.on_mouse_down(MouseButton::Left, |_event, window, _cx| {
-                window.start_window_move();
+        if layout.handles_titlebar_mouse_down {
+            bar = bar.on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                handle_titlebar_mouse_down(event, window);
             });
         }
 
@@ -324,23 +341,25 @@ mod tests {
         assert!(!mac_visible.renders_client_traffic_lights);
         assert!(mac_visible.reserves_native_inset);
         assert!(mac_visible.shows_split_toggle);
-        assert!(!mac_visible.initiates_client_window_drag);
+        assert!(mac_visible.handles_titlebar_mouse_down);
 
         let mac_hidden =
             resolve_sidebar_top_bar_layout(SidebarWindowControls::NativeTrafficLightInset, false);
         assert!(!mac_hidden.shows_split_toggle);
+        assert!(mac_hidden.handles_titlebar_mouse_down);
 
         let linux_visible =
             resolve_sidebar_top_bar_layout(SidebarWindowControls::ClientTrafficLights, true);
         assert!(linux_visible.renders_client_traffic_lights);
         assert!(!linux_visible.reserves_native_inset);
         assert!(linux_visible.shows_split_toggle);
-        assert!(linux_visible.initiates_client_window_drag);
+        assert!(linux_visible.handles_titlebar_mouse_down);
 
         let linux_hidden =
             resolve_sidebar_top_bar_layout(SidebarWindowControls::ClientTrafficLights, false);
         assert!(linux_hidden.renders_client_traffic_lights);
         assert!(!linux_hidden.shows_split_toggle);
+        assert!(linux_hidden.handles_titlebar_mouse_down);
     }
 
     #[test]
