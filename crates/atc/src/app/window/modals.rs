@@ -15,7 +15,7 @@ use {
             LayoutMetric, PathSuggestionRow, RadioCard, Radius, SelectTrigger, SelectTriggerState,
             Space, Stroke, Theme, TypeScale, TypeWeight, format_harness_label,
         },
-        terminal::TerminalGridSize,
+        terminal::{TerminalGridSize, TerminalWindowSize},
     },
     atc_protocol::{
         ExactPathStatus, MachineName, ProtocolError, RequestOp, ResponseBody, TabId,
@@ -509,7 +509,11 @@ impl AtcWindow {
             .map_or((DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, 0, 0), |m| {
                 (m.grid_size.cols, m.grid_size.rows, m.pixel_w, m.pixel_h)
             });
-        let initial_grid = TerminalGridSize::new(init_cols, init_rows);
+        let initial_window_size = TerminalWindowSize::new(
+            TerminalGridSize::new(init_cols, init_rows),
+            init_pixel_w,
+            init_pixel_h,
+        );
         if matches!(option, NewTabOption::Terminal) {
             let count = self
                 .in_flight_terminal_creates
@@ -552,7 +556,7 @@ impl AtcWindow {
                                             tab_id,
                                         },
                                         created.generation,
-                                        initial_grid,
+                                        initial_window_size,
                                         cx,
                                     );
                                 }

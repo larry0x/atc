@@ -14,7 +14,7 @@ use {
         bridge::{TerminalAttachmentGeneration, TerminalOutputChunk},
         components::theme::TerminalPalette,
         terminal::{
-            attachment::{AttachAttemptId, TerminalTabAttachment},
+            attachment::{AttachAttemptId, TerminalTabAttachment, TerminalWindowSize},
             engine::{TerminalEngine, TerminalGridSize, TerminalSelectionSide},
         },
     },
@@ -240,10 +240,10 @@ impl TerminalTabSession {
 
     fn new_attached(
         generation: TerminalAttachmentGeneration,
-        initial_size: TerminalGridSize,
+        initial_size: TerminalWindowSize,
     ) -> Self {
         Self {
-            engine: TerminalEngine::new(initial_size),
+            engine: TerminalEngine::new(initial_size.grid),
             attachment: TerminalTabAttachment::new_attached(generation, initial_size),
             local_title: None,
             last_consumed_offset: 0,
@@ -413,7 +413,7 @@ impl TerminalSessionStore {
         &mut self,
         tab_key: TabKey,
         generation: TerminalAttachmentGeneration,
-        initial_size: TerminalGridSize,
+        initial_size: TerminalWindowSize,
         palette: &TerminalPalette,
     ) -> TerminalFeedSummary {
         let mut session = TerminalTabSession::new_attached(generation, initial_size);
@@ -940,7 +940,7 @@ mod tests {
         let created_summary = store.register_created_tab(
             key_create.clone(),
             gen_id(5),
-            TerminalGridSize::new(80, 24),
+            TerminalWindowSize::new(TerminalGridSize::new(80, 24), 640, 384),
             &pal,
         );
         assert_eq!(created_summary.generation, gen_id(5));
@@ -948,6 +948,24 @@ mod tests {
         let Some(created_session) = store.session(&key_create) else {
             panic!("expected created session");
         };
+        assert!(
+            !created_session
+                .attachment()
+                .needs_resize(TerminalWindowSize::new(
+                    TerminalGridSize::new(80, 24),
+                    640,
+                    384
+                ))
+        );
+        assert!(
+            created_session
+                .attachment()
+                .needs_resize(TerminalWindowSize::new(
+                    TerminalGridSize::new(80, 24),
+                    642,
+                    384
+                ))
+        );
         let created_snap = created_session.engine().extract_render_snapshot(&pal, true);
         assert_eq!(created_snap.text_rows[0].runs[0].text, "prompt> ls");
 
@@ -1021,8 +1039,12 @@ mod tests {
         let mut store = TerminalSessionStore::new();
 
         // Initial session resized to 40x10 with content and title.
-        let _ =
-            store.register_created_tab(key.clone(), gen_id(1), TerminalGridSize::new(40, 10), &pal);
+        let _ = store.register_created_tab(
+            key.clone(),
+            gen_id(1),
+            TerminalWindowSize::from_grid(TerminalGridSize::new(40, 10)),
+            &pal,
+        );
         let _ = store.ingest_output_chunk(
             chunk(&host, tab_id, 1, 0, b"\x1b]2;before-drop\x07OLD-CONTENT"),
             &pal,
@@ -1188,19 +1210,19 @@ mod tests {
         let _ = store.register_created_tab(
             key_a1.clone(),
             gen_id(1),
-            TerminalGridSize::default(),
+            TerminalWindowSize::default(),
             &pal,
         );
         let _ = store.register_created_tab(
             key_a2.clone(),
             gen_id(2),
-            TerminalGridSize::default(),
+            TerminalWindowSize::default(),
             &pal,
         );
         let _ = store.register_created_tab(
             key_b1.clone(),
             gen_id(3),
-            TerminalGridSize::default(),
+            TerminalWindowSize::default(),
             &pal,
         );
         let _ =
@@ -1233,7 +1255,7 @@ mod tests {
         let _ = store.register_created_tab(
             key_stale_ws.clone(),
             gen_id(9),
-            TerminalGridSize::default(),
+            TerminalWindowSize::default(),
             &pal,
         );
         let _ = store.ingest_output_chunk(chunk(&host_a, stale_ws_tab, 10, 0, b"buffered"), &pal);
@@ -1325,7 +1347,7 @@ mod tests {
         assert_eq!(store.display_title(&key, "Terminal"), "Terminal");
 
         let _ =
-            store.register_created_tab(key.clone(), gen_id(1), TerminalGridSize::default(), &pal);
+            store.register_created_tab(key.clone(), gen_id(1), TerminalWindowSize::default(), &pal);
         assert_eq!(store.display_title(&key, "Terminal"), "Terminal");
 
         // Push unset title, set OSC 2 title, then empty title falls back, then ResetTitle clears.

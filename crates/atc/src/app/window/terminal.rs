@@ -22,8 +22,8 @@ use {
             TerminalKeyInput, TerminalModeSnapshot, TerminalMouseButton, TerminalMouseEvent,
             TerminalMouseEventKind, TerminalMouseModifiers, TerminalMouseReporting,
             TerminalPlatform, TerminalRenderSnapshot, TerminalSelectionKind, TerminalSelectionSide,
-            TerminalViewportMetrics, encode_bracketed_paste, encode_key_input, encode_mouse_event,
-            input_queue_retry_delay, viewport_point_to_cell,
+            TerminalViewportMetrics, TerminalWindowSize, encode_bracketed_paste, encode_key_input,
+            encode_mouse_event, input_queue_retry_delay, viewport_point_to_cell,
         },
     },
     atc_protocol::{RequestOp, TabDetails, TabRecord},
@@ -168,7 +168,7 @@ impl AtcWindow {
         &mut self,
         tab_key: TabKey,
         generation: TerminalAttachmentGeneration,
-        initial_size: TerminalGridSize,
+        initial_size: TerminalWindowSize,
         cx: &mut Context<Self>,
     ) {
         let theme = cx.try_global::<Theme>().cloned().unwrap_or_default();
@@ -371,12 +371,12 @@ impl AtcWindow {
         let Some(session) = self.terminals.session_mut(tab_key) else {
             return;
         };
-        if !session.attachment().needs_resize(metrics.grid_size) {
+        let window_size =
+            TerminalWindowSize::new(metrics.grid_size, metrics.pixel_w, metrics.pixel_h);
+        if !session.attachment().needs_resize(window_size) {
             return;
         }
-        session
-            .attachment_mut()
-            .record_resize_sent(metrics.grid_size);
+        session.attachment_mut().record_resize_sent(window_size);
 
         let bridge = self.bridge.clone();
         let machine = tab_key.machine.clone();

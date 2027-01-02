@@ -13,7 +13,9 @@ pub mod store;
 pub mod view;
 
 pub use {
-    attachment::{AttachAttemptId, TerminalAttachmentPhase, TerminalTabAttachment},
+    attachment::{
+        AttachAttemptId, TerminalAttachmentPhase, TerminalTabAttachment, TerminalWindowSize,
+    },
     engine::{
         DEFAULT_SCROLLBACK_HISTORY, MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, TerminalBgRun,
         TerminalCursorRender, TerminalCursorShape, TerminalEngine, TerminalEngineEvents,
@@ -59,9 +61,10 @@ mod tests {
         if let Some(attempt) = attempt {
             assert!(attachment.on_attached(attempt, gen1));
         }
-        assert!(attachment.needs_resize(size));
-        attachment.record_resize_sent(size);
-        assert!(!attachment.needs_resize(size));
+        let window_size = TerminalWindowSize::new(size, 784, 464);
+        assert!(attachment.needs_resize(window_size));
+        attachment.record_resize_sent(window_size);
+        assert!(!attachment.needs_resize(window_size));
 
         let mut engine = TerminalEngine::new(size);
         // Output with matching generation is accepted; stale generation is dropped.
