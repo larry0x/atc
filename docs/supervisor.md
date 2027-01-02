@@ -32,6 +32,8 @@ Each phase in [the roadmap](./roadmap.md) is managed by a **supervisor** agent. 
 
    Repeat this procedure until Greptile gives a 5/5 rating and all issues are resolved.
 
-5. **Human PR review.** Finally, prompt the human to review and merge the PR.
+5. After each PR, consider the following: the issues raised by Greptile, are they localized edge cases, or do they reveal deeper flaws, such as suboptimal architecture chosen? If you are to re-do the PR from a clean slate with the knowledge acquired in this first try, would you be able to produce materially higher quality code? If yes, pause and flag this to human.
 
-6. Repeat steps 3–5 above until all PRs in the phase are completed.
+6. **Human PR review.** Finally, prompt the human to review and merge the PR.
+
+7. Repeat steps 3–5 above until all PRs in the phase are completed.
