@@ -604,8 +604,10 @@ pub struct SelectTrigger {
     icon: Option<IconName>,
     state: SelectTriggerState,
     full_width: bool,
+    focus_handle: Option<FocusHandle>,
     dropdown: Option<DropdownMenu>,
     on_click: Option<ClickHandler>,
+    on_key_down: Option<KeyDownHandler>,
 }
 
 impl SelectTrigger {
@@ -617,8 +619,10 @@ impl SelectTrigger {
             icon: Some(IconName::Server),
             state: SelectTriggerState::Closed,
             full_width: false,
+            focus_handle: None,
             dropdown: None,
             on_click: None,
+            on_key_down: None,
         }
     }
 
@@ -640,6 +644,13 @@ impl SelectTrigger {
         self
     }
 
+    /// Attaches a GPUI [`FocusHandle`] so this trigger tracks focus and
+    /// dismisses its attached dropdown when focus moves outside.
+    pub fn focus_handle(mut self, handle: &FocusHandle) -> Self {
+        self.focus_handle = Some(handle.clone());
+        self
+    }
+
     /// Attaches a floating [`DropdownMenu`] anchored flush beneath this trigger
     /// without pushing sibling elements downwards.
     pub fn dropdown(mut self, menu: DropdownMenu) -> Self {
@@ -647,12 +658,21 @@ impl SelectTrigger {
         self
     }
 
-    /// Registers a click handler invoked to toggle the attached dropdown menu.
+    /// Registers a click handler invoked to open or interact with the attached dropdown menu.
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    /// Registers a key-down handler invoked while this trigger holds keyboard focus.
+    pub fn on_key_down(
+        mut self,
+        handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_key_down = Some(Box::new(handler));
         self
     }
 }
@@ -723,8 +743,18 @@ impl RenderOnce for SelectTrigger {
             root = root.hover(move |s| s.bg(hover_color));
         }
 
+        if let Some(focus_handle) = self.focus_handle {
+            root = root.track_focus(&focus_handle);
+        }
+
         if let Some(handler) = self.on_click {
             root = root.on_click(move |event, window, cx| {
+                handler(event, window, cx);
+            });
+        }
+
+        if let Some(handler) = self.on_key_down {
+            root = root.on_key_down(move |event, window, cx| {
                 handler(event, window, cx);
             });
         }

@@ -46,6 +46,7 @@ const SAMPLE_HOSTS: [(&str, &str, bool); 3] = [
 struct DesignSystemGallery {
     focus_handle: FocusHandle,
     path_input_focus: FocusHandle,
+    host_select_focus: FocusHandle,
     path_input: TextInputState,
     theme_name: ThemeName,
     directory_mode: DirectoryMode,
@@ -70,6 +71,7 @@ impl DesignSystemGallery {
         Self {
             focus_handle: cx.focus_handle(),
             path_input_focus: cx.focus_handle(),
+            host_select_focus: cx.focus_handle(),
             path_input: TextInputState::new("workspace/local/atc"),
             theme_name: ThemeName::Light,
             directory_mode: DirectoryMode::Code,
@@ -104,37 +106,38 @@ impl DesignSystemGallery {
         cx.notify();
     }
 
-    fn toggle_host_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.host_dropdown_open = !self.host_dropdown_open;
-        if self.host_dropdown_open {
-            self.path_dropdown_open = false;
-            window.focus(&self.focus_handle, cx);
+    fn open_host_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open {
+            return;
         }
-        self.last_action = SharedString::from(if self.host_dropdown_open {
-            "Opened host dropdown"
-        } else {
-            "Closed host dropdown"
-        });
+        self.path_dropdown_open = false;
+        self.host_dropdown_open = true;
+        window.focus(&self.host_select_focus, cx);
+        self.last_action = SharedString::new_static("Opened host dropdown");
         cx.notify();
     }
 
-    fn dismiss_topmost_overlay(&mut self, cx: &mut Context<Self>) -> bool {
+    fn dismiss_topmost_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.modal_open {
             self.modal_open = false;
             self.last_action = SharedString::new_static("Dismissed confirmation modal via Escape");
             cx.notify();
             true
-        } else if self.host_dropdown_open {
+        } else if self.host_dropdown_open && self.host_select_focus.is_focused(window) {
             self.host_dropdown_open = false;
+            window.focus(&self.focus_handle, cx);
             self.last_action = SharedString::new_static("Dismissed host dropdown via Escape");
             cx.notify();
             true
-        } else if self.path_dropdown_open {
+        } else if self.path_dropdown_open && self.path_input_focus.is_focused(window) {
             self.path_dropdown_open = false;
+            window.focus(&self.focus_handle, cx);
             self.last_action = SharedString::new_static("Dismissed path dropdown via Escape");
             cx.notify();
             true
         } else {
+            self.host_dropdown_open = false;
+            self.path_dropdown_open = false;
             false
         }
     }
@@ -814,9 +817,11 @@ impl DesignSystemGallery {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let input_focused = !self.modal_open
-            && !self.host_dropdown_open
-            && self.path_input_focus.is_focused(window);
+        let host_dropdown_open = !self.modal_open
+            && self.host_dropdown_open
+            && self.host_select_focus.is_focused(window);
+        let input_focused =
+            !self.modal_open && !host_dropdown_open && self.path_input_focus.is_focused(window);
         let show_path_dropdown = input_focused && self.path_dropdown_open;
 
         let mut interactive_input =
@@ -849,8 +854,7 @@ impl DesignSystemGallery {
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        if this.dismiss_topmost_overlay(cx) {
-                            window.focus(&this.focus_handle, cx);
+                        if this.dismiss_topmost_overlay(window, cx) {
                             cx.stop_propagation();
                             return;
                         }
@@ -963,16 +967,17 @@ impl DesignSystemGallery {
             .get(self.selected_host)
             .map_or("workstation", |(name, ..)| *name);
         let mut host_picker = SelectTrigger::new("host-select", selected_host_label)
-            .state(if self.host_dropdown_open {
+            .state(if host_dropdown_open {
                 SelectTriggerState::Open
             } else {
                 SelectTriggerState::Closed
             })
+            .focus_handle(&self.host_select_focus)
             .on_click(cx.listener(|this, _e, window, cx| {
-                this.toggle_host_dropdown(window, cx);
+                this.open_host_dropdown(window, cx);
             }));
 
-        if self.host_dropdown_open {
+        if host_dropdown_open {
             let mut menu = DropdownMenu::joined();
             for (idx, (name, endpoint, online)) in SAMPLE_HOSTS.into_iter().enumerate() {
                 let state = if !online {
@@ -989,9 +994,10 @@ impl DesignSystemGallery {
                 )
                 .state(state);
                 if online {
-                    row = row.on_select(cx.listener(move |this, _e, _w, cx| {
+                    row = row.on_select(cx.listener(move |this, _e, window, cx| {
                         this.selected_host = idx;
                         this.host_dropdown_open = false;
+                        window.focus(&this.focus_handle, cx);
                         this.last_action = SharedString::from(format!("Selected host: {name}"));
                         cx.notify();
                     }));
@@ -1172,8 +1178,8 @@ impl Render for DesignSystemGallery {
             .relative()
             .size_full()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if event.keystroke.key == "escape" && this.dismiss_topmost_overlay(cx) {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.dismiss_topmost_overlay(window, cx) {
                     cx.stop_propagation();
                 }
             }))
