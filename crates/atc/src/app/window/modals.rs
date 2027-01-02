@@ -16,7 +16,10 @@ use {
             Space, Stroke, Theme, TypeScale, TypeWeight, format_harness_label,
         },
     },
-    atc_protocol::{ExactPathStatus, MachineName, ProtocolError, RequestOp, ResponseBody, TabId},
+    atc_protocol::{
+        ExactPathStatus, MachineName, ProtocolError, RequestOp, ResponseBody, TabId,
+        WorkspacePathMatches,
+    },
     gpui::{
         Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
         ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
@@ -201,6 +204,22 @@ pub fn classify_host_dropdown_key(key: &str) -> HostDropdownKeyOutcome {
     }
 }
 
+/// Applies a `MatchWorkspacePaths` response strictly when `current_generation == captured_generation`
+/// and `(host, seq)` still match the active `New Workspace` modal.
+pub fn apply_match_response_if_current(
+    modal: &mut NewWorkspaceModalState,
+    current_generation: u64,
+    captured_generation: u64,
+    host: &MachineName,
+    seq: u64,
+    result: Result<WorkspacePathMatches, String>,
+) -> bool {
+    if current_generation != captured_generation {
+        return false;
+    }
+    modal.apply_match_response(host, seq, result)
+}
+
 /// Formats a concise inline validation or completion error caption for the `New Workspace` folder
 /// input whenever [`NewWorkspaceModalState::has_path_error`] holds.
 pub fn format_workspace_path_error(modal: &NewWorkspaceModalState) -> Option<String> {
@@ -366,6 +385,7 @@ impl AtcWindow {
             return;
         };
 
+        let modal_gen = self.overlay_generation;
         let bridge = self.bridge.clone();
         cx.spawn(async move |this, cx| {
             let reply = match bridge
@@ -381,9 +401,17 @@ impl AtcWindow {
             };
             if this
                 .update(cx, |window_state, cx| {
+                    let current_gen = window_state.overlay_generation;
                     if let Some(OverlayState::NewWorkspace(modal)) =
                         window_state.state.overlay_mut()
-                        && modal.apply_match_response(&host, seq, reply)
+                        && apply_match_response_if_current(
+                            modal,
+                            current_gen,
+                            modal_gen,
+                            &host,
+                            seq,
+                            reply,
+                        )
                     {
                         cx.notify();
                     }
@@ -397,12 +425,15 @@ impl AtcWindow {
     }
 
     fn schedule_debounced_match_workspace_paths(&mut self, cx: &mut Context<Self>) {
+        let modal_gen = self.overlay_generation;
         self.match_debounce_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MATCH_PATHS_DEBOUNCE).await;
             if this
                 .update(cx, |window_state, cx| {
                     window_state.match_debounce_task = None;
-                    window_state.dispatch_match_workspace_paths(cx);
+                    if window_state.overlay_generation == modal_gen {
+                        window_state.dispatch_match_workspace_paths(cx);
+                    }
                 })
                 .is_err()
             {
@@ -1308,8 +1339,7 @@ mod tests {
         },
         atc_protocol::{
             BootId, DaemonEvent, DaemonSnapshot, HarnessKind, HomeSubPath, PROTOCOL_VERSION, SeqNo,
-            TabDetails, TabRecord, UtcTimestamp, WorkspaceId, WorkspacePathMatches,
-            WorkspaceRecord,
+            TabDetails, TabRecord, UtcTimestamp, WorkspaceId, WorkspaceRecord,
         },
         std::time::Instant,
     };
@@ -1944,5 +1974,62 @@ mod tests {
             classify_host_dropdown_key("backspace"),
             HostDropdownKeyOutcome::PassThroughToInput
         );
+    }
+
+    #[test]
+    fn apply_match_response_if_current_rejects_stale_overlay_generation_even_with_matching_seq()
+    -> Result<(), ProtocolError> {
+        let a = host("host-a")?;
+        // Simulate a newly opened New Workspace modal whose sequence counter restarted at 1
+        // (matching the seq=1 carried by an in-flight response from a previously closed dialog).
+        let mut new_modal = NewWorkspaceModalState::new(Some(&a), &[&a]);
+        let Some((req_host, seq, _)) = new_modal.begin_match_request() else {
+            panic!("expected match request");
+        };
+        assert_eq!(seq, 1);
+
+        let stale_payload = WorkspacePathMatches {
+            normalized_sub_path: sub("stale/path")?,
+            exact_status: ExactPathStatus::NewFolder,
+            matches: Vec::new(),
+        };
+        assert!(!apply_match_response_if_current(
+            &mut new_modal,
+            2,
+            1,
+            &req_host,
+            seq,
+            Ok(stale_payload),
+        ));
+        assert_eq!(new_modal.latest_matches(), None);
+        assert_eq!(new_modal.match_error(), None);
+
+        // Stale error from a closed dialog must also be ignored.
+        assert!(!apply_match_response_if_current(
+            &mut new_modal,
+            2,
+            1,
+            &req_host,
+            seq,
+            Err("stale error".to_owned()),
+        ));
+        assert_eq!(new_modal.match_error(), None);
+
+        // Matching overlay generation and (host, seq) applies cleanly.
+        let fresh_payload = WorkspacePathMatches {
+            normalized_sub_path: sub("fresh/path")?,
+            exact_status: ExactPathStatus::ExistingDirectory,
+            matches: Vec::new(),
+        };
+        assert!(apply_match_response_if_current(
+            &mut new_modal,
+            2,
+            2,
+            &req_host,
+            seq,
+            Ok(fresh_payload.clone()),
+        ));
+        assert_eq!(new_modal.latest_matches(), Some(&fresh_payload));
+        Ok(())
     }
 }

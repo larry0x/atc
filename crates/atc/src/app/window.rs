@@ -7,9 +7,9 @@ mod modals;
 
 pub use modals::{
     DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, HostDropdownKeyOutcome, PendingSelection,
-    advance_machine_session_epochs, classify_host_dropdown_key, cycle_new_tab_option,
-    format_workspace_path_error, new_tab_option_visual, purge_terminal_generations,
-    resolve_host_trigger_state, resolve_new_workspace_input_state,
+    advance_machine_session_epochs, apply_match_response_if_current, classify_host_dropdown_key,
+    cycle_new_tab_option, format_workspace_path_error, new_tab_option_visual,
+    purge_terminal_generations, resolve_host_trigger_state, resolve_new_workspace_input_state,
     should_record_terminal_generation,
 };
 use {
