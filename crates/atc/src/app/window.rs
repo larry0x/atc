@@ -31,8 +31,8 @@ use {
     },
     gpui::{
         Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-        MouseDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-        Task, Window, WindowControlArea, deferred, div,
+        MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString,
+        StatefulInteractiveElement, Styled, Task, Window, WindowControlArea, deferred, div,
     },
     std::{collections::BTreeMap, time::Instant},
 };
@@ -129,6 +129,7 @@ pub struct AtcWindow {
     bridge: BridgeHandle,
     focus_handle: FocusHandle,
     path_input_focus: FocusHandle,
+    path_list_scroll: ScrollHandle,
     directory_mode: DirectoryMode,
     overlay_generation: u64,
     match_debounce_task: Option<Task<()>>,
@@ -232,6 +233,7 @@ impl AtcWindow {
             bridge,
             focus_handle,
             path_input_focus,
+            path_list_scroll: ScrollHandle::new(),
             directory_mode: DirectoryMode::Code,
             overlay_generation: 0,
             match_debounce_task: None,

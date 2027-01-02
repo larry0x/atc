@@ -22,7 +22,8 @@ use {
     },
     gpui::{
         Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-        ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, deferred, div,
+        ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
+        deferred, div,
     },
     std::{collections::BTreeMap, time::Duration},
 };
@@ -304,6 +305,7 @@ impl AtcWindow {
         self.bump_overlay_generation();
         self.suppress_next_scrim_mouse_down = false;
         self.match_debounce_task = None;
+        self.path_list_scroll = ScrollHandle::new();
         self.state.open_new_workspace_modal();
         window.focus(&self.path_input_focus, cx);
         self.dispatch_match_workspace_paths(cx);
@@ -413,6 +415,7 @@ impl AtcWindow {
                             reply,
                         )
                     {
+                        window_state.path_list_scroll = ScrollHandle::new();
                         cx.notify();
                     }
                 })
@@ -699,20 +702,24 @@ impl AtcWindow {
 
         if key == "down" || key == "up" {
             cx.stop_propagation();
-            let needs_fetch = {
+            let (highlighted, needs_fetch) = {
                 let Some(OverlayState::NewWorkspace(modal)) = self.state.overlay_mut() else {
                     return;
                 };
                 if modal.open_dropdown() != NewWorkspaceDropdown::Path {
                     modal.open_path_dropdown();
                 }
-                if key == "down" {
-                    let _ = modal.highlight_next();
+                let highlighted = if key == "down" {
+                    modal.highlight_next()
                 } else {
-                    let _ = modal.highlight_prev();
-                }
-                modal.latest_matches().is_none() && modal.match_error().is_none()
+                    modal.highlight_prev()
+                };
+                let needs_fetch = modal.latest_matches().is_none() && modal.match_error().is_none();
+                (highlighted, needs_fetch)
             };
+            if let Some(idx) = highlighted {
+                self.path_list_scroll.scroll_to_item(idx);
+            }
             if needs_fetch {
                 self.match_debounce_task = None;
                 self.dispatch_match_workspace_paths(cx);
@@ -1067,6 +1074,7 @@ impl AtcWindow {
                 .w_full()
                 .max_h(LayoutMetric::DropdownMaxH.px())
                 .overflow_y_scroll()
+                .track_scroll(&self.path_list_scroll)
                 .flex()
                 .flex_col();
 
