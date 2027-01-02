@@ -66,9 +66,10 @@ pub use {
         resolve_mode_segment_style, resolve_split_toggle_style,
     },
     chrome::{
-        SidebarTopBar, SidebarTopBarLayout, SidebarWindowControls, TAB_STRIP_FADE_SLICE_COUNT,
-        TabStripOverflowFade, handle_titlebar_mouse_down, resolve_sidebar_top_bar_layout,
-        tab_strip_fade_alphas,
+        ALL_RESIZE_EDGES, SidebarTopBar, SidebarTopBarLayout, SidebarWindowControls,
+        TAB_STRIP_FADE_SLICE_COUNT, TabStripOverflowFade, active_resize_edges,
+        client_window_resize_handles, cursor_style_for_resize_edge, handle_titlebar_mouse_down,
+        is_resize_edge_active, resolve_sidebar_top_bar_layout, tab_strip_fade_alphas,
     },
     icons::{AtcAssetSource, IconName},
     input::{

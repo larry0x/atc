@@ -9,11 +9,134 @@ use {
         tokens::{LayoutMetric, Radius, Space, Stroke},
     },
     gpui::{
-        App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-        ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
-        WindowControlArea, div,
+        AnyElement, App, ClickEvent, CursorStyle, Decorations, ElementId, InteractiveElement,
+        IntoElement, MouseButton, MouseDownEvent, ParentElement, RenderOnce, ResizeEdge,
+        SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div,
     },
 };
+
+/// All eight client-side window resize handles (four straight edges followed by four corners).
+pub const ALL_RESIZE_EDGES: [ResizeEdge; 8] = [
+    ResizeEdge::Top,
+    ResizeEdge::Right,
+    ResizeEdge::Bottom,
+    ResizeEdge::Left,
+    ResizeEdge::TopLeft,
+    ResizeEdge::TopRight,
+    ResizeEdge::BottomRight,
+    ResizeEdge::BottomLeft,
+];
+
+/// Maps a [`ResizeEdge`] to the corresponding directional GPUI [`CursorStyle`].
+pub const fn cursor_style_for_resize_edge(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+/// Returns `true` strictly when client-side resize handle `edge` should be active for a window.
+///
+/// Disabled whenever the window is non-resizable, maximized, fullscreen, uses server-side
+/// decorations (including macOS), or has an edge/corner pinned by compositor tiling.
+pub const fn is_resize_edge_active(
+    edge: ResizeEdge,
+    decorations: Decorations,
+    is_resizable: bool,
+    is_maximized: bool,
+    is_fullscreen: bool,
+) -> bool {
+    if !is_resizable || is_maximized || is_fullscreen {
+        return false;
+    }
+    let Decorations::Client { tiling } = decorations else {
+        return false;
+    };
+    match edge {
+        ResizeEdge::Top => !tiling.top,
+        ResizeEdge::Right => !tiling.right,
+        ResizeEdge::Bottom => !tiling.bottom,
+        ResizeEdge::Left => !tiling.left,
+        ResizeEdge::TopLeft => !tiling.top && !tiling.left,
+        ResizeEdge::TopRight => !tiling.top && !tiling.right,
+        ResizeEdge::BottomRight => !tiling.bottom && !tiling.right,
+        ResizeEdge::BottomLeft => !tiling.bottom && !tiling.left,
+    }
+}
+
+/// Collects all active client-side [`ResizeEdge`] handles in canonical [`ALL_RESIZE_EDGES`] order.
+pub fn active_resize_edges(
+    decorations: Decorations,
+    is_resizable: bool,
+    is_maximized: bool,
+    is_fullscreen: bool,
+) -> Vec<ResizeEdge> {
+    ALL_RESIZE_EDGES
+        .into_iter()
+        .filter(|&edge| {
+            is_resize_edge_active(edge, decorations, is_resizable, is_maximized, is_fullscreen)
+        })
+        .collect()
+}
+
+/// Builds non-overlapping `.absolute()` client-side resize hit areas around the window perimeter
+/// for X11/Wayland windows running under `Decorations::Client`.
+///
+/// Returns an empty `Vec` on macOS and any server-decorated, maximized, fullscreen, or
+/// non-resizable window. Straight edges are `4px` (`Space::Space1`) thick and inset by `8px`
+/// (`Space::Space2`) at each corner so `8×8px` corner handles never overlap straight edges.
+pub fn client_window_resize_handles(window: &Window) -> Vec<AnyElement> {
+    let edges = active_resize_edges(
+        window.window_decorations(),
+        window.is_resizable(),
+        window.is_maximized(),
+        window.is_fullscreen(),
+    );
+
+    edges
+        .into_iter()
+        .map(|edge| {
+            let base = div().absolute();
+            let positioned = match edge {
+                ResizeEdge::Top => base
+                    .top_0()
+                    .left(Space::Space2.px())
+                    .right(Space::Space2.px())
+                    .h(Space::Space1.px()),
+                ResizeEdge::Bottom => base
+                    .bottom_0()
+                    .left(Space::Space2.px())
+                    .right(Space::Space2.px())
+                    .h(Space::Space1.px()),
+                ResizeEdge::Left => base
+                    .left_0()
+                    .top(Space::Space2.px())
+                    .bottom(Space::Space2.px())
+                    .w(Space::Space1.px()),
+                ResizeEdge::Right => base
+                    .right_0()
+                    .top(Space::Space2.px())
+                    .bottom(Space::Space2.px())
+                    .w(Space::Space1.px()),
+                ResizeEdge::TopLeft => base.top_0().left_0().size(Space::Space2.px()),
+                ResizeEdge::TopRight => base.top_0().right_0().size(Space::Space2.px()),
+                ResizeEdge::BottomLeft => base.bottom_0().left_0().size(Space::Space2.px()),
+                ResizeEdge::BottomRight => base.bottom_0().right_0().size(Space::Space2.px()),
+            };
+
+            positioned
+                .occlude()
+                .cursor(cursor_style_for_resize_edge(edge))
+                .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                    cx.stop_propagation();
+                    window.start_window_resize(edge);
+                })
+                .into_any_element()
+        })
+        .collect()
+}
 
 /// Handles `MouseButton::Left` mouse-down events on empty titlebar drag areas uniformly across
 /// macOS (where `app_owns_titlebar_drag` is enabled) and Linux (`WindowDecorations::Client`).
@@ -319,7 +442,130 @@ impl RenderOnce for TabStripOverflowFade {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {super::*, gpui::Tiling};
+
+    #[test]
+    fn cursor_style_maps_all_eight_resize_edges_accurately() {
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::Top),
+            CursorStyle::ResizeUpDown
+        );
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::Bottom),
+            CursorStyle::ResizeUpDown
+        );
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::Left),
+            CursorStyle::ResizeLeftRight
+        );
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::Right),
+            CursorStyle::ResizeLeftRight
+        );
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::TopLeft),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::BottomRight),
+            CursorStyle::ResizeUpLeftDownRight
+        );
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::TopRight),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+        assert_eq!(
+            cursor_style_for_resize_edge(ResizeEdge::BottomLeft),
+            CursorStyle::ResizeUpRightDownLeft
+        );
+    }
+
+    #[test]
+    fn resize_edge_activation_respects_decorations_tiling_and_window_state() {
+        let untiled = Decorations::Client {
+            tiling: Tiling::default(),
+        };
+
+        // Untiled resizable client-decorated window enables all 8 handles.
+        assert_eq!(
+            active_resize_edges(untiled, true, false, false),
+            ALL_RESIZE_EDGES.to_vec()
+        );
+        for edge in ALL_RESIZE_EDGES {
+            assert!(is_resize_edge_active(edge, untiled, true, false, false));
+        }
+
+        // Server decorations, non-resizable, maximized, and fullscreen disable all handles.
+        assert!(active_resize_edges(Decorations::Server, true, false, false).is_empty());
+        assert!(active_resize_edges(untiled, false, false, false).is_empty());
+        assert!(active_resize_edges(untiled, true, true, false).is_empty());
+        assert!(active_resize_edges(untiled, true, false, true).is_empty());
+
+        // Partially tiled (top + left pinned) disables Top, Left, TopLeft, TopRight, BottomLeft,
+        // leaving solely Right, Bottom, and BottomRight active.
+        let top_left_tiled = Decorations::Client {
+            tiling: Tiling {
+                top: true,
+                left: true,
+                bottom: false,
+                right: false,
+            },
+        };
+        assert_eq!(
+            active_resize_edges(top_left_tiled, true, false, false),
+            vec![
+                ResizeEdge::Right,
+                ResizeEdge::Bottom,
+                ResizeEdge::BottomRight,
+            ]
+        );
+        assert!(!is_resize_edge_active(
+            ResizeEdge::Top,
+            top_left_tiled,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_resize_edge_active(
+            ResizeEdge::Left,
+            top_left_tiled,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_resize_edge_active(
+            ResizeEdge::TopLeft,
+            top_left_tiled,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_resize_edge_active(
+            ResizeEdge::TopRight,
+            top_left_tiled,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_resize_edge_active(
+            ResizeEdge::BottomLeft,
+            top_left_tiled,
+            true,
+            false,
+            false
+        ));
+
+        // Fully tiled disables all 8 handles.
+        let fully_tiled = Decorations::Client {
+            tiling: Tiling {
+                top: true,
+                left: true,
+                bottom: true,
+                right: true,
+            },
+        };
+        assert!(active_resize_edges(fully_tiled, true, false, false).is_empty());
+    }
 
     #[test]
     fn sidebar_window_controls_platform_default_matches_target_os() {

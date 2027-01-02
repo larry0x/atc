@@ -13,7 +13,7 @@ use {
             LayoutMetric, ModeToggler, Pill, Radius, SidebarTopBar, SortButton, Space, SplitMode,
             Stroke, Tab, TabKind, TabStripOverflowFade, Theme, TypeScale, TypeWeight,
             WorkspaceCloseState, WorkspaceContextMenu, WorkspaceRow, WorkspaceRowState,
-            clamp_popover_origin, handle_titlebar_mouse_down,
+            clamp_popover_origin, client_window_resize_handles, handle_titlebar_mouse_down,
         },
         config::MachineConfig,
     },
@@ -1069,7 +1069,8 @@ impl Render for AtcWindow {
             .flex()
             .flex_row()
             .child(self.render_sidebar(&theme, cx))
-            .child(self.render_main_area(&theme, cx));
+            .child(self.render_main_area(&theme, cx))
+            .children(client_window_resize_handles(window));
 
         match self.state.overlay() {
             Some(OverlayState::WorkspaceContextMenu {
