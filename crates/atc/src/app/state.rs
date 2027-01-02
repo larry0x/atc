@@ -121,6 +121,7 @@ pub struct AppUpdateEffects {
 pub struct AppState {
     machines: Vec<MachineReplica>,
     applied_update_seq: BridgeUpdateSeq,
+    pending_resync: bool,
     selected_workspace: Option<WorkspaceKey>,
     active_tab_by_workspace: BTreeMap<WorkspaceKey, TabId>,
     split_mode: SplitMode,
@@ -148,6 +149,7 @@ impl AppState {
         Self {
             machines: replicas,
             applied_update_seq: BridgeUpdateSeq::ZERO,
+            pending_resync: false,
             selected_workspace: None,
             active_tab_by_workspace: BTreeMap::new(),
             split_mode: SplitMode::Split,
@@ -161,6 +163,12 @@ impl AppState {
     /// Returns the latest worker-side [`BridgeUpdateSeq`] watermark applied to this state.
     pub const fn applied_update_seq(&self) -> BridgeUpdateSeq {
         self.applied_update_seq
+    }
+
+    /// Returns `true` when a snapshot resynchronization was requested (via `Lagged` or reducer
+    /// mismatch) and has not yet been satisfied by an up-to-date [`BridgeViewSnapshot`].
+    pub const fn has_pending_resync(&self) -> bool {
+        self.pending_resync
     }
 
     /// Returns all configured machine replicas in configured `[[machines]]` order.
@@ -316,6 +324,9 @@ impl AppState {
             },
         }
 
+        if effects.needs_snapshot_resync {
+            self.pending_resync = true;
+        }
         self.reconcile_selection();
         effects
     }
@@ -324,12 +335,19 @@ impl AppState {
     /// machine order, reporting removed tabs and workspaces, and reconciling selection and overlays.
     ///
     /// Discards stale snapshots whose [`BridgeViewSnapshot::update_seq`] is strictly less than
-    /// [`Self::applied_update_seq`].
+    /// [`Self::applied_update_seq`]. If a recovery resync is still pending
+    /// ([`Self::has_pending_resync`]), preserves `pending_resync` and returns
+    /// `needs_snapshot_resync = true` so the caller retries fetching a newer snapshot rather than
+    /// silently abandoning recovery.
     pub fn apply_view_snapshot(&mut self, view: &BridgeViewSnapshot) -> AppUpdateEffects {
         if view.update_seq() < self.applied_update_seq {
-            return AppUpdateEffects::default();
+            return AppUpdateEffects {
+                needs_snapshot_resync: self.pending_resync,
+                ..AppUpdateEffects::default()
+            };
         }
         self.applied_update_seq = view.update_seq();
+        self.pending_resync = false;
         let mut effects = AppUpdateEffects::default();
 
         for replica in &mut self.machines {
@@ -1506,6 +1524,166 @@ mod tests {
         assert!(!fx_next.needs_snapshot_resync);
         assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(11));
         assert_eq!(app.workspace_open_tab_count(&ws_key), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_recovery_snapshot_preserves_pending_resync_and_signals_retry()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let cfgs = vec![
+            machine_cfg("host-a", "tcp://100.64.0.1:7640")?,
+            machine_cfg("host-b", "tcp://100.64.0.2:7640")?,
+        ];
+        let host_a = MachineName::try_new("host-a")?;
+        let host_b = MachineName::try_new("host-b")?;
+        let t0 = Instant::now();
+
+        let mut app = AppState::from_machines(&cfgs);
+        assert!(!app.has_pending_resync());
+
+        // Both machines start online at watermarks 1 and 2.
+        let _ = app.apply_bridge_update(
+            &online_update(1, &host_a, 1, DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws(1, "a-1", 10, 10)?],
+                tabs: Vec::new(),
+            })?,
+            t0,
+        );
+        let _ = app.apply_bridge_update(
+            &online_update(2, &host_b, 1, DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws(2, "b-1", 20, 20)?],
+                tabs: Vec::new(),
+            })?,
+            t0,
+        );
+
+        // Unsolicited stale snapshot while no resync is pending returns needs_snapshot_resync == false.
+        let mut bridge = ClientBridgeState::from_machines(&cfgs)?;
+        for (machine, boot, snap) in [
+            (&host_a, "boot-a", DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws(1, "a-1", 10, 10)?, ws(3, "a-recovered", 30, 30)?],
+                tabs: Vec::new(),
+            }),
+            (&host_b, "boot-b", DaemonSnapshot {
+                configured_harnesses: Vec::new(),
+                workspaces: vec![ws(2, "b-1", 20, 20)?],
+                tabs: Vec::new(),
+            }),
+        ] {
+            let _ = bridge.on_transport_connected(machine)?;
+            let hello = bridge.on_server_frame(
+                machine,
+                ServerFrame::Control(ServerControl::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    machine_name: machine.clone(),
+                    boot_id: BootId::try_new(boot)?,
+                }),
+                t0,
+            )?;
+            let Some(crate::bridge::BridgeAction {
+                action:
+                    crate::bridge::MachineAction::SendFrame(ClientFrame::Control(
+                        ClientControl::Request {
+                            id: snap_id,
+                            op: RequestOp::GetSnapshot,
+                        },
+                    )),
+                ..
+            }) = hello.actions.first()
+            else {
+                return Err("expected GetSnapshot request".into());
+            };
+            let _ = bridge.on_server_frame(
+                machine,
+                ServerFrame::Control(ServerControl::Response {
+                    id: *snap_id,
+                    result: Ok(ResponseBody::Snapshot {
+                        seq: SeqNo::new(2),
+                        snapshot: snap,
+                    }),
+                }),
+                t0,
+            )?;
+        }
+
+        let unsolicited_stale = BridgeViewSnapshot::from_state_and_attachments(
+            &bridge,
+            &BTreeMap::new(),
+            BridgeUpdateSeq::new(1),
+        );
+        let fx_unsolicited = app.apply_view_snapshot(&unsolicited_stale);
+        assert!(!fx_unsolicited.needs_snapshot_resync);
+        assert!(!app.has_pending_resync());
+
+        // Lagged arrives at watermark 5 -> sets pending_resync = true.
+        let fx_lag =
+            app.apply_bridge_update(&sequenced(5, BridgeUpdate::Lagged { dropped_count: 3 }), t0);
+        assert!(fx_lag.needs_snapshot_resync);
+        assert!(app.has_pending_resync());
+
+        // Worker captures recovery snapshot at watermark 10 (including host-a's missing workspace a-recovered).
+        let view_at_10 = BridgeViewSnapshot::from_state_and_attachments(
+            &bridge,
+            &BTreeMap::new(),
+            BridgeUpdateSeq::new(10),
+        );
+
+        // Before applying view_at_10, caller applies update 11 from host-b (adding b-2).
+        let ws_b2 = ws(4, "b-2", 40, 40)?;
+        let fx_b = app.apply_bridge_update(
+            &sequenced(11, BridgeUpdate::DaemonEventApplied {
+                machine: host_b.clone(),
+                seq: SeqNo::new(2),
+                event: DaemonEvent::WorkspaceUpserted {
+                    workspace: ws_b2.clone(),
+                },
+            }),
+            t0,
+        );
+        assert!(!fx_b.needs_snapshot_resync);
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(11));
+        assert!(app.has_pending_resync());
+
+        // Applying view_at_10 (< 11) rejects the stale snapshot WITHOUT abandoning recovery:
+        // returns needs_snapshot_resync == true, keeps pending_resync == true, and keeps host-b's b-2.
+        let fx_stale_recovery = app.apply_view_snapshot(&view_at_10);
+        assert!(fx_stale_recovery.needs_snapshot_resync);
+        assert!(app.has_pending_resync());
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(11));
+        assert!(app.sorted_workspaces().iter().any(|item| {
+            item.machine_name == &host_b && item.workspace.workspace_id == ws_b2.workspace_id
+        }));
+
+        // Retried snapshot at watermark 11 (including both host-a's a-recovered and host-b's b-2)
+        // succeeds, clears pending_resync, and restores host-a cleanly.
+        let _ = bridge.on_server_frame(
+            &host_b,
+            ServerFrame::Control(ServerControl::Event {
+                seq: SeqNo::new(3),
+                event: DaemonEvent::WorkspaceUpserted {
+                    workspace: ws_b2.clone(),
+                },
+            }),
+            t0,
+        )?;
+        let view_at_11 = BridgeViewSnapshot::from_state_and_attachments(
+            &bridge,
+            &BTreeMap::new(),
+            BridgeUpdateSeq::new(11),
+        );
+        let fx_recovered = app.apply_view_snapshot(&view_at_11);
+        assert!(!fx_recovered.needs_snapshot_resync);
+        assert!(!app.has_pending_resync());
+        assert_eq!(app.applied_update_seq(), BridgeUpdateSeq::new(11));
+        assert!(app.sorted_workspaces().iter().any(|item| {
+            item.machine_name == &host_a && item.workspace.sub_path.as_str() == "a-recovered"
+        }));
+        assert!(app.sorted_workspaces().iter().any(|item| {
+            item.machine_name == &host_b && item.workspace.workspace_id == ws_b2.workspace_id
+        }));
         Ok(())
     }
 
