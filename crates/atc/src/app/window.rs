@@ -32,22 +32,23 @@ use {
     gpui::{
         Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
         MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString,
-        StatefulInteractiveElement, Styled, Task, TextLayout, Window, WindowControlArea, deferred,
-        div,
+        StatefulInteractiveElement, Styled, Task, Window, WindowControlArea, deferred, div,
     },
     std::{
         cell::{Cell, RefCell},
-        collections::{BTreeMap, HashMap},
+        collections::BTreeMap,
         rc::Rc,
         time::Instant,
     },
 };
 pub use {
     agent::{
-        AgentTextSelection, build_plain_text_runs, build_styled_runs_from_markdown_spans,
-        extract_selected_slice, format_fresh_agent_placeholder, format_thought_preview,
+        AgentTextSelection, BlockHitTarget, OrderedBlockSelection, RenderedTextBlock,
+        TextBlockRect, TextBlockSpan, build_plain_text_runs, build_styled_runs_from_markdown_spans,
+        compute_block_highlight_ranges, extract_selected_blocks_text, extract_selected_slice,
+        format_fresh_agent_placeholder, format_thought_preview, hit_test_blocks_for_point,
         is_agent_copy_shortcut, resolve_empty_timeline_placeholder,
-        resolve_sticky_bottom_after_scroll,
+        resolve_ordered_block_selection, resolve_sticky_bottom_after_scroll,
     },
     modals::{
         DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS, HostDropdownKeyOutcome, PendingSelection,
@@ -210,7 +211,7 @@ pub struct AtcWindow {
     terminal_input_tasks: BTreeMap<TabKey, Task<()>>,
     agents: AgentTabStore,
     last_active_agent_tab: Option<TabKey>,
-    agent_text_layouts: Rc<RefCell<HashMap<SharedString, (String, TextLayout)>>>,
+    agent_text_blocks: Rc<RefCell<Vec<RenderedTextBlock>>>,
     agent_selection: Option<AgentTextSelection>,
     agent_selecting: bool,
     _bridge_updates_task: Task<()>,
@@ -413,7 +414,7 @@ impl AtcWindow {
             terminal_input_tasks: BTreeMap::new(),
             agents: AgentTabStore::new(),
             last_active_agent_tab: None,
-            agent_text_layouts: Rc::new(RefCell::new(HashMap::new())),
+            agent_text_blocks: Rc::new(RefCell::new(Vec::new())),
             agent_selection: None,
             agent_selecting: false,
             _bridge_updates_task: bridge_updates_task,

@@ -27,11 +27,16 @@ use {
     },
     core::ops::Range,
     gpui::{
-        AnyElement, ClipboardItem, Context, Font, FontFeatures, FontStyle, FontWeight,
+        AnyElement, Bounds, ClipboardItem, Context, Font, FontFeatures, FontStyle, FontWeight,
         InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
         MouseUpEvent, ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
-        StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextRun,
-        UnderlineStyle, Window, div,
+        StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextLayout, TextRun,
+        UnderlineStyle, Window, canvas, div,
+    },
+    std::{
+        cell::Cell,
+        collections::{HashMap, HashSet},
+        rc::Rc,
     },
 };
 
@@ -43,21 +48,299 @@ const MAX_AGENT_LOAD_RETRIES: usize = 3;
 /// auto-scroll.
 const STICKY_BOTTOM_TOLERANCE_PX: f32 = 8.0;
 
-/// Active text highlight selection within one rendered selectable block of an Agent tab timeline.
+/// Selection scope identifier shared by all non-nested main timeline blocks (prompts, assistant
+/// paragraphs, headings, blockquotes, lists, fenced code blocks, tables, and expanded thoughts).
+const TIMELINE_SELECTION_SCOPE: &str = "timeline";
+
+/// Active text highlight selection spanning one or more rendered blocks within one selection scope
+/// of an Agent tab timeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTextSelection {
     pub tab_key: TabKey,
-    pub block_id: SharedString,
+    pub scope_id: SharedString,
+    pub anchor_block_id: SharedString,
     pub anchor_byte: usize,
+    pub head_block_id: SharedString,
     pub head_byte: usize,
 }
 
-impl AgentTextSelection {
-    /// Returns the normalized non-empty byte range (`start < end`) of this selection, if any.
-    pub fn range(&self) -> Option<Range<usize>> {
-        let start = self.anchor_byte.min(self.head_byte);
-        let end = self.anchor_byte.max(self.head_byte);
-        (start < end).then_some(start..end)
+/// One rendered selectable text block tracked in top-to-bottom paint order for hit-testing and
+/// multi-line / multi-block selection extraction.
+pub struct RenderedTextBlock {
+    pub block_id: SharedString,
+    pub scope_id: SharedString,
+    pub text: String,
+    pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub layout: Option<TextLayout>,
+}
+
+/// Pure metadata slice for one selectable text block used by multi-block selection helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextBlockSpan<'a> {
+    pub block_id: &'a str,
+    pub scope_id: &'a str,
+    pub text: &'a str,
+}
+
+/// Normalized ordered selection endpoints across [`TextBlockSpan`] indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderedBlockSelection {
+    pub start_idx: usize,
+    pub start_byte: usize,
+    pub end_idx: usize,
+    pub end_byte: usize,
+}
+
+/// Pure hit-test geometry for one prepainted selectable text block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextBlockRect {
+    pub index: usize,
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
+/// Target block and clamping rule returned by [`hit_test_blocks_for_point`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockHitTarget {
+    /// Pointer lies within `[top, bottom]` of `index`; resolve exact byte offset via layout.
+    Inside(usize),
+    /// Pointer lies above `index`; clamp byte offset to `0`.
+    ClampStart(usize),
+    /// Pointer lies below `index`; clamp byte offset to `text.len()`.
+    ClampEnd(usize),
+}
+
+/// Per-frame precomputed selection highlights for all spanned blocks inside the active Agent tab.
+struct ActiveBlockHighlights {
+    ranges: HashMap<SharedString, Range<usize>>,
+    selected_empty_blocks: HashSet<SharedString>,
+}
+
+impl ActiveBlockHighlights {
+    fn empty() -> Self {
+        Self {
+            ranges: HashMap::new(),
+            selected_empty_blocks: HashSet::new(),
+        }
+    }
+
+    fn range_for(&self, block_id: &SharedString) -> Option<Range<usize>> {
+        self.ranges.get(block_id).cloned()
+    }
+
+    fn is_empty_block_selected(&self, block_id: &SharedString) -> bool {
+        self.selected_empty_blocks.contains(block_id)
+    }
+}
+
+/// Resolves normalized, UTF-8-clamped ordered endpoints `(start_idx, start_byte)..=(end_idx, end_byte)`
+/// for `selection` across `blocks`, handling both forward and upward/backward drags and returning
+/// `None` when either endpoint is missing or the selection is zero-length.
+pub fn resolve_ordered_block_selection(
+    selection: &AgentTextSelection,
+    blocks: &[TextBlockSpan<'_>],
+) -> Option<OrderedBlockSelection> {
+    let scope = selection.scope_id.as_ref();
+    let anchor_idx = blocks
+        .iter()
+        .position(|b| b.scope_id == scope && b.block_id == selection.anchor_block_id.as_ref())?;
+    let head_idx = blocks
+        .iter()
+        .position(|b| b.scope_id == scope && b.block_id == selection.head_block_id.as_ref())?;
+
+    let anchor_byte = clamp_cursor_to_char_boundary(blocks[anchor_idx].text, selection.anchor_byte);
+    let head_byte = clamp_cursor_to_char_boundary(blocks[head_idx].text, selection.head_byte);
+
+    if anchor_idx < head_idx {
+        Some(OrderedBlockSelection {
+            start_idx: anchor_idx,
+            start_byte: anchor_byte,
+            end_idx: head_idx,
+            end_byte: head_byte,
+        })
+    } else if anchor_idx > head_idx {
+        Some(OrderedBlockSelection {
+            start_idx: head_idx,
+            start_byte: head_byte,
+            end_idx: anchor_idx,
+            end_byte: anchor_byte,
+        })
+    } else {
+        let start_byte = anchor_byte.min(head_byte);
+        let end_byte = anchor_byte.max(head_byte);
+        (start_byte < end_byte).then_some(OrderedBlockSelection {
+            start_idx: anchor_idx,
+            start_byte,
+            end_idx: anchor_idx,
+            end_byte,
+        })
+    }
+}
+
+/// Computes per-block highlight byte ranges and selected empty-line ids across all blocks spanned
+/// by `selection` within `selection.scope_id`.
+pub fn compute_block_highlight_ranges(
+    selection: &AgentTextSelection,
+    blocks: &[TextBlockSpan<'_>],
+) -> (HashMap<SharedString, Range<usize>>, HashSet<SharedString>) {
+    let mut ranges = HashMap::new();
+    let mut selected_empty = HashSet::new();
+
+    let Some(ordered) = resolve_ordered_block_selection(selection, blocks) else {
+        return (ranges, selected_empty);
+    };
+
+    let scope = selection.scope_id.as_ref();
+    for (idx, block) in blocks
+        .iter()
+        .enumerate()
+        .skip(ordered.start_idx)
+        .take(ordered.end_idx - ordered.start_idx + 1)
+    {
+        if block.scope_id != scope {
+            continue;
+        }
+        let key = SharedString::from(block.block_id.to_owned());
+        if block.text.is_empty() {
+            if ordered.start_idx < ordered.end_idx && idx < ordered.end_idx {
+                let _ = selected_empty.insert(key);
+            }
+            continue;
+        }
+        let start = if idx == ordered.start_idx {
+            ordered.start_byte
+        } else {
+            0
+        };
+        let end = if idx == ordered.end_idx {
+            ordered.end_byte
+        } else {
+            block.text.len()
+        };
+        if start < end {
+            let _ = ranges.insert(key, start..end);
+        }
+    }
+
+    (ranges, selected_empty)
+}
+
+/// Extracts the full selected text across all spanned blocks in `selection.scope_id`, joining
+/// consecutive blocks with `'\n'` and preserving empty intermediate lines (`""` -> `"\n\n"`).
+pub fn extract_selected_blocks_text(
+    selection: &AgentTextSelection,
+    blocks: &[TextBlockSpan<'_>],
+) -> Option<String> {
+    let ordered = resolve_ordered_block_selection(selection, blocks)?;
+    let scope = selection.scope_id.as_ref();
+
+    if ordered.start_idx == ordered.end_idx {
+        let block = blocks.get(ordered.start_idx)?;
+        return block
+            .text
+            .get(ordered.start_byte..ordered.end_byte)
+            .filter(|slice| !slice.is_empty())
+            .map(str::to_owned);
+    }
+
+    let mut out = String::new();
+    let mut emitted_any = false;
+    for (idx, block) in blocks
+        .iter()
+        .enumerate()
+        .skip(ordered.start_idx)
+        .take(ordered.end_idx - ordered.start_idx + 1)
+    {
+        if block.scope_id != scope {
+            continue;
+        }
+        if emitted_any {
+            out.push('\n');
+        }
+        emitted_any = true;
+        let slice = if idx == ordered.start_idx {
+            block.text.get(ordered.start_byte..).unwrap_or("")
+        } else if idx == ordered.end_idx {
+            block.text.get(..ordered.end_byte).unwrap_or("")
+        } else {
+            block.text
+        };
+        out.push_str(slice);
+    }
+
+    (!out.is_empty()).then_some(out)
+}
+
+/// Hit-tests `(x, y)` against prepainted [`TextBlockRect`] geometries within one selection scope:
+/// - Inside `[top, bottom]` (breaking horizontal ties for table rows by nearest `x`) -> `Inside`.
+/// - Above the topmost block -> `ClampStart` on the first topmost block.
+/// - Below the bottommost block -> `ClampEnd` on the last bottommost block.
+/// - Inside an inter-block vertical gap -> `ClampEnd` on the block above or `ClampStart` on the
+///   block below, whichever edge is vertically closer.
+pub fn hit_test_blocks_for_point(
+    x: f32,
+    y: f32,
+    rects: &[TextBlockRect],
+) -> Option<BlockHitTarget> {
+    if rects.is_empty() || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+
+    // 1. Check blocks whose vertical span contains `y` (handles multi-column table rows cleanly).
+    let mut best_inside: Option<(f32, usize)> = None;
+    for rect in rects {
+        if y >= rect.top && y <= rect.bottom {
+            let horiz_dist = if x < rect.left {
+                rect.left - x
+            } else if x > rect.right {
+                x - rect.right
+            } else {
+                0.0
+            };
+            if best_inside.is_none_or(|(best_dist, _)| horiz_dist < best_dist) {
+                best_inside = Some((horiz_dist, rect.index));
+            }
+        }
+    }
+    if let Some((_, idx)) = best_inside {
+        return Some(BlockHitTarget::Inside(idx));
+    }
+
+    // 2. Find closest block strictly above `y` (max `bottom < y`) and closest strictly below `y`
+    //    (min `top > y`).
+    let mut above: Option<(f32, usize)> = None;
+    let mut below: Option<(f32, usize)> = None;
+    for rect in rects {
+        if rect.bottom < y {
+            let dist = y - rect.bottom;
+            // For equal distances (e.g. cells on the same row above), prefer the rightmost/last
+            // block in paint order so clamping to end reaches the end of that row.
+            if above.is_none_or(|(best_dist, _)| dist <= best_dist) {
+                above = Some((dist, rect.index));
+            }
+        } else if rect.top > y {
+            let dist = rect.top - y;
+            // For equal distances (e.g. cells on the same row below), prefer the leftmost/first
+            // block in paint order so clamping to start lands at the start of that row.
+            if below.is_none_or(|(best_dist, _)| dist < best_dist) {
+                below = Some((dist, rect.index));
+            }
+        }
+    }
+
+    match (above, below) {
+        (None, Some((_, below_idx))) => Some(BlockHitTarget::ClampStart(below_idx)),
+        (Some((_, above_idx)), None) => Some(BlockHitTarget::ClampEnd(above_idx)),
+        (Some((dist_above, above_idx)), Some((dist_below, below_idx))) => {
+            if dist_above <= dist_below {
+                Some(BlockHitTarget::ClampEnd(above_idx))
+            } else {
+                Some(BlockHitTarget::ClampStart(below_idx))
+            }
+        },
+        (None, None) => None,
     }
 }
 
@@ -408,7 +691,7 @@ impl AtcWindow {
             self.last_active_agent_tab = active_agent.clone();
             self.agent_selection = None;
             self.agent_selecting = false;
-            self.agent_text_layouts.borrow_mut().clear();
+            self.agent_text_blocks.borrow_mut().clear();
             self.agent_timeline_scroll = gpui::ScrollHandle::new();
             if let Some(tab_key) = active_agent
                 && self.agents.sticky_bottom(&tab_key)
@@ -757,11 +1040,16 @@ impl AtcWindow {
             else {
                 return false;
             };
-            let layouts = self.agent_text_layouts.borrow();
-            let Some((text, _)) = layouts.get(&sel.block_id) else {
-                return false;
-            };
-            extract_selected_slice(text, sel.anchor_byte, sel.head_byte).map(str::to_owned)
+            let blocks = self.agent_text_blocks.borrow();
+            let spans: Vec<TextBlockSpan<'_>> = blocks
+                .iter()
+                .map(|b| TextBlockSpan {
+                    block_id: b.block_id.as_ref(),
+                    scope_id: b.scope_id.as_ref(),
+                    text: b.text.as_str(),
+                })
+                .collect();
+            extract_selected_blocks_text(sel, &spans)
         };
         let Some(text) = selected_text else {
             return false;
@@ -773,20 +1061,78 @@ impl AtcWindow {
 
     fn lookup_block_byte_index(
         &self,
+        scope_id: &SharedString,
         block_id: &SharedString,
         position: Point<Pixels>,
     ) -> Option<usize> {
-        let layouts = self.agent_text_layouts.borrow();
-        let (text, layout) = layouts.get(block_id)?;
+        let blocks = self.agent_text_blocks.borrow();
+        let block = blocks
+            .iter()
+            .find(|b| b.scope_id == *scope_id && b.block_id == *block_id)?;
+        // Never invoke `TextLayout::index_for_position` unless GPUI prepainted this block.
+        let _ = block.bounds.get()?;
+        let Some(layout) = block.layout.as_ref() else {
+            return Some(0);
+        };
         let raw_idx = match layout.index_for_position(position) {
             Ok(idx) | Err(idx) => idx,
         };
-        Some(clamp_cursor_to_char_boundary(text, raw_idx))
+        Some(clamp_cursor_to_char_boundary(&block.text, raw_idx))
+    }
+
+    fn resolve_scope_position(
+        &self,
+        scope_id: &SharedString,
+        position: Point<Pixels>,
+    ) -> Option<(SharedString, usize)> {
+        let blocks = self.agent_text_blocks.borrow();
+        let mut rects = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if block.scope_id != *scope_id {
+                continue;
+            }
+            if let Some(bounds) = block.bounds.get() {
+                rects.push(TextBlockRect {
+                    index,
+                    top: f32::from(bounds.top()),
+                    bottom: f32::from(bounds.bottom()),
+                    left: f32::from(bounds.left()),
+                    right: f32::from(bounds.right()),
+                });
+            }
+        }
+
+        let target =
+            hit_test_blocks_for_point(f32::from(position.x), f32::from(position.y), &rects)?;
+        match target {
+            BlockHitTarget::Inside(idx) => {
+                let block = blocks.get(idx)?;
+                let byte_idx = match block.layout.as_ref() {
+                    Some(layout) => {
+                        let raw_idx = match layout.index_for_position(position) {
+                            Ok(i) | Err(i) => i,
+                        };
+                        clamp_cursor_to_char_boundary(&block.text, raw_idx)
+                    },
+                    None => 0,
+                };
+                Some((block.block_id.clone(), byte_idx))
+            },
+            BlockHitTarget::ClampStart(idx) => {
+                let block = blocks.get(idx)?;
+                Some((block.block_id.clone(), 0))
+            },
+            BlockHitTarget::ClampEnd(idx) => {
+                let block = blocks.get(idx)?;
+                Some((block.block_id.clone(), block.text.len()))
+            },
+        }
     }
 
     fn begin_agent_text_selection(
         &mut self,
         tab_key: &TabKey,
+        scope_id: &SharedString,
         block_id: &SharedString,
         position: Point<Pixels>,
         window: &mut Window,
@@ -795,13 +1141,15 @@ impl AtcWindow {
         if self.state.overlay().is_none() {
             window.focus(&self.focus_handle, cx);
         }
-        let Some(byte_idx) = self.lookup_block_byte_index(block_id, position) else {
+        let Some(byte_idx) = self.lookup_block_byte_index(scope_id, block_id, position) else {
             return;
         };
         self.agent_selection = Some(AgentTextSelection {
             tab_key: tab_key.clone(),
-            block_id: block_id.clone(),
+            scope_id: scope_id.clone(),
+            anchor_block_id: block_id.clone(),
             anchor_byte: byte_idx,
+            head_block_id: block_id.clone(),
             head_byte: byte_idx,
         });
         self.agent_selecting = true;
@@ -817,20 +1165,22 @@ impl AtcWindow {
         if !self.agent_selecting {
             return;
         }
-        let block_id = match self.agent_selection.as_ref() {
-            Some(sel) if sel.tab_key == *tab_key => sel.block_id.clone(),
+        let scope_id = match self.agent_selection.as_ref() {
+            Some(sel) if sel.tab_key == *tab_key => sel.scope_id.clone(),
             _ => {
                 self.agent_selecting = false;
                 return;
             },
         };
-        let Some(byte_idx) = self.lookup_block_byte_index(&block_id, position) else {
+        let Some((head_block_id, head_byte)) = self.resolve_scope_position(&scope_id, position)
+        else {
             return;
         };
         if let Some(sel) = self.agent_selection.as_mut()
-            && sel.head_byte != byte_idx
+            && (sel.head_block_id != head_block_id || sel.head_byte != head_byte)
         {
-            sel.head_byte = byte_idx;
+            sel.head_block_id = head_block_id;
+            sel.head_byte = head_byte;
             cx.notify();
         }
     }
@@ -845,14 +1195,15 @@ impl AtcWindow {
             return;
         }
         self.agent_selecting = false;
-        let block_id = match self.agent_selection.as_ref() {
-            Some(sel) if sel.tab_key == *tab_key => sel.block_id.clone(),
+        let scope_id = match self.agent_selection.as_ref() {
+            Some(sel) if sel.tab_key == *tab_key => sel.scope_id.clone(),
             _ => return,
         };
-        if let Some(byte_idx) = self.lookup_block_byte_index(&block_id, position)
+        if let Some((head_block_id, head_byte)) = self.resolve_scope_position(&scope_id, position)
             && let Some(sel) = self.agent_selection.as_mut()
         {
-            sel.head_byte = byte_idx;
+            sel.head_block_id = head_block_id;
+            sel.head_byte = head_byte;
         }
         let _ = self.copy_agent_timeline_selection(tab_key, cx);
         cx.notify();
@@ -880,20 +1231,10 @@ impl AtcWindow {
         }
     }
 
-    fn active_selection_for_block(
-        &self,
-        tab_key: &TabKey,
-        block_id: &SharedString,
-    ) -> Option<Range<usize>> {
-        self.agent_selection
-            .as_ref()
-            .filter(|sel| sel.tab_key == *tab_key && sel.block_id == *block_id)
-            .and_then(AgentTextSelection::range)
-    }
-
     fn render_selectable_text_block(
         &self,
         tab_key: &TabKey,
+        scope_id: SharedString,
         block_id: SharedString,
         text: String,
         runs: Vec<TextRun>,
@@ -904,15 +1245,32 @@ impl AtcWindow {
         }
         let styled = StyledText::new(text.clone()).with_runs(runs);
         let layout = styled.layout().clone();
-        let _ = self
-            .agent_text_layouts
-            .borrow_mut()
-            .insert(block_id.clone(), (text, layout));
+        let bounds_cell = Rc::new(Cell::new(None));
+        let bounds_for_canvas = bounds_cell.clone();
+
+        self.agent_text_blocks.borrow_mut().push(RenderedTextBlock {
+            block_id: block_id.clone(),
+            scope_id: scope_id.clone(),
+            text,
+            bounds: bounds_cell,
+            layout: Some(layout),
+        });
+
+        let bounds_tracker = canvas(
+            move |bounds, _window, _cx| {
+                bounds_for_canvas.set(Some(bounds));
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset(Space::Zero.px());
 
         let key_for_down = tab_key.clone();
+        let scope_for_down = scope_id;
         let id_for_down = block_id;
 
         div()
+            .relative()
             .w_full()
             .min_w(Space::Zero.px())
             .cursor_text()
@@ -921,6 +1279,7 @@ impl AtcWindow {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.begin_agent_text_selection(
                         &key_for_down,
+                        &scope_for_down,
                         &id_for_down,
                         event.position,
                         window,
@@ -930,7 +1289,74 @@ impl AtcWindow {
                 }),
             )
             .child(styled)
+            .child(bounds_tracker)
             .into_any_element()
+    }
+
+    fn render_empty_selectable_line(
+        &self,
+        tab_key: &TabKey,
+        scope_id: SharedString,
+        block_id: SharedString,
+        line_height: Pixels,
+        is_selected: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bounds_cell = Rc::new(Cell::new(None));
+        let bounds_for_canvas = bounds_cell.clone();
+
+        self.agent_text_blocks.borrow_mut().push(RenderedTextBlock {
+            block_id: block_id.clone(),
+            scope_id: scope_id.clone(),
+            text: String::new(),
+            bounds: bounds_cell,
+            layout: None,
+        });
+
+        let bounds_tracker = canvas(
+            move |bounds, _window, _cx| {
+                bounds_for_canvas.set(Some(bounds));
+            },
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset(Space::Zero.px());
+
+        let key_for_down = tab_key.clone();
+        let scope_for_down = scope_id;
+        let id_for_down = block_id;
+
+        let mut row = div()
+            .relative()
+            .w_full()
+            .h(line_height)
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.begin_agent_text_selection(
+                        &key_for_down,
+                        &scope_for_down,
+                        &id_for_down,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            );
+
+        if is_selected {
+            row = row.child(
+                div()
+                    .w(Space::Space1.px())
+                    .h(line_height)
+                    .bg(theme.color(ColorToken::Selection)),
+            );
+        }
+
+        row.child(bounds_tracker).into_any_element()
     }
 
     fn render_markdown_document(
@@ -939,9 +1365,10 @@ impl AtcWindow {
         tab_key: &TabKey,
         id_prefix: &str,
         doc: &MarkdownDocument,
+        highlights: &ActiveBlockHighlights,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_markdown_blocks(theme, tab_key, id_prefix, &doc.blocks, cx)
+        self.render_markdown_blocks(theme, tab_key, id_prefix, &doc.blocks, highlights, cx)
     }
 
     fn render_markdown_blocks(
@@ -950,6 +1377,7 @@ impl AtcWindow {
         tab_key: &TabKey,
         id_prefix: &str,
         blocks: &[MarkdownBlock],
+        highlights: &ActiveBlockHighlights,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut container = div()
@@ -966,6 +1394,7 @@ impl AtcWindow {
                 tab_key,
                 &block_prefix,
                 block,
+                highlights,
                 cx,
             ));
         }
@@ -979,12 +1408,14 @@ impl AtcWindow {
         tab_key: &TabKey,
         block_prefix: &str,
         block: &MarkdownBlock,
+        highlights: &ActiveBlockHighlights,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let timeline_scope = SharedString::new_static(TIMELINE_SELECTION_SCOPE);
         match block {
             MarkdownBlock::Paragraph(spans) => {
                 let block_id = SharedString::from(format!("{block_prefix}-p"));
-                let selection = self.active_selection_for_block(tab_key, &block_id);
+                let selection = highlights.range_for(&block_id);
                 let (text, runs) = build_styled_runs_from_markdown_spans(
                     spans,
                     theme,
@@ -998,7 +1429,14 @@ impl AtcWindow {
                     .text_size(TypeScale::Md.font_size())
                     .line_height(TypeScale::Md.relaxed_line_height())
                     .text_color(theme.color(ColorToken::Ink))
-                    .child(self.render_selectable_text_block(tab_key, block_id, text, runs, cx))
+                    .child(self.render_selectable_text_block(
+                        tab_key,
+                        timeline_scope,
+                        block_id,
+                        text,
+                        runs,
+                        cx,
+                    ))
                     .into_any_element()
             },
 
@@ -1009,7 +1447,7 @@ impl AtcWindow {
                     TypeScale::Md
                 };
                 let block_id = SharedString::from(format!("{block_prefix}-h{level}"));
-                let selection = self.active_selection_for_block(tab_key, &block_id);
+                let selection = highlights.range_for(&block_id);
                 let (text, runs) = build_styled_runs_from_markdown_spans(
                     spans,
                     theme,
@@ -1025,7 +1463,14 @@ impl AtcWindow {
                     .line_height(scale.relaxed_line_height())
                     .font_weight(TypeWeight::Semibold.font_weight())
                     .text_color(theme.color(ColorToken::Ink))
-                    .child(self.render_selectable_text_block(tab_key, block_id, text, runs, cx))
+                    .child(self.render_selectable_text_block(
+                        tab_key,
+                        timeline_scope,
+                        block_id,
+                        text,
+                        runs,
+                        cx,
+                    ))
                     .into_any_element()
             },
 
@@ -1053,6 +1498,7 @@ impl AtcWindow {
                             tab_key,
                             &format!("{block_prefix}-bq"),
                             inner,
+                            highlights,
                             cx,
                         )),
                 )
@@ -1124,6 +1570,7 @@ impl AtcWindow {
                                 tab_key,
                                 &format!("{block_prefix}-li{item_idx}"),
                                 &item.blocks,
+                                highlights,
                                 cx,
                             ),
                         ));
@@ -1160,8 +1607,10 @@ impl AtcWindow {
                 let body = self.render_numbered_selectable_code_rows(
                     theme,
                     tab_key,
+                    timeline_scope,
                     &format!("{block_prefix}-code"),
                     &line_refs,
+                    highlights,
                     cx,
                 );
 
@@ -1205,7 +1654,7 @@ impl AtcWindow {
 
                     for (col_idx, cell_spans) in header.iter().enumerate() {
                         let block_id = SharedString::from(format!("{block_prefix}-th-{col_idx}"));
-                        let selection = self.active_selection_for_block(tab_key, &block_id);
+                        let selection = highlights.range_for(&block_id);
                         let (text, runs) = build_styled_runs_from_markdown_spans(
                             cell_spans,
                             theme,
@@ -1239,9 +1688,14 @@ impl AtcWindow {
                                 .border_l(Stroke::Thin.px())
                                 .border_color(theme.color(ColorToken::Border));
                         }
-                        cell = cell.child(
-                            self.render_selectable_text_block(tab_key, block_id, text, runs, cx),
-                        );
+                        cell = cell.child(self.render_selectable_text_block(
+                            tab_key,
+                            timeline_scope.clone(),
+                            block_id,
+                            text,
+                            runs,
+                            cx,
+                        ));
                         header_row = header_row.child(cell);
                     }
                     table = table.child(header_row);
@@ -1264,7 +1718,7 @@ impl AtcWindow {
                     for (col_idx, cell_spans) in row_cells.iter().enumerate() {
                         let block_id =
                             SharedString::from(format!("{block_prefix}-td-{row_idx}-{col_idx}"));
-                        let selection = self.active_selection_for_block(tab_key, &block_id);
+                        let selection = highlights.range_for(&block_id);
                         let (text, runs) = build_styled_runs_from_markdown_spans(
                             cell_spans,
                             theme,
@@ -1298,9 +1752,14 @@ impl AtcWindow {
                                 .border_l(Stroke::Thin.px())
                                 .border_color(theme.color(ColorToken::Border));
                         }
-                        cell = cell.child(
-                            self.render_selectable_text_block(tab_key, block_id, text, runs, cx),
-                        );
+                        cell = cell.child(self.render_selectable_text_block(
+                            tab_key,
+                            timeline_scope.clone(),
+                            block_id,
+                            text,
+                            runs,
+                            cx,
+                        ));
                         body_row = body_row.child(cell);
                     }
                     table = table.child(body_row);
@@ -1326,8 +1785,10 @@ impl AtcWindow {
         &self,
         theme: &Theme,
         tab_key: &TabKey,
+        scope_id: SharedString,
         id_prefix: &str,
         lines: &[&str],
+        highlights: &ActiveBlockHighlights,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut rows = div().w_full().flex().flex_col();
@@ -1340,10 +1801,19 @@ impl AtcWindow {
                 ColorToken::Surface
             };
             let block_id = SharedString::from(format!("{id_prefix}-l{idx}"));
-            let selection = self.active_selection_for_block(tab_key, &block_id);
             let line_content: AnyElement = if line.is_empty() {
-                div().w_full().h(line_height).into_any_element()
+                let is_selected = highlights.is_empty_block_selected(&block_id);
+                self.render_empty_selectable_line(
+                    tab_key,
+                    scope_id.clone(),
+                    block_id,
+                    line_height,
+                    is_selected,
+                    theme,
+                    cx,
+                )
             } else {
+                let selection = highlights.range_for(&block_id);
                 let runs = build_plain_text_runs(
                     line,
                     theme,
@@ -1361,6 +1831,7 @@ impl AtcWindow {
                     .text_color(theme.color(ColorToken::Ink))
                     .child(self.render_selectable_text_block(
                         tab_key,
+                        scope_id.clone(),
                         block_id,
                         (*line).to_owned(),
                         runs,
@@ -1408,6 +1879,7 @@ impl AtcWindow {
         turn_idx: usize,
         blocks: &[PromptBlock],
         has_following_agent: bool,
+        highlights: &ActiveBlockHighlights,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut spine_col = div()
@@ -1462,6 +1934,7 @@ impl AtcWindow {
                         tab_key,
                         &format!("t{turn_idx}-prompt"),
                         &doc,
+                        highlights,
                         cx,
                     )),
             )
@@ -1559,6 +2032,7 @@ impl AtcWindow {
         entry: &AgentTimelineEntry,
         is_last_step: bool,
         is_active_working_turn: bool,
+        highlights: &ActiveBlockHighlights,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ring_color = if is_last_step && is_active_working_turn {
@@ -1611,7 +2085,7 @@ impl AtcWindow {
                 if expanded {
                     let block_id =
                         SharedString::from(format!("t{turn_idx}-s{step_idx}-thought-body"));
-                    let selection = self.active_selection_for_block(tab_key, &block_id);
+                    let selection = highlights.range_for(&block_id);
                     let display_text = if text.is_empty() {
                         "Thinking…".to_owned()
                     } else {
@@ -1668,6 +2142,7 @@ impl AtcWindow {
                                 .italic()
                                 .child(self.render_selectable_text_block(
                                     tab_key,
+                                    SharedString::new_static(TIMELINE_SELECTION_SCOPE),
                                     block_id,
                                     display_text,
                                     runs,
@@ -1728,6 +2203,7 @@ impl AtcWindow {
                 let entry_key = AgentEntryKey::tool_call(tool_call_id.clone());
                 let expanded = self.agents.is_entry_expanded(tab_key, &entry_key);
                 let row_id = SharedString::from(format!("tool-{turn_idx}-{step_idx}"));
+                let tool_scope = row_id.clone();
                 let key_for_toggle = tab_key.clone();
                 let entry_for_toggle = entry_key;
 
@@ -1751,8 +2227,10 @@ impl AtcWindow {
                     let selectable_rows = self.render_numbered_selectable_code_rows(
                         theme,
                         tab_key,
+                        tool_scope,
                         &format!("t{turn_idx}-s{step_idx}-tool"),
                         &lines,
+                        highlights,
                         cx,
                     );
                     row = row.detail_content(selectable_rows);
@@ -1768,6 +2246,7 @@ impl AtcWindow {
                     tab_key,
                     &format!("t{turn_idx}-s{step_idx}-msg"),
                     &doc,
+                    highlights,
                     cx,
                 )
             },
@@ -1779,6 +2258,7 @@ impl AtcWindow {
                     tab_key,
                     &format!("t{turn_idx}-s{step_idx}-prompt"),
                     &doc,
+                    highlights,
                     cx,
                 )
             },
@@ -1849,10 +2329,8 @@ impl AtcWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // Clear previous frame's TextLayout handles before populating this frame's selectable blocks.
-        self.agent_text_layouts.borrow_mut().clear();
-
         let TabDetails::Agent(agent_meta) = &active_tab.details else {
+            self.agent_text_blocks.borrow_mut().clear();
             return div().flex_1().w_full().into_any_element();
         };
 
@@ -1860,6 +2338,37 @@ impl AtcWindow {
             machine: selected_ws.machine.clone(),
             tab_id: active_tab.tab_id,
         };
+
+        // Precompute per-block highlight ranges from the previous frame's rendered block order
+        // BEFORE clearing `agent_text_blocks` to record this frame's blocks.
+        let highlights = {
+            let prev_blocks = self.agent_text_blocks.borrow();
+            match self
+                .agent_selection
+                .as_ref()
+                .filter(|sel| sel.tab_key == tab_key)
+            {
+                Some(sel) => {
+                    let spans: Vec<TextBlockSpan<'_>> = prev_blocks
+                        .iter()
+                        .map(|b| TextBlockSpan {
+                            block_id: b.block_id.as_ref(),
+                            scope_id: b.scope_id.as_ref(),
+                            text: b.text.as_str(),
+                        })
+                        .collect();
+                    let (ranges, selected_empty_blocks) =
+                        compute_block_highlight_ranges(sel, &spans);
+                    ActiveBlockHighlights {
+                        ranges,
+                        selected_empty_blocks,
+                    }
+                },
+                None => ActiveBlockHighlights::empty(),
+            }
+        };
+        self.agent_text_blocks.borrow_mut().clear();
+
         let phase = self.agents.phase(&tab_key);
         let loaded_snapshot = self.agents.snapshot(&tab_key);
         let effective_status = loaded_snapshot.map_or(agent_meta.status, |snap| snap.status);
@@ -1905,6 +2414,7 @@ impl AtcWindow {
                             turn_idx,
                             blocks,
                             show_agent_header,
+                            &highlights,
                             cx,
                         ));
                     }
@@ -1928,6 +2438,7 @@ impl AtcWindow {
                             step,
                             is_last_step,
                             is_active_working_turn,
+                            &highlights,
                             cx,
                         ));
                     }
@@ -2396,16 +2907,202 @@ mod tests {
             (true, "Loading conversation…".to_owned())
         );
 
-        let sel = AgentTextSelection {
-            tab_key: TabKey {
-                machine: MachineName::try_new("box-a")?,
-                tab_id: TabId::from_bytes([1; 16]),
-            },
-            block_id: SharedString::new_static("b0"),
+        let tab_key = TabKey {
+            machine: MachineName::try_new("box-a")?,
+            tab_id: TabId::from_bytes([1; 16]),
+        };
+        let single_sel = AgentTextSelection {
+            tab_key: tab_key.clone(),
+            scope_id: SharedString::new_static("timeline"),
+            anchor_block_id: SharedString::new_static("b0"),
             anchor_byte: 12,
+            head_block_id: SharedString::new_static("b0"),
             head_byte: 4,
         };
-        assert_eq!(sel.range(), Some(4..12));
+        let blocks = vec![TextBlockSpan {
+            block_id: "b0",
+            scope_id: "timeline",
+            text: "0123456789abcdef",
+        }];
+        assert_eq!(
+            resolve_ordered_block_selection(&single_sel, &blocks),
+            Some(OrderedBlockSelection {
+                start_idx: 0,
+                start_byte: 4,
+                end_idx: 0,
+                end_byte: 12,
+            })
+        );
+        assert_eq!(
+            extract_selected_blocks_text(&single_sel, &blocks),
+            Some("456789ab".to_owned())
+        );
         Ok(())
+    }
+
+    #[test]
+    fn multi_block_selection_handles_forward_backward_empty_lines_utf8_and_scope_isolation()
+    -> Result<(), atc_protocol::ProtocolError> {
+        let tab_key = TabKey {
+            machine: MachineName::try_new("box-a")?,
+            tab_id: TabId::from_bytes([2; 16]),
+        };
+        let blocks = vec![
+            TextBlockSpan {
+                block_id: "l0",
+                scope_id: "timeline",
+                text: "fn 🦀_first() {",
+            },
+            TextBlockSpan {
+                block_id: "l1",
+                scope_id: "timeline",
+                text: "",
+            },
+            TextBlockSpan {
+                block_id: "l2",
+                scope_id: "tool-0-1",
+                text: "isolated tool line",
+            },
+            TextBlockSpan {
+                block_id: "l3",
+                scope_id: "timeline",
+                text: "    println!(\"日\");",
+            },
+            TextBlockSpan {
+                block_id: "l4",
+                scope_id: "timeline",
+                text: "}",
+            },
+        ];
+
+        // 1. Forward drag across an empty line + an interleaved foreign-scope block + multi-byte UTF-8.
+        //    Interior byte 5 inside '🦀' (bytes 3..7) clamps cleanly to byte 3.
+        let forward = AgentTextSelection {
+            tab_key: tab_key.clone(),
+            scope_id: SharedString::new_static("timeline"),
+            anchor_block_id: SharedString::new_static("l0"),
+            anchor_byte: 5,
+            head_block_id: SharedString::new_static("l3"),
+            head_byte: 17, // right after '日' (bytes 14..17)
+        };
+        assert_eq!(
+            extract_selected_blocks_text(&forward, &blocks),
+            Some("🦀_first() {\n\n    println!(\"日".to_owned())
+        );
+        let (ranges, empty_sel) = compute_block_highlight_ranges(&forward, &blocks);
+        assert_eq!(
+            ranges.get(&SharedString::new_static("l0")),
+            Some(&(3..blocks[0].text.len()))
+        );
+        assert!(empty_sel.contains(&SharedString::new_static("l1")));
+        assert!(!ranges.contains_key(&SharedString::new_static("l2")));
+        assert_eq!(ranges.get(&SharedString::new_static("l3")), Some(&(0..17)));
+        assert!(!ranges.contains_key(&SharedString::new_static("l4")));
+
+        // 2. Backward/upward drag produces identical ordered text and highlight map.
+        let backward = AgentTextSelection {
+            tab_key: tab_key.clone(),
+            scope_id: SharedString::new_static("timeline"),
+            anchor_block_id: SharedString::new_static("l3"),
+            anchor_byte: 17,
+            head_block_id: SharedString::new_static("l0"),
+            head_byte: 3,
+        };
+        assert_eq!(
+            extract_selected_blocks_text(&backward, &blocks),
+            Some("🦀_first() {\n\n    println!(\"日".to_owned())
+        );
+
+        // 3. Zero-length click without drag returns None.
+        let click_only = AgentTextSelection {
+            tab_key: tab_key.clone(),
+            scope_id: SharedString::new_static("timeline"),
+            anchor_block_id: SharedString::new_static("l0"),
+            anchor_byte: 3,
+            head_block_id: SharedString::new_static("l0"),
+            head_byte: 3,
+        };
+        assert_eq!(resolve_ordered_block_selection(&click_only, &blocks), None);
+        assert_eq!(extract_selected_blocks_text(&click_only, &blocks), None);
+
+        // 4. Selection inside `tool-0-1` stays isolated from `timeline` blocks.
+        let tool_sel = AgentTextSelection {
+            tab_key,
+            scope_id: SharedString::new_static("tool-0-1"),
+            anchor_block_id: SharedString::new_static("l2"),
+            anchor_byte: 0,
+            head_block_id: SharedString::new_static("l2"),
+            head_byte: 8,
+        };
+        assert_eq!(
+            extract_selected_blocks_text(&tool_sel, &blocks),
+            Some("isolated".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hit_test_blocks_for_point_handles_inside_gaps_above_below_and_table_rows() {
+        let rects = vec![
+            // Row 0: two table columns side-by-side at y=10..30.
+            TextBlockRect {
+                index: 0,
+                top: 10.0,
+                bottom: 30.0,
+                left: 0.0,
+                right: 100.0,
+            },
+            TextBlockRect {
+                index: 1,
+                top: 10.0,
+                bottom: 30.0,
+                left: 110.0,
+                right: 210.0,
+            },
+            // Gap y=30..40, then code line at y=40..60.
+            TextBlockRect {
+                index: 2,
+                top: 40.0,
+                bottom: 60.0,
+                left: 0.0,
+                right: 210.0,
+            },
+        ];
+
+        assert_eq!(hit_test_blocks_for_point(50.0, 20.0, &[]), None);
+        assert_eq!(hit_test_blocks_for_point(f32::NAN, 20.0, &rects), None);
+
+        // Inside left and right table cells.
+        assert_eq!(
+            hit_test_blocks_for_point(40.0, 20.0, &rects),
+            Some(BlockHitTarget::Inside(0))
+        );
+        assert_eq!(
+            hit_test_blocks_for_point(150.0, 20.0, &rects),
+            Some(BlockHitTarget::Inside(1))
+        );
+
+        // Above first block clamps to start of block 0.
+        assert_eq!(
+            hit_test_blocks_for_point(80.0, 2.0, &rects),
+            Some(BlockHitTarget::ClampStart(0))
+        );
+
+        // Below last block clamps to end of block 2.
+        assert_eq!(
+            hit_test_blocks_for_point(80.0, 90.0, &rects),
+            Some(BlockHitTarget::ClampEnd(2))
+        );
+
+        // Inside vertical gap: closer to top row clamps to end of row 0 (rightmost index 1);
+        // closer to bottom row clamps to start of block 2.
+        assert_eq!(
+            hit_test_blocks_for_point(80.0, 33.0, &rects),
+            Some(BlockHitTarget::ClampEnd(1))
+        );
+        assert_eq!(
+            hit_test_blocks_for_point(80.0, 38.0, &rects),
+            Some(BlockHitTarget::ClampStart(2))
+        );
     }
 }
