@@ -2,8 +2,9 @@
 
 use {
     super::{
-        BridgeCallError, BridgeUpdate, BridgeViewSnapshot, BridgeWorkerConfig, TerminalAttachment,
-        TerminalAttachmentGeneration, TerminalOutputChunk,
+        BridgeCallError, BridgeUpdate, BridgeViewSnapshot, BridgeWorkerConfig, CreatedTerminalTab,
+        SequencedAgentTabState, TerminalAttachment, TerminalAttachmentGeneration,
+        TerminalOutputChunk,
         transport::{
             ActiveTransport, ConnectedStream, TransportEvent, run_dial_task, run_transport_reader,
             run_transport_writer, sleep_until_optional_instant, wait_cancelled,
@@ -17,8 +18,8 @@ use {
         config::MachineEndpoint,
     },
     atc_protocol::{
-        ClientFrame, DaemonEvent, MachineName, RequestId, RequestOp, ResponseBody, TabDetails,
-        TabId,
+        ClientFrame, DaemonEvent, MachineName, RequestId, RequestOp, ResponseBody,
+        SequencedSnapshot, TabDetails, TabId, WorkspaceId,
     },
     core::time::Duration,
     std::{
@@ -50,10 +51,24 @@ pub(super) enum WorkerCommand {
         data: Vec<u8>,
         reply: oneshot::Sender<Result<(), BridgeCallError>>,
     },
+    CreateTerminalTab {
+        machine: MachineName,
+        workspace_id: WorkspaceId,
+        cols: u16,
+        rows: u16,
+        pixel_w: u16,
+        pixel_h: u16,
+        reply: oneshot::Sender<Result<CreatedTerminalTab, BridgeCallError>>,
+    },
     AttachTerminalTab {
         machine: MachineName,
         tab_id: TabId,
         reply: oneshot::Sender<Result<TerminalAttachment, BridgeCallError>>,
+    },
+    GetAgentTabState {
+        machine: MachineName,
+        tab_id: TabId,
+        reply: oneshot::Sender<Result<SequencedAgentTabState, BridgeCallError>>,
     },
     RecordTerminalConsumed {
         machine: MachineName,
@@ -90,14 +105,18 @@ enum PendingCallKind {
 
 enum PendingCallReply {
     Generic(oneshot::Sender<Result<ResponseBody, BridgeCallError>>),
+    CreateTerminal(oneshot::Sender<Result<CreatedTerminalTab, BridgeCallError>>),
     AttachTerminal(oneshot::Sender<Result<TerminalAttachment, BridgeCallError>>),
+    GetAgentTabState(oneshot::Sender<Result<SequencedAgentTabState, BridgeCallError>>),
 }
 
 impl PendingCallReply {
     fn send_err(self, err: BridgeCallError) {
         match self {
             Self::Generic(tx) => if tx.send(Err(err)).is_err() {},
+            Self::CreateTerminal(tx) => if tx.send(Err(err)).is_err() {},
             Self::AttachTerminal(tx) => if tx.send(Err(err)).is_err() {},
+            Self::GetAgentTabState(tx) => if tx.send(Err(err)).is_err() {},
         }
     }
 }
@@ -358,6 +377,40 @@ impl WorkerActor {
                     Err(err) => if reply.send(Err(BridgeCallError::Bridge(err))).is_err() {},
                 }
             },
+            WorkerCommand::CreateTerminalTab {
+                machine,
+                workspace_id,
+                cols,
+                rows,
+                pixel_w,
+                pixel_h,
+                reply,
+            } => {
+                match self
+                    .state
+                    .send_request(&machine, RequestOp::CreateTerminalTab {
+                        workspace_id,
+                        cols,
+                        rows,
+                        pixel_w,
+                        pixel_h,
+                    }) {
+                    Ok((request_id, action)) => {
+                        self.in_flight_calls
+                            .insert((machine.clone(), request_id), PendingCall {
+                                kind: PendingCallKind::CreateTerminalTab,
+                                reply: PendingCallReply::CreateTerminal(reply),
+                            });
+                        if let MachineAction::SendFrame(frame) = action.action
+                            && let Err(SendFrameError::Disconnect(reason)) =
+                                self.send_client_frame(&machine, frame)
+                        {
+                            self.disconnect_after_send_error(&machine, &reason);
+                        }
+                    },
+                    Err(err) => if reply.send(Err(BridgeCallError::Bridge(err))).is_err() {},
+                }
+            },
             WorkerCommand::AttachTerminalTab {
                 machine,
                 tab_id,
@@ -372,6 +425,31 @@ impl WorkerActor {
                             .insert((machine.clone(), request_id), PendingCall {
                                 kind: PendingCallKind::AttachTerminalTab { tab_id },
                                 reply: PendingCallReply::AttachTerminal(reply),
+                            });
+                        if let MachineAction::SendFrame(frame) = action.action
+                            && let Err(SendFrameError::Disconnect(reason)) =
+                                self.send_client_frame(&machine, frame)
+                        {
+                            self.disconnect_after_send_error(&machine, &reason);
+                        }
+                    },
+                    Err(err) => if reply.send(Err(BridgeCallError::Bridge(err))).is_err() {},
+                }
+            },
+            WorkerCommand::GetAgentTabState {
+                machine,
+                tab_id,
+                reply,
+            } => {
+                match self
+                    .state
+                    .send_request(&machine, RequestOp::GetAgentTabState { tab_id })
+                {
+                    Ok((request_id, action)) => {
+                        self.in_flight_calls
+                            .insert((machine.clone(), request_id), PendingCall {
+                                kind: PendingCallKind::Generic,
+                                reply: PendingCallReply::GetAgentTabState(reply),
                             });
                         if let MachineAction::SendFrame(frame) = action.action
                             && let Err(SendFrameError::Disconnect(reason)) =
@@ -548,6 +626,7 @@ impl WorkerActor {
                     DaemonEvent::TabRemoved { tab_id } => {
                         self.terminal_attachments
                             .remove(&(machine.clone(), *tab_id));
+                        self.purge_pending_terminal_for_tab(&machine, *tab_id, None);
                     },
                     DaemonEvent::WorkspaceRemoved { .. } => {
                         self.prune_machine_terminal_attachments(&machine);
@@ -628,6 +707,21 @@ impl WorkerActor {
                             let mapped = result.map_err(BridgeCallError::Rpc);
                             if tx.send(mapped).is_err() {}
                         },
+                        PendingCallReply::CreateTerminal(tx) => {
+                            let mapped = match (result, assigned_generation) {
+                                (Ok(ResponseBody::Tab(tab)), Some(generation))
+                                    if matches!(tab.details, TabDetails::Terminal) =>
+                                {
+                                    Ok(CreatedTerminalTab { tab, generation })
+                                },
+                                (Err(rpc_err), _) => Err(BridgeCallError::Rpc(rpc_err)),
+                                _ => Err(BridgeCallError::Disconnected {
+                                    reason: "unexpected response body for CreateTerminalTab"
+                                        .to_owned(),
+                                }),
+                            };
+                            if tx.send(mapped).is_err() {}
+                        },
                         PendingCallReply::AttachTerminal(tx) => {
                             let mapped = match (result, assigned_generation) {
                                 (
@@ -640,6 +734,33 @@ impl WorkerActor {
                                 (Err(rpc_err), _) => Err(BridgeCallError::Rpc(rpc_err)),
                                 _ => Err(BridgeCallError::Disconnected {
                                     reason: "unexpected response body for AttachTerminalTab"
+                                        .to_owned(),
+                                }),
+                            };
+                            if tx.send(mapped).is_err() {}
+                        },
+                        PendingCallReply::GetAgentTabState(tx) => {
+                            let mapped = match result {
+                                Ok(ResponseBody::AgentTabState(snapshot)) => {
+                                    match self
+                                        .state
+                                        .machine_snapshot(&machine)
+                                        .map(SequencedSnapshot::seq)
+                                    {
+                                        Some(snapshot_seq) => Ok(SequencedAgentTabState {
+                                            snapshot_seq,
+                                            snapshot,
+                                        }),
+                                        None => Err(BridgeCallError::Disconnected {
+                                            reason: format!(
+                                                "machine '{machine}' has no active online snapshot for GetAgentTabState"
+                                            ),
+                                        }),
+                                    }
+                                },
+                                Err(rpc_err) => Err(BridgeCallError::Rpc(rpc_err)),
+                                Ok(_) => Err(BridgeCallError::Disconnected {
+                                    reason: "unexpected response body for GetAgentTabState"
                                         .to_owned(),
                                 }),
                             };
@@ -1052,6 +1173,7 @@ impl WorkerActor {
 
     fn clear_machine_terminal_attachments(&mut self, machine: &MachineName) {
         self.terminal_attachments.retain(|(m, _), _| m != machine);
+        self.purge_pending_terminal_for_machine(machine);
     }
 
     fn prune_machine_terminal_attachments(&mut self, machine: &MachineName) {
@@ -1068,6 +1190,29 @@ impl WorkerActor {
                 .tabs
                 .iter()
                 .any(|tab| tab.tab_id == *tab_id && matches!(tab.details, TabDetails::Terminal))
+        });
+        self.purge_unattached_pending_terminal_for_machine(machine);
+    }
+
+    fn purge_pending_terminal_for_machine(&mut self, machine: &MachineName) {
+        self.pending_terminal
+            .retain(|chunk| chunk.machine != *machine);
+        self.pending_terminal_usage.remove(machine);
+    }
+
+    fn purge_unattached_pending_terminal_for_machine(&mut self, machine: &MachineName) {
+        let attachments = &self.terminal_attachments;
+        let usage = &mut self.pending_terminal_usage;
+        self.pending_terminal.retain(|chunk| {
+            let remove = chunk.machine == *machine
+                && attachments.get(&(chunk.machine.clone(), chunk.tab_id))
+                    != Some(&chunk.attachment_generation);
+            if remove {
+                decrement_terminal_usage(usage, &chunk.machine, chunk.data.len());
+                false
+            } else {
+                true
+            }
         });
     }
 
@@ -1105,7 +1250,13 @@ impl WorkerActor {
                 WorkerCommand::Call { reply, .. } => {
                     if reply.send(Err(BridgeCallError::WorkerStopped)).is_err() {}
                 },
+                WorkerCommand::CreateTerminalTab { reply, .. } => {
+                    if reply.send(Err(BridgeCallError::WorkerStopped)).is_err() {}
+                },
                 WorkerCommand::AttachTerminalTab { reply, .. } => {
+                    if reply.send(Err(BridgeCallError::WorkerStopped)).is_err() {}
+                },
+                WorkerCommand::GetAgentTabState { reply, .. } => {
                     if reply.send(Err(BridgeCallError::WorkerStopped)).is_err() {}
                 },
                 WorkerCommand::RequestResync { reply, .. }
