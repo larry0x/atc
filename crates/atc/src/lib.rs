@@ -17,3 +17,4 @@ pub mod components;
 pub mod config;
 pub mod error;
 pub mod paths;
+pub mod terminal;
