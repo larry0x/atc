@@ -2,6 +2,7 @@ use {
     crate::components::{
         ClickHandler, active_theme, apply_text_style,
         icons::IconName,
+        menu::DropdownMenu,
         render_icon,
         theme::ColorToken,
         tokens::{LayoutMetric, Radius, Space, Stroke},
@@ -32,6 +33,19 @@ pub struct InputFieldStyle {
     pub round_bottom: bool,
     pub bottom_border: bool,
     pub show_caret: bool,
+}
+
+/// Resolves the effective [`InputFieldState`] when a floating [`DropdownMenu`]
+/// is attached beneath [`InputField`].
+pub const fn effective_input_field_state(
+    state: InputFieldState,
+    has_dropdown: bool,
+) -> InputFieldState {
+    if has_dropdown {
+        InputFieldState::DropdownOpen
+    } else {
+        state
+    }
 }
 
 /// Resolves semantic tokens and border rounding for `UI/InputField`.
@@ -238,6 +252,7 @@ pub struct InputField {
     font_role: FontRole,
     full_width: bool,
     focus_handle: Option<FocusHandle>,
+    dropdown: Option<DropdownMenu>,
     on_click: Option<ClickHandler>,
     on_key_down: Option<KeyDownHandler>,
 }
@@ -257,6 +272,7 @@ impl InputField {
             font_role: FontRole::Mono,
             full_width: false,
             focus_handle: None,
+            dropdown: None,
             on_click: None,
             on_key_down: None,
         }
@@ -319,6 +335,13 @@ impl InputField {
         self
     }
 
+    /// Attaches a floating [`DropdownMenu`] anchored flush beneath this input
+    /// without pushing sibling elements downwards.
+    pub fn dropdown(mut self, menu: DropdownMenu) -> Self {
+        self.dropdown = Some(menu);
+        self
+    }
+
     /// Registers a click handler invoked when the field is clicked.
     pub fn on_click(
         mut self,
@@ -341,7 +364,8 @@ impl InputField {
 impl RenderOnce for InputField {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = active_theme(cx);
-        let style = resolve_input_field_style(self.state);
+        let state = effective_input_field_state(self.state, self.dropdown.is_some());
+        let style = resolve_input_field_style(state);
 
         let mut root = apply_text_style(
             div().id(self.id),
@@ -350,6 +374,7 @@ impl RenderOnce for InputField {
             TypeScale::Md,
             TypeWeight::Regular,
         )
+        .w_full()
         .h(LayoutMetric::InputH.px())
         .px(Space::Space3.px())
         .gap(Space::Space2.px())
@@ -366,12 +391,6 @@ impl RenderOnce for InputField {
                 .border_l(Stroke::Thin.px())
                 .border_r(Stroke::Thin.px())
                 .pb(Stroke::Thin.px())
-        };
-
-        root = if self.full_width {
-            root.w_full()
-        } else {
-            root.w(LayoutMetric::DropdownW.px())
         };
 
         root = if style.round_bottom {
@@ -504,7 +523,17 @@ impl RenderOnce for InputField {
                 handler(event, window, cx);
             });
         }
-        root
+
+        let mut wrapper = div().relative().h(LayoutMetric::InputH.px()).child(root);
+        wrapper = if self.full_width {
+            wrapper.w_full()
+        } else {
+            wrapper.w(LayoutMetric::DropdownW.px())
+        };
+        if let Some(menu) = self.dropdown {
+            wrapper = wrapper.child(menu.into_floating_overlay());
+        }
+        wrapper
     }
 }
 
@@ -525,6 +554,19 @@ pub struct SelectTriggerStyle {
     pub border: ColorToken,
     pub round_bottom: bool,
     pub bottom_border: bool,
+}
+
+/// Resolves the effective [`SelectTriggerState`] when a floating [`DropdownMenu`]
+/// is attached beneath [`SelectTrigger`].
+pub const fn effective_select_trigger_state(
+    state: SelectTriggerState,
+    has_dropdown: bool,
+) -> SelectTriggerState {
+    if has_dropdown {
+        SelectTriggerState::Open
+    } else {
+        state
+    }
 }
 
 /// Resolves semantic tokens for `UI/SelectTrigger` matching `design/atc.fig`.
@@ -562,6 +604,7 @@ pub struct SelectTrigger {
     icon: Option<IconName>,
     state: SelectTriggerState,
     full_width: bool,
+    dropdown: Option<DropdownMenu>,
     on_click: Option<ClickHandler>,
 }
 
@@ -574,6 +617,7 @@ impl SelectTrigger {
             icon: Some(IconName::Server),
             state: SelectTriggerState::Closed,
             full_width: false,
+            dropdown: None,
             on_click: None,
         }
     }
@@ -596,6 +640,13 @@ impl SelectTrigger {
         self
     }
 
+    /// Attaches a floating [`DropdownMenu`] anchored flush beneath this trigger
+    /// without pushing sibling elements downwards.
+    pub fn dropdown(mut self, menu: DropdownMenu) -> Self {
+        self.dropdown = Some(menu);
+        self
+    }
+
     /// Registers a click handler invoked to toggle the attached dropdown menu.
     pub fn on_click(
         mut self,
@@ -609,7 +660,8 @@ impl SelectTrigger {
 impl RenderOnce for SelectTrigger {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = active_theme(cx);
-        let style = resolve_select_trigger_style(self.state);
+        let state = effective_select_trigger_state(self.state, self.dropdown.is_some());
+        let style = resolve_select_trigger_style(state);
 
         let mut left = div()
             .flex_1()
@@ -635,6 +687,7 @@ impl RenderOnce for SelectTrigger {
             TypeScale::Md,
             TypeWeight::Regular,
         )
+        .w_full()
         .h(LayoutMetric::InputH.px())
         .px(Space::Space3.px())
         .flex()
@@ -659,12 +712,6 @@ impl RenderOnce for SelectTrigger {
                 .pb(Stroke::Thin.px())
         };
 
-        root = if self.full_width {
-            root.w_full()
-        } else {
-            root.w(LayoutMetric::DropdownW.px())
-        };
-
         root = if style.round_bottom {
             root.rounded(Radius::Default.px())
         } else {
@@ -681,7 +728,17 @@ impl RenderOnce for SelectTrigger {
                 handler(event, window, cx);
             });
         }
-        root
+
+        let mut wrapper = div().relative().h(LayoutMetric::InputH.px()).child(root);
+        wrapper = if self.full_width {
+            wrapper.w_full()
+        } else {
+            wrapper.w(LayoutMetric::DropdownW.px())
+        };
+        if let Some(menu) = self.dropdown {
+            wrapper = wrapper.child(menu.into_floating_overlay());
+        }
+        wrapper
     }
 }
 
@@ -937,6 +994,21 @@ mod tests {
         assert!(error.round_bottom);
         assert!(error.bottom_border);
         assert!(!error.show_caret);
+
+        for state in [
+            InputFieldState::Default,
+            InputFieldState::Focused,
+            InputFieldState::DropdownOpen,
+            InputFieldState::Error,
+        ] {
+            assert_eq!(effective_input_field_state(state, false), state);
+            let effective = effective_input_field_state(state, true);
+            assert_eq!(effective, InputFieldState::DropdownOpen);
+            let resolved = resolve_input_field_style(effective);
+            assert!(!resolved.round_bottom);
+            assert!(!resolved.bottom_border);
+            assert_eq!(resolved.border, ColorToken::Accent);
+        }
     }
 
     #[test]
@@ -957,6 +1029,20 @@ mod tests {
         assert!(!open.round_bottom);
         assert!(!open.bottom_border);
         assert_eq!(open.hover_bg, None);
+
+        for state in [
+            SelectTriggerState::Closed,
+            SelectTriggerState::Hover,
+            SelectTriggerState::Open,
+        ] {
+            assert_eq!(effective_select_trigger_state(state, false), state);
+            let effective = effective_select_trigger_state(state, true);
+            assert_eq!(effective, SelectTriggerState::Open);
+            let resolved = resolve_select_trigger_style(effective);
+            assert!(!resolved.round_bottom);
+            assert!(!resolved.bottom_border);
+            assert_eq!(resolved.border, ColorToken::Accent);
+        }
 
         let radio_unselected = resolve_radio_card_style(false, false);
         assert_eq!(radio_unselected.bg, ColorToken::SurfaceRaised);

@@ -55,6 +55,7 @@ struct DesignSystemGallery {
     selected_tab: usize,
     selected_workspace: usize,
     selected_agent: usize,
+    path_dropdown_open: bool,
     host_dropdown_open: bool,
     selected_host: usize,
     selected_radio: usize,
@@ -78,6 +79,7 @@ impl DesignSystemGallery {
             selected_tab: 1,
             selected_workspace: 1,
             selected_agent: 1,
+            path_dropdown_open: false,
             host_dropdown_open: false,
             selected_host: 0,
             selected_radio: 0,
@@ -94,6 +96,8 @@ impl DesignSystemGallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.path_dropdown_open = false;
+        self.host_dropdown_open = false;
         self.modal_open = true;
         window.focus(&self.focus_handle, cx);
         self.last_action = action.into();
@@ -103,6 +107,7 @@ impl DesignSystemGallery {
     fn toggle_host_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.host_dropdown_open = !self.host_dropdown_open;
         if self.host_dropdown_open {
+            self.path_dropdown_open = false;
             window.focus(&self.focus_handle, cx);
         }
         self.last_action = SharedString::from(if self.host_dropdown_open {
@@ -122,6 +127,11 @@ impl DesignSystemGallery {
         } else if self.host_dropdown_open {
             self.host_dropdown_open = false;
             self.last_action = SharedString::new_static("Dismissed host dropdown via Escape");
+            cx.notify();
+            true
+        } else if self.path_dropdown_open {
+            self.path_dropdown_open = false;
+            self.last_action = SharedString::new_static("Dismissed path dropdown via Escape");
             cx.notify();
             true
         } else {
@@ -807,74 +817,61 @@ impl DesignSystemGallery {
         let input_focused = !self.modal_open
             && !self.host_dropdown_open
             && self.path_input_focus.is_focused(window);
-        let inputs_col = div()
-            .flex()
-            .flex_col()
-            .gap(Space::Space2.px())
-            .child(
-                InputField::new("input-interactive", self.path_input.text().to_owned())
-                    .icon(IconName::Folder)
-                    .prefix("~/")
-                    .placeholder("type workspace subpath…")
-                    .state(if input_focused {
-                        InputFieldState::Focused
-                    } else {
-                        InputFieldState::Default
-                    })
-                    .cursor_byte(self.path_input.cursor_byte())
-                    .focus_handle(&self.path_input_focus)
-                    .on_click(cx.listener(|this, _e, window, cx| {
-                        if this.modal_open {
-                            return;
-                        }
-                        if this.host_dropdown_open {
-                            this.host_dropdown_open = false;
-                        }
-                        window.focus(&this.path_input_focus, cx);
-                        this.last_action = SharedString::new_static(
-                            "Focused interactive ~/ input — type, paste, or press Escape",
-                        );
-                        cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            if this.dismiss_topmost_overlay(cx) {
-                                window.focus(&this.focus_handle, cx);
-                                cx.stop_propagation();
-                                return;
-                            }
+        let show_path_dropdown = input_focused && self.path_dropdown_open;
+
+        let mut interactive_input =
+            InputField::new("input-interactive", self.path_input.text().to_owned())
+                .icon(IconName::Folder)
+                .prefix("~/")
+                .placeholder("type workspace subpath…")
+                .state(if show_path_dropdown {
+                    InputFieldState::DropdownOpen
+                } else if input_focused {
+                    InputFieldState::Focused
+                } else {
+                    InputFieldState::Default
+                })
+                .cursor_byte(self.path_input.cursor_byte())
+                .focus_handle(&self.path_input_focus)
+                .on_click(cx.listener(|this, _e, window, cx| {
+                    if this.modal_open {
+                        return;
+                    }
+                    if this.host_dropdown_open {
+                        this.host_dropdown_open = false;
+                    }
+                    this.path_dropdown_open = true;
+                    window.focus(&this.path_input_focus, cx);
+                    this.last_action = SharedString::new_static(
+                        "Focused interactive ~/ input — type, select a path, or press Escape",
+                    );
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        if this.dismiss_topmost_overlay(cx) {
                             window.focus(&this.focus_handle, cx);
-                            this.last_action =
-                                SharedString::new_static("Blurred interactive ~/ input via Escape");
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        if this.modal_open {
                             cx.stop_propagation();
                             return;
                         }
-                        let has_platform_or_ctrl =
-                            event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
-                        if has_platform_or_ctrl && event.keystroke.key.eq_ignore_ascii_case("v") {
-                            if let Some(pasted) =
-                                cx.read_from_clipboard().and_then(|item| item.text())
-                            {
-                                this.path_input.insert_str(&pasted);
-                                this.last_action = SharedString::from(format!(
-                                    "Input value: ~/{}",
-                                    this.path_input.text()
-                                ));
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            return;
-                        }
-                        if this.path_input.apply_keystroke(
-                            &event.keystroke.key,
-                            event.keystroke.key_char.as_deref(),
-                            has_platform_or_ctrl,
-                        ) {
+                        window.focus(&this.focus_handle, cx);
+                        this.last_action =
+                            SharedString::new_static("Blurred interactive ~/ input via Escape");
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.modal_open {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let has_platform_or_ctrl =
+                        event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+                    if has_platform_or_ctrl && event.keystroke.key.eq_ignore_ascii_case("v") {
+                        if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text())
+                        {
+                            this.path_input.insert_str(&pasted);
+                            this.path_dropdown_open = true;
                             this.last_action = SharedString::from(format!(
                                 "Input value: ~/{}",
                                 this.path_input.text()
@@ -882,8 +879,67 @@ impl DesignSystemGallery {
                             cx.stop_propagation();
                             cx.notify();
                         }
-                    })),
-            )
+                        return;
+                    }
+                    if this.path_input.apply_keystroke(
+                        &event.keystroke.key,
+                        event.keystroke.key_char.as_deref(),
+                        has_platform_or_ctrl,
+                    ) {
+                        this.path_dropdown_open = true;
+                        this.last_action = SharedString::from(format!(
+                            "Input value: ~/{}",
+                            this.path_input.text()
+                        ));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }));
+
+        if show_path_dropdown {
+            interactive_input = interactive_input.dropdown(
+                DropdownMenu::joined()
+                    .child(
+                        PathSuggestionRow::new("path-opened", "~/workspace/local/atc")
+                            .kind(PathSuggestionKind::AlreadyOpened),
+                    )
+                    .child(
+                        PathSuggestionRow::new("path-normal", "~/workspace/local/atc-cli")
+                            .kind(PathSuggestionKind::Normal)
+                            .highlighted(self.highlighted_path == 0)
+                            .on_select(cx.listener(|this, _e, window, cx| {
+                                this.highlighted_path = 0;
+                                this.path_input = TextInputState::new("workspace/local/atc-cli");
+                                this.path_dropdown_open = false;
+                                window.focus(&this.focus_handle, cx);
+                                this.last_action =
+                                    SharedString::new_static("Selected ~/workspace/local/atc-cli");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        PathSuggestionRow::new("path-new", "~/workspace/local/atc-next")
+                            .kind(PathSuggestionKind::NewFolder)
+                            .highlighted(self.highlighted_path == 1)
+                            .on_select(cx.listener(|this, _e, window, cx| {
+                                this.highlighted_path = 1;
+                                this.path_input = TextInputState::new("workspace/local/atc-next");
+                                this.path_dropdown_open = false;
+                                window.focus(&this.focus_handle, cx);
+                                this.last_action = SharedString::new_static(
+                                    "Selected ~/workspace/local/atc-next (new folder)",
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
+        let inputs_col = div()
+            .flex()
+            .flex_col()
+            .gap(Space::Space2.px())
+            .child(interactive_input)
             .child(
                 InputField::new("input-default", "workspace/local/atc")
                     .icon(IconName::Folder)
@@ -897,48 +953,6 @@ impl DesignSystemGallery {
                     .state(InputFieldState::Focused),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        InputField::new("input-dropdown", "workspace/local/atc")
-                            .icon(IconName::Folder)
-                            .prefix("~/")
-                            .state(InputFieldState::DropdownOpen),
-                    )
-                    .child(
-                        DropdownMenu::joined()
-                            .child(
-                                PathSuggestionRow::new("path-opened", "~/workspace/local/atc")
-                                    .kind(PathSuggestionKind::AlreadyOpened),
-                            )
-                            .child(
-                                PathSuggestionRow::new("path-normal", "~/workspace/local/atc-cli")
-                                    .kind(PathSuggestionKind::Normal)
-                                    .highlighted(self.highlighted_path == 0)
-                                    .on_select(cx.listener(|this, _e, _w, cx| {
-                                        this.highlighted_path = 0;
-                                        this.last_action = SharedString::new_static(
-                                            "Selected ~/workspace/local/atc-cli",
-                                        );
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                PathSuggestionRow::new("path-new", "~/workspace/local/atc-next")
-                                    .kind(PathSuggestionKind::NewFolder)
-                                    .highlighted(self.highlighted_path == 1)
-                                    .on_select(cx.listener(|this, _e, _w, cx| {
-                                        this.highlighted_path = 1;
-                                        this.last_action = SharedString::new_static(
-                                            "Selected ~/workspace/local/atc-next (new folder)",
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
                 InputField::new("input-error", "../outside-home")
                     .icon(IconName::Folder)
                     .prefix("~/")
@@ -948,17 +962,15 @@ impl DesignSystemGallery {
         let selected_host_label = SAMPLE_HOSTS
             .get(self.selected_host)
             .map_or("workstation", |(name, ..)| *name);
-        let mut host_picker = div().flex().flex_col().child(
-            SelectTrigger::new("host-select", selected_host_label)
-                .state(if self.host_dropdown_open {
-                    SelectTriggerState::Open
-                } else {
-                    SelectTriggerState::Closed
-                })
-                .on_click(cx.listener(|this, _e, window, cx| {
-                    this.toggle_host_dropdown(window, cx);
-                })),
-        );
+        let mut host_picker = SelectTrigger::new("host-select", selected_host_label)
+            .state(if self.host_dropdown_open {
+                SelectTriggerState::Open
+            } else {
+                SelectTriggerState::Closed
+            })
+            .on_click(cx.listener(|this, _e, window, cx| {
+                this.toggle_host_dropdown(window, cx);
+            }));
 
         if self.host_dropdown_open {
             let mut menu = DropdownMenu::joined();
@@ -986,7 +998,7 @@ impl DesignSystemGallery {
                 }
                 menu = menu.child(row);
             }
-            host_picker = host_picker.child(menu);
+            host_picker = host_picker.dropdown(menu);
         }
 
         let radio_cards = div()

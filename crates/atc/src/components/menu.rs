@@ -8,10 +8,14 @@ use {
         typography::{FontRole, TypeScale, TypeWeight},
     },
     gpui::{
-        AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement,
-        RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
+        AnyElement, App, ClickEvent, Deferred, ElementId, InteractiveElement, IntoElement,
+        ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
+        deferred, div,
     },
 };
+
+/// GPUI deferred draw priority for floating [`DropdownMenu`] overlays.
+pub const DROPDOWN_OVERLAY_PRIORITY: usize = 1;
 
 /// Floating dropdown menu surface implementing the joined and standalone floating menus on `Page 2` of `design/atc.fig`.
 #[derive(IntoElement)]
@@ -62,6 +66,22 @@ impl DropdownMenu {
             self.children.push(child.into_any_element());
         }
         self
+    }
+
+    /// Wraps this [`DropdownMenu`] in a deferred, mouse-occluding out-of-flow
+    /// overlay positioned flush beneath a `32px` ([`LayoutMetric::InputH`])
+    /// trigger inside a `.relative()` anchor container.
+    pub fn into_floating_overlay(self) -> Deferred {
+        deferred(
+            div()
+                .absolute()
+                .top(LayoutMetric::InputH.px())
+                .left(Space::Zero.px())
+                .right(Space::Zero.px())
+                .occlude()
+                .child(self.full_width(true)),
+        )
+        .with_priority(DROPDOWN_OVERLAY_PRIORITY)
     }
 }
 
@@ -861,6 +881,11 @@ mod tests {
                 .effective_trailing_font(),
             FontRole::Mono
         );
+    }
+
+    #[test]
+    fn dropdown_overlay_priority_is_above_default_deferred_layer() {
+        const { assert!(DROPDOWN_OVERLAY_PRIORITY > 0) };
     }
 
     #[test]
