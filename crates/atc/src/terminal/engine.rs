@@ -431,35 +431,60 @@ impl TerminalEngine {
 
     /// Feeds raw PTY output `bytes` through the VT parser and returns all drained side-effect events.
     ///
-    /// Resolves queued `Event::ColorRequest` queries (`OSC 4`/`10`/`11`/`12`) against active
-    /// dynamic terminal color overrides overlaid on `palette`, preserving exact emission order
-    /// relative to `Event::PtyWrite` responses (such as DSR `CSI 6 n` and DA).
+    /// Advances across OSC terminator boundaries (`BEL` `0x07`, 7-bit `ST` trailing `\\`, and
+    /// 8-bit `ST` `0x9c`) so each `Event::ColorRequest` query (`OSC 4`/`10`/`11`/`12`) resolves
+    /// against the terminal color table in effect at the exact point the query occurred, while
+    /// preserving exact emission order relative to `Event::PtyWrite` responses (such as DSR
+    /// `CSI 6 n` and DA).
     pub fn feed(&mut self, bytes: &[u8], palette: &TerminalPalette) -> TerminalEngineEvents {
-        if !bytes.is_empty() {
-            self.processor.advance(&mut self.term, bytes);
+        let mut merged = TerminalEngineEvents::default();
+        let mut start = 0;
+
+        while start < bytes.len() {
+            let end = bytes[start..]
+                .iter()
+                .position(|&b| matches!(b, 0x07 | b'\\' | 0x9c))
+                .map_or(bytes.len(), |offset| start + offset + 1);
+
+            self.processor.advance(&mut self.term, &bytes[start..end]);
+            self.drain_pending_events(palette, &mut merged);
+            start = end;
         }
+
+        if bytes.is_empty() {
+            self.drain_pending_events(palette, &mut merged);
+        }
+
+        merged
+    }
+
+    fn drain_pending_events(&self, palette: &TerminalPalette, out: &mut TerminalEngineEvents) {
         let pending = self.listener.drain();
-        let colors = self.term.colors();
-        let mut pty_write = Vec::new();
-        for reply in pending.replies {
-            match reply {
-                PendingPtyReply::Raw(text) => pty_write.extend_from_slice(text.as_bytes()),
-                PendingPtyReply::ColorRequest(index, formatter) => {
-                    let resolved = resolve_color_table_index(index, colors, palette);
-                    let formatted = formatter(Rgb {
-                        r: resolved.r(),
-                        g: resolved.g(),
-                        b: resolved.b(),
-                    });
-                    pty_write.extend_from_slice(formatted.as_bytes());
-                },
-            }
+        if let Some(title) = pending.title {
+            out.title = Some(title);
+            out.reset_title = false;
+        } else if pending.reset_title {
+            out.title = None;
+            out.reset_title = true;
         }
-        TerminalEngineEvents {
-            title: pending.title,
-            reset_title: pending.reset_title,
-            pty_write,
-            bell: pending.bell,
+        out.bell |= pending.bell;
+
+        if !pending.replies.is_empty() {
+            let colors = self.term.colors();
+            for reply in pending.replies {
+                match reply {
+                    PendingPtyReply::Raw(text) => out.pty_write.extend_from_slice(text.as_bytes()),
+                    PendingPtyReply::ColorRequest(index, formatter) => {
+                        let resolved = resolve_color_table_index(index, colors, palette);
+                        let formatted = formatter(Rgb {
+                            r: resolved.r(),
+                            g: resolved.g(),
+                            b: resolved.b(),
+                        });
+                        out.pty_write.extend_from_slice(formatted.as_bytes());
+                    },
+                }
+            }
         }
     }
 
@@ -1216,6 +1241,44 @@ mod tests {
             String::from_utf8_lossy(&osc_then_dsr.pty_write),
             format!("{bg_reply}\x1b[1;1R")
         );
+
+        // Single-buffer query -> change -> query (BEL): first reply reports the theme's original
+        // background and second reply reports the newly set dynamic color.
+        let mut qcq_bel = TerminalEngine::new(TerminalGridSize::new(80, 24));
+        let qcq_bel_ev = qcq_bel.feed(
+            b"\x1b]11;?\x07\x1b]11;rgb:1111/2222/3333\x07\x1b]11;?\x07",
+            &palette,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&qcq_bel_ev.pty_write),
+            format!("{bg_reply}\x1b]11;rgb:1111/2222/3333\x07")
+        );
+
+        // Single-buffer query -> change -> query -> reset (OSC 111) -> query (ST): replies report
+        // original theme bg, dynamic override, and restored theme bg in exact order.
+        let mut qcq_st = TerminalEngine::new(TerminalGridSize::new(80, 24));
+        let st_bg_reply = expected_osc_reply("11", palette.background(), "\x1b\\");
+        let qcq_st_ev = qcq_st.feed(
+            b"\x1b]11;?\x1b\\\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\\x1b]11;?\x1b\\\x1b]111\x1b\\\x1b]11;?\x1b\\",
+            &palette,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&qcq_st_ev.pty_write),
+            format!("{st_bg_reply}\x1b]11;rgb:aaaa/bbbb/cccc\x1b\\{st_bg_reply}")
+        );
+
+        // Interleaved OSC 0 title + ResetTitle across OSC terminator boundaries merges latest state.
+        let mut title_merge = TerminalEngine::new(TerminalGridSize::new(80, 24));
+        let set_then_reset = title_merge.feed(b"\x1b[22;0t\x1b]0;first\x07\x1b[23;0t", &palette);
+        assert_eq!(set_then_reset.title, None);
+        assert!(set_then_reset.reset_title);
+
+        let reset_then_set = title_merge.feed(
+            b"\x1b[22;0t\x1b]0;first\x07\x1b[23;0t\x1b]0;second\x07",
+            &palette,
+        );
+        assert_eq!(reset_then_set.title.as_deref(), Some("second"));
+        assert!(!reset_then_set.reset_title);
     }
 
     #[test]
